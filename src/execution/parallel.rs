@@ -46,6 +46,13 @@ pub(crate) fn open_parallel_input(path: &Path) -> Option<Arc<FileInput>> {
     ((input.len() as u64) >= parallel_threshold()).then(|| Arc::new(input))
 }
 
+pub(crate) fn open_parallel_spooled_input(spool: &crate::common::types::StdinSpool) -> Option<Arc<FileInput>> {
+    if spool.is_compressed() || spool.len() < parallel_threshold() {
+        return None;
+    }
+    Some(Arc::new(FileInput::from_spooled_stdin(spool)))
+}
+
 /// Ungrouped `COUNT(*)` of a fixed-format file, with an optional pushed WHERE, counted in
 /// parallel without building columns.
 ///
@@ -81,11 +88,7 @@ impl ParallelCountStream {
         output_name: String,
         memory: MemoryTracker,
     ) -> Self {
-        let threads = if threads == 0 {
-            std::thread::available_parallelism().map_or(1, usize::from)
-        } else {
-            threads
-        };
+        let threads = crate::execution::types::resolve_threads(threads);
         Self {
             input,
             threads,

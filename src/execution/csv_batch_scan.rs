@@ -553,6 +553,92 @@ impl CsvRowReader {
         self
     }
 
+    /// Returns `true` only when `buf` already holds a complete CSV record (or, when not skipping
+    /// errors, a definitively malformed record) so `read_record_with_source` can return without
+    /// issuing an underlying `read()` call that might block an open pipe.
+    pub(crate) fn has_buffered_input(&self, buf: &[u8]) -> bool {
+        if self.done || self.headers.is_none() || !self.record_reader.bom_checked || self.record_reader.has_pending() {
+            return false;
+        }
+        let delim = self.record_reader.delimiter;
+        let skip = self.error_tracker.is_skip();
+        let mut pos = 0usize;
+        while pos < buf.len() {
+            let rec_start = pos;
+            let mut valid = true;
+            loop {
+                if pos >= buf.len() {
+                    return false;
+                }
+                if buf[pos] == b'"' {
+                    pos += 1;
+                    loop {
+                        let Some(rel) = memchr::memchr(b'"', &buf[pos..]) else {
+                            return false;
+                        };
+                        pos += rel + 1;
+                        let Some(&next) = buf.get(pos) else {
+                            return false;
+                        };
+                        if next == b'"' {
+                            pos += 1;
+                        } else if next == delim || next == b'\n' {
+                            pos += 1;
+                            break;
+                        } else if next == b'\r' {
+                            pos += 1;
+                            match buf.get(pos) {
+                                None => return false,
+                                Some(&b'\n') => {
+                                    pos += 1;
+                                    break;
+                                }
+                                Some(_) => {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            valid = false;
+                            break;
+                        }
+                    }
+                    if !valid || buf[pos - 1] == b'\n' {
+                        break;
+                    }
+                } else {
+                    let Some(rel) = memchr::memchr3(delim, b'\n', b'"', &buf[pos..]) else {
+                        return false;
+                    };
+                    let term = buf[pos + rel];
+                    pos += rel + 1;
+                    if term == delim {
+                        continue;
+                    }
+                    if term == b'\n' {
+                        break;
+                    }
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                if !skip {
+                    return true;
+                }
+                let Some(rel) = memchr::memchr(b'\n', &buf[pos..]) else {
+                    return false;
+                };
+                pos += rel + 1;
+                continue;
+            }
+            if std::str::from_utf8(&buf[rec_start..pos]).is_ok() || !skip {
+                return true;
+            }
+        }
+        false
+    }
+
     #[cfg(test)]
     pub(crate) fn read_record(&mut self, rdr: &mut dyn BufRead) -> ReaderResult<Option<Record>> {
         self.read_record_with_source(rdr, None)

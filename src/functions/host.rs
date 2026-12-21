@@ -5,10 +5,14 @@ use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+fn strip_ipv6_brackets(s: &str) -> &str {
+    s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(s)
+}
+
 /// Parse a `Host` or string (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`).
 fn parse_host_arg(val: &Value) -> Result<(&str, Option<u16>), ExpressionError> {
     match val {
-        Value::Host(h) => Ok((h.hostname.as_str(), Some(h.port))),
+        Value::Host(h) => Ok((strip_ipv6_brackets(h.hostname.as_str()), Some(h.port))),
         Value::String(s) => {
             let s = s.as_str();
             if s.is_empty() {
@@ -48,7 +52,9 @@ fn parse_ip_arg(val: &Value) -> Result<IpAddr, ExpressionError> {
         Value::String(s) => s.as_str(),
         _ => return Err(ExpressionError::InvalidArguments),
     };
-    raw.parse::<IpAddr>().map_err(|_| ExpressionError::InvalidArguments)
+    strip_ipv6_brackets(raw)
+        .parse::<IpAddr>()
+        .map_err(|_| ExpressionError::InvalidArguments)
 }
 
 fn ipv4_is_private(v4: Ipv4Addr) -> bool {

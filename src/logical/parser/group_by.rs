@@ -123,6 +123,29 @@ fn logical_expr_eq_scoped(a: &types::Expression, b: &types::Expression, bare_tab
         (types::Expression::NullIf(la1, la2), types::Expression::NullIf(lb1, lb2)) => {
             logical_expr_eq_scoped(la1, lb1, bare_table) && logical_expr_eq_scoped(la2, lb2, bare_table)
         }
+        (
+            types::Expression::SimpleCase {
+                operand: oa,
+                branches: ba,
+                else_expr: ea,
+            },
+            types::Expression::SimpleCase {
+                operand: ob,
+                branches: bb,
+                else_expr: eb,
+            },
+        ) => {
+            logical_expr_eq_scoped(oa, ob, bare_table)
+                && ba.len() == bb.len()
+                && ba.iter().zip(bb.iter()).all(|((wa, ta), (wb, tb))| {
+                    logical_expr_eq_scoped(wa, wb, bare_table) && logical_expr_eq_scoped(ta, tb, bare_table)
+                })
+                && match (ea, eb) {
+                    (Some(a), Some(b)) => logical_expr_eq_scoped(a, b, bare_table),
+                    (None, None) => true,
+                    _ => false,
+                }
+        }
         _ => a == b,
     }
 }
@@ -298,12 +321,14 @@ fn bind_aggregate_projection(
             state.named_aggregates.push(named_aggregate.clone());
             state.named_list.push(named.clone());
         }
-        types::Aggregate::PercentileDisc(_, column_name, _) | types::Aggregate::ApproxPercentile(_, column_name, _) => {
+        types::Aggregate::PercentileDisc(_, expr, _) | types::Aggregate::ApproxPercentile(_, expr, _) => {
+            let types::Expression::Variable(column_name) = expr else {
+                unreachable!("aggregate_input binds non-variable percentile expressions before projection");
+            };
             state.named_aggregates.push(named_aggregate.clone());
-            state.named_list.push(types::Named::Expression(
-                types::Expression::Variable(column_name.clone()),
-                Some(column_name.unwrap_last()),
-            ));
+            state
+                .named_list
+                .push(types::Named::Expression(expr.clone(), Some(column_name.unwrap_last())));
         }
     }
     Ok(())
@@ -356,9 +381,8 @@ pub(super) fn bind_select_clause(
                                     _ => group_as_clause.clone(),
                                 };
                                 state.select_output_names.push(output_alias.clone());
-                                state.named_list.push(named.clone());
                                 state.named_aggregates.push(types::NamedAggregate::new(
-                                    types::Aggregate::GroupAs(named),
+                                    types::Aggregate::GroupAs(types::Named::Star),
                                     Some(output_alias),
                                 ));
                                 continue;
@@ -373,6 +397,28 @@ pub(super) fn bind_select_clause(
                         state.named_list.push(named);
                     }
                 }
+            }
+            if state
+                .named_aggregates
+                .iter()
+                .any(|na| matches!(na.aggregate, types::Aggregate::GroupAs(_)))
+            {
+                let mut rebuilt = Vec::with_capacity(state.named_list.len() + 1);
+                rebuilt.push(types::Named::Star);
+                for item in state.named_list.drain(..) {
+                    if matches!(item, types::Named::Star) {
+                        continue;
+                    }
+                    let is_redundant_bare = matches!(
+                        &item,
+                        types::Named::Expression(types::Expression::Variable(path), Some(alias))
+                            if matches!(path.path_segments.as_slice(), [PathSegment::AttrName(k)] if k == alias)
+                    );
+                    if !is_redundant_bare {
+                        rebuilt.push(item);
+                    }
+                }
+                state.named_list = rebuilt;
             }
             Ok(types::Node::Map(state.named_list.clone(), Box::new(root)))
         }

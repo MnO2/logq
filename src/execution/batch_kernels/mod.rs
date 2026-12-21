@@ -244,6 +244,7 @@ impl BoundExpression {
             }
             Self::Coalesce(exprs) => exprs.iter().all(Self::has_kernel_shape),
             Self::NullIf(left, right) => left.has_kernel_shape() && right.has_kernel_shape(),
+            Self::SimpleCase { .. } => false,
         }
     }
 

@@ -56,8 +56,37 @@ impl GroupSpillPartitions {
         })
     }
 
+    pub(crate) fn write_group_with_seq(
+        &mut self,
+        seq: u64,
+        key_bytes: &[u8],
+        exact: Option<&[Value]>,
+        accumulators: &[AccumulatorState],
+    ) -> StreamResult<()> {
+        let p = (partition_hash(key_bytes, self.seed) as usize) % self.writer.num_parts();
+        if seq >= self.next_seq {
+            self.next_seq = seq.saturating_add(1);
+        }
+        let buf = self.writer.buf(p);
+        buf.extend_from_slice(&seq.to_le_bytes());
+        put_bytes(buf, key_bytes);
+        match exact {
+            None => buf.push(0),
+            Some(vals) => {
+                buf.push(1);
+                put_len(buf, vals.len());
+                for val in vals {
+                    spill_encode_value(val, buf);
+                }
+            }
+        }
+        for acc in accumulators {
+            acc.encode_spill(buf);
+        }
+        self.writer.maybe_flush(p)
+    }
+
     pub(crate) fn flush_state(&mut self, state: &mut PartialAggregateState) -> StreamResult<()> {
-        let num_parts = self.writer.num_parts();
         let stride = state.stride;
         let mut exact_iter = state.exact_keys.iter().peekable();
         let mut key_scratch = Vec::new();
@@ -66,26 +95,13 @@ impl GroupSpillPartitions {
             let exact = exact_iter
                 .next_if(|(idx, _)| *idx == group)
                 .map(|(_, vals)| vals.as_ref());
-            let p = (partition_hash(key_bytes, self.seed) as usize) % num_parts;
             let seq = self.next_seq;
-            self.next_seq += 1;
-            let buf = self.writer.buf(p);
-            buf.extend_from_slice(&seq.to_le_bytes());
-            put_bytes(buf, key_bytes);
-            match exact {
-                None => buf.push(0),
-                Some(vals) => {
-                    buf.push(1);
-                    put_len(buf, vals.len());
-                    for val in vals {
-                        spill_encode_value(val, buf);
-                    }
-                }
-            }
-            for acc in &state.accumulators[group * stride..(group + 1) * stride] {
-                acc.encode_spill(buf);
-            }
-            self.writer.maybe_flush(p)?;
+            self.write_group_with_seq(
+                seq,
+                key_bytes,
+                exact,
+                &state.accumulators[group * stride..(group + 1) * stride],
+            )?;
         }
         state.clear_groups()?;
         Ok(())

@@ -3,7 +3,7 @@
 use super::{Record, RecordStream};
 use crate::common::types::{SetOpAlignment, SlotGroupId};
 use crate::execution::group_key::{encode_aligned_record_key, encode_named_record_key};
-use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record};
 use crate::execution::plan_trace::{CapturedPlan, PlanChild};
 use crate::execution::setop_schema::{
     RowUniformProbe, UniformSchemaTracker, align_record_positional, record_schema_eq,
@@ -21,6 +21,33 @@ use crate::execution::spill::{
 use crate::execution::types::{StreamError, StreamResult};
 use hashbrown::HashMap;
 use hashbrown::hash_map::EntryRef;
+use std::collections::VecDeque;
+
+struct PrependRecordStream {
+    front: VecDeque<Record>,
+    front_error: Option<StreamError>,
+    rest: Box<dyn RecordStream>,
+}
+
+impl RecordStream for PrependRecordStream {
+    fn next(&mut self) -> StreamResult<Option<Record>> {
+        if let Some(rec) = self.front.pop_front() {
+            return Ok(Some(rec));
+        }
+        if let Some(err) = self.front_error.take() {
+            return Err(err);
+        }
+        self.rest.next()
+    }
+
+    fn close(&self) {
+        self.rest.close();
+    }
+
+    fn plan_children(&self) -> Vec<PlanChild<'_>> {
+        vec![PlanChild::Row(self.rest.as_ref())]
+    }
+}
 
 type RowRightStreamFactory = Box<dyn FnOnce() -> StreamResult<Box<dyn RecordStream>>>;
 
@@ -336,9 +363,15 @@ enum RowSetFilterState {
         left: Box<dyn RecordStream>,
         segments: Vec<Option<SpillSegment>>,
         spill_memory: MemoryTracker,
-        consumed: HashMap<Vec<u8>, usize>,
+        /// Maps a consumed key to `(used_count, cached_right_count)`.
+        consumed: HashMap<Vec<u8>, (usize, Option<usize>)>,
         consumed_res: MemoryReservation,
-        cached_part: Option<CachedRightPartition>,
+        cached_parts: VecDeque<CachedRightPartition>,
+        oversized_parts: Vec<bool>,
+        buffered_left: VecDeque<(Record, bool)>,
+        buffered_error: Option<StreamError>,
+        prefetched_counts: HashMap<Vec<u8>, usize>,
+        batch_cap: usize,
         key_buf: Vec<u8>,
         left_probe: RowUniformProbe,
     },
@@ -501,60 +534,76 @@ impl RowSetFilter {
         segments: &[Option<SpillSegment>],
         part: usize,
         key: &[u8],
-        cached_part: &mut Option<CachedRightPartition>,
+        cached_parts: &mut VecDeque<CachedRightPartition>,
+        oversized_parts: &mut [bool],
         tracker: &MemoryTracker,
     ) -> StreamResult<usize> {
         let Some(ref seg) = segments[part] else {
             return Ok(0);
         };
-        if let Some((cp, map, _)) = cached_part.as_ref() {
-            if *cp == part {
-                return Ok(map.get(key).copied().unwrap_or(0));
-            }
-        }
-        *cached_part = None;
-
-        let soft_limit = hash_index_soft_limit(tracker);
-        let mut map: HashMap<Vec<u8>, usize> = HashMap::new();
-        let mut part_res = MemoryReservation::new(tracker.clone());
-        let mut reader = SpillBlockReader::open(seg.clone());
-        let mut fit = true;
-        while !reader.is_exhausted() {
-            let k = reader.bytes().map_err(spill_io_error)?;
-            let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?) as usize;
-            match map.entry_ref(k.as_slice()) {
-                EntryRef::Occupied(mut entry) => {
-                    *entry.get_mut() = entry.get().saturating_add(count);
-                }
-                EntryRef::Vacant(entry) => {
-                    let bytes = SETOP_KEY_OVERHEAD.saturating_add(k.len());
-                    let over_soft = soft_limit.is_some_and(|s| part_res.bytes().saturating_add(bytes) > s);
-                    let low_headroom = tracker
-                        .available()
-                        .is_some_and(|avail| avail < bytes.saturating_add(MIN_SPILL_HEADROOM));
-                    if over_soft || low_headroom || (part_res.is_enabled() && part_res.add(bytes).is_err()) {
-                        fit = false;
-                        break;
-                    }
-                    entry.insert(count);
-                }
-            }
-        }
-        if fit {
-            let result = map.get(key).copied().unwrap_or(0);
-            *cached_part = Some((part, map, part_res));
+        if let Some(pos) = cached_parts.iter().position(|(cp, _, _)| *cp == part) {
+            let entry = cached_parts.remove(pos).unwrap();
+            let result = entry.1.get(key).copied().unwrap_or(0);
+            cached_parts.push_back(entry);
             return Ok(result);
         }
-        drop(map);
-        drop(part_res);
 
-        // Single partition exceeds the cache cap: scan it directly in O(1) memory.
+        let mut reader = SpillBlockReader::open(seg.clone());
         let mut total = 0usize;
-        let mut scan = SpillBlockReader::open(seg.clone());
-        while !scan.is_exhausted() {
-            let k = scan.bytes().map_err(spill_io_error)?;
-            let count = u64::from_le_bytes(scan.fixed().map_err(spill_io_error)?) as usize;
-            if k.as_slice() == key {
+        if !oversized_parts[part] {
+            let soft_limit = hash_index_soft_limit(tracker);
+            let mut map: HashMap<Vec<u8>, usize> = HashMap::new();
+            let mut part_res = MemoryReservation::new(tracker.clone());
+            let mut fit = true;
+            while !reader.is_exhausted() {
+                let k = reader.bytes().map_err(spill_io_error)?;
+                let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?) as usize;
+                match map.entry_ref(k.as_slice()) {
+                    EntryRef::Occupied(mut entry) => {
+                        *entry.get_mut() = entry.get().saturating_add(count);
+                    }
+                    EntryRef::Vacant(entry) => {
+                        let bytes = SETOP_KEY_OVERHEAD.saturating_add(k.len());
+                        let mut admitted = false;
+                        loop {
+                            let over_soft = soft_limit.is_some_and(|s| part_res.bytes().saturating_add(bytes) > s);
+                            let low_headroom = tracker
+                                .available()
+                                .is_some_and(|avail| avail < bytes.saturating_add(MIN_SPILL_HEADROOM));
+                            if !over_soft && !low_headroom && (!part_res.is_enabled() || part_res.add(bytes).is_ok()) {
+                                admitted = true;
+                                break;
+                            }
+                            if cached_parts.pop_front().is_none() {
+                                break;
+                            }
+                        }
+                        if !admitted {
+                            total = map.get(key).copied().unwrap_or(0);
+                            if k.as_slice() == key {
+                                total = total.saturating_add(count);
+                            }
+                            fit = false;
+                            break;
+                        }
+                        entry.insert(count);
+                    }
+                }
+            }
+            if fit {
+                let result = map.get(key).copied().unwrap_or(0);
+                cached_parts.push_back((part, map, part_res));
+                return Ok(result);
+            }
+            oversized_parts[part] = true;
+        }
+
+        // Continue scanning the already-open reader directly in O(1) memory without reopening `seg`.
+        let mut scan_key = Vec::new();
+        while !reader.is_exhausted() {
+            reader.read_bytes_into(&mut scan_key).map_err(spill_io_error)?;
+            let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?) as usize;
+            if scan_key.as_slice() == key {
                 total = total.saturating_add(count);
             }
         }
@@ -634,6 +683,7 @@ impl RowSetFilter {
                 unreachable!();
             };
             if self.demand_driven && !segments.is_empty() {
+                let num_parts = segments.len();
                 let consumed_res = MemoryReservation::new(spill_memory.clone());
                 self.state = RowSetFilterState::SpilledStreaming {
                     left,
@@ -641,7 +691,12 @@ impl RowSetFilter {
                     spill_memory,
                     consumed: HashMap::new(),
                     consumed_res,
-                    cached_part: None,
+                    cached_parts: VecDeque::new(),
+                    oversized_parts: vec![false; num_parts],
+                    buffered_left: VecDeque::new(),
+                    buffered_error: None,
+                    prefetched_counts: HashMap::new(),
+                    batch_cap: 1,
                     key_buf: Vec::new(),
                     left_probe: RowUniformProbe::Init,
                 };
@@ -672,7 +727,12 @@ impl RowSetFilter {
                 spill_memory,
                 mut consumed,
                 mut consumed_res,
-                mut cached_part,
+                mut cached_parts,
+                mut oversized_parts,
+                mut buffered_left,
+                mut buffered_error,
+                mut prefetched_counts,
+                mut batch_cap,
                 mut key_buf,
                 mut left_probe,
             } = prev
@@ -685,62 +745,151 @@ impl RowSetFilter {
                 .right_uniform
                 .as_ref()
                 .map(|(names, group)| (names.as_slice(), *group));
+            let batch_allow_positional = match &self.alignment {
+                SetOpAlignment::ExactNames => Some(false),
+                SetOpAlignment::DynamicPositional { left_uniform: true, .. } => Some(true),
+                SetOpAlignment::DynamicPositional {
+                    left_uniform: false, ..
+                } => None,
+            };
             loop {
-                let next_pair = next_left_for_set_filter(
-                    left.as_mut(),
-                    &self.alignment,
-                    uniform_ref,
-                    &mut left_probe,
-                    &self.memory,
-                )?;
-                let Some((record, allow_positional)) = next_pair else {
-                    self.left_plan = Some(CapturedPlan::capture(PlanChild::Row(left.as_ref())));
-                    left.close();
-                    self.state = RowSetFilterState::Done { pending_error: None };
-                    return Ok(None);
-                };
+                if buffered_left.is_empty() {
+                    prefetched_counts.clear();
+                    if let Some(err) = buffered_error.take() {
+                        self.state = RowSetFilterState::Done { pending_error: None };
+                        return Err(err);
+                    }
+                    let next_pair = next_left_for_set_filter(
+                        left.as_mut(),
+                        &self.alignment,
+                        uniform_ref,
+                        &mut left_probe,
+                        &self.memory,
+                    )?;
+                    let Some(first_pair) = next_pair else {
+                        self.left_plan = Some(CapturedPlan::capture(PlanChild::Row(left.as_ref())));
+                        left.close();
+                        self.state = RowSetFilterState::Done { pending_error: None };
+                        return Ok(None);
+                    };
+                    if let Some(allow_pos) = batch_allow_positional {
+                        let mut batch_bytes = estimate_record(&first_pair.0);
+                        buffered_left.push_back(first_pair);
+                        let batch_budget = spill_memory
+                            .limit()
+                            .map(|limit| limit.saturating_sub(MIN_SPILL_HEADROOM).clamp(8 * 1024, 256 * 1024))
+                            .unwrap_or(256 * 1024);
+                        while buffered_left.len() < batch_cap && batch_bytes < batch_budget && left.has_buffered_input()
+                        {
+                            match left.next() {
+                                Ok(Some(rec)) => {
+                                    batch_bytes = batch_bytes.saturating_add(estimate_record(&rec));
+                                    buffered_left.push_back((rec, allow_pos));
+                                }
+                                Ok(None) => break,
+                                Err(err) => {
+                                    buffered_error = Some(err);
+                                    break;
+                                }
+                            }
+                        }
+                        if buffered_left.len() > 1 {
+                            let mut by_part: Vec<Vec<Vec<u8>>> = (0..num_parts).map(|_| Vec::new()).collect();
+                            for (rec, allow_p) in &buffered_left {
+                                encode_probe_key(rec, *allow_p, uniform_ref, &mut key_buf);
+                                if consumed
+                                    .get(key_buf.as_slice())
+                                    .is_some_and(|(_, cached_r)| cached_r.is_some())
+                                {
+                                    continue;
+                                }
+                                if prefetched_counts.contains_key(key_buf.as_slice()) {
+                                    continue;
+                                }
+                                let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
+                                if let Some((_, map, _)) = cached_parts.iter().find(|(cp, _, _)| *cp == p) {
+                                    prefetched_counts
+                                        .insert(key_buf.clone(), map.get(key_buf.as_slice()).copied().unwrap_or(0));
+                                    continue;
+                                }
+                                prefetched_counts.insert(key_buf.clone(), 0);
+                                by_part[p].push(key_buf.clone());
+                            }
+                            let mut scan_key = Vec::new();
+                            for (p, keys) in by_part.into_iter().enumerate() {
+                                if keys.is_empty() {
+                                    continue;
+                                }
+                                let Some(ref seg) = segments[p] else {
+                                    continue;
+                                };
+                                let mut reader = SpillBlockReader::open(seg.clone());
+                                while !reader.is_exhausted() {
+                                    reader.read_bytes_into(&mut scan_key).map_err(spill_io_error)?;
+                                    let count = u64::from_le_bytes(reader.fixed().map_err(spill_io_error)?) as usize;
+                                    if let Some(slot) = prefetched_counts.get_mut(scan_key.as_slice()) {
+                                        *slot = slot.saturating_add(count);
+                                    }
+                                }
+                            }
+                        }
+                        batch_cap = (batch_cap.saturating_mul(4)).min(4096);
+                    } else {
+                        buffered_left.push_back(first_pair);
+                    }
+                }
+                let (record, allow_positional) = buffered_left.pop_front().unwrap();
                 encode_probe_key(&record, allow_positional, uniform_ref, &mut key_buf);
                 let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
-                let (emit, record_consumed) = match self.mode {
+                let mut resolve_right = |key: &[u8]| -> StreamResult<usize> {
+                    if let Some(&r) = prefetched_counts.get(key) {
+                        return Ok(r);
+                    }
+                    Self::lookup_spilled_right_count(
+                        &segments,
+                        p,
+                        key,
+                        &mut cached_parts,
+                        &mut oversized_parts,
+                        &spill_memory,
+                    )
+                };
+                let (emit, record_consumed, cached_right_for_all) = match self.mode {
                     SetFilterMode::Intersect { all: false } => {
                         if consumed.contains_key(key_buf.as_slice()) {
-                            (false, false)
+                            (false, false, None)
                         } else {
-                            let r = Self::lookup_spilled_right_count(
-                                &segments,
-                                p,
-                                &key_buf,
-                                &mut cached_part,
-                                &spill_memory,
-                            )?;
-                            (r > 0, r > 0)
+                            let r = resolve_right(&key_buf)?;
+                            (r > 0, r > 0, Some(r))
                         }
                     }
                     SetFilterMode::Intersect { all: true } => {
-                        let used = consumed.get(key_buf.as_slice()).copied().unwrap_or(0);
-                        let r =
-                            Self::lookup_spilled_right_count(&segments, p, &key_buf, &mut cached_part, &spill_memory)?;
-                        (used < r, used < r)
+                        let (used, cached_r) = consumed.get(key_buf.as_slice()).copied().unwrap_or((0, None));
+                        let r = match cached_r {
+                            Some(r) => r,
+                            None => resolve_right(&key_buf)?,
+                        };
+                        (used < r, used < r, Some(r))
                     }
                     SetFilterMode::Except { all: false } => {
                         if consumed.contains_key(key_buf.as_slice()) {
-                            (false, false)
+                            (false, false, None)
                         } else {
-                            let r = Self::lookup_spilled_right_count(
-                                &segments,
-                                p,
-                                &key_buf,
-                                &mut cached_part,
-                                &spill_memory,
-                            )?;
-                            (r == 0, r == 0)
+                            let r = resolve_right(&key_buf)?;
+                            (r == 0, r == 0, Some(r))
                         }
                     }
                     SetFilterMode::Except { all: true } => {
-                        let used = consumed.get(key_buf.as_slice()).copied().unwrap_or(0);
-                        let r =
-                            Self::lookup_spilled_right_count(&segments, p, &key_buf, &mut cached_part, &spill_memory)?;
-                        if used < r { (false, true) } else { (true, false) }
+                        let (used, cached_r) = consumed.get(key_buf.as_slice()).copied().unwrap_or((0, None));
+                        let r = match cached_r {
+                            Some(r) => r,
+                            None => resolve_right(&key_buf)?,
+                        };
+                        if used < r {
+                            (false, true, Some(r))
+                        } else {
+                            (true, false, Some(r))
+                        }
                     }
                 };
                 if record_consumed {
@@ -748,14 +897,17 @@ impl RowSetFilter {
                     let current_items = consumed.len();
                     match consumed.entry_ref(key_buf.as_slice()) {
                         EntryRef::Occupied(mut entry) => {
-                            *entry.get_mut() = entry.get().saturating_add(1);
+                            let (used, cached_r) = entry.get_mut();
+                            *used = used.saturating_add(1);
+                            if cached_r.is_none() {
+                                *cached_r = cached_right_for_all;
+                            }
                         }
                         EntryRef::Vacant(entry) => {
                             let bytes = SETOP_KEY_OVERHEAD.saturating_add(key_buf.len());
                             let mut admit =
                                 try_admit_spillable(&mut consumed_res, bytes, current_items, None, true, soft_limit)?;
-                            if matches!(admit, SpillAdmission::Spill) && cached_part.is_some() {
-                                cached_part = None;
+                            while matches!(admit, SpillAdmission::Spill) && cached_parts.pop_front().is_some() {
                                 admit = try_admit_spillable(
                                     &mut consumed_res,
                                     bytes,
@@ -768,14 +920,27 @@ impl RowSetFilter {
                             if matches!(admit, SpillAdmission::Spill) {
                                 overflowed = true;
                             } else {
-                                entry.insert(1);
+                                entry.insert((1, cached_right_for_all));
                             }
                         }
                     }
                     if overflowed {
-                        drop(cached_part);
-                        Self::apply_consumed_to_segments(&mut segments, consumed, self.mode, &spill_memory)?;
+                        drop(cached_parts);
+                        drop(prefetched_counts);
+                        let delta: HashMap<Vec<u8>, usize> = consumed
+                            .into_iter()
+                            .filter_map(|(k, (used, _))| (used > 0).then_some((k, used)))
+                            .collect();
+                        Self::apply_consumed_to_segments(&mut segments, delta, self.mode, &spill_memory)?;
                         drop(consumed_res);
+                        if !buffered_left.is_empty() || buffered_error.is_some() {
+                            let front = buffered_left.into_iter().map(|(r, _)| r).collect();
+                            left = Box::new(PrependRecordStream {
+                                front,
+                                front_error: buffered_error,
+                                rest: left,
+                            });
+                        }
                         self.state = Self::run_spilled(
                             left,
                             segments,
@@ -797,7 +962,12 @@ impl RowSetFilter {
                         spill_memory,
                         consumed,
                         consumed_res,
-                        cached_part,
+                        cached_parts,
+                        oversized_parts,
+                        buffered_left,
+                        buffered_error,
+                        prefetched_counts,
+                        batch_cap,
                         key_buf,
                         left_probe,
                     };

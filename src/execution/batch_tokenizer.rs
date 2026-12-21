@@ -50,10 +50,22 @@ pub(crate) fn tokenize_line_into(line: &[u8], fields: &mut Vec<(usize, usize)>) 
             b'[' => {
                 let start = pos;
                 pos += 1;
-                if let Some(offset) = memchr::memchr(b']', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
+                match memchr::memchr(b']', &line[pos..]).map(|offset| pos + offset + 1) {
+                    Some(end) if end == len || line[end].is_ascii_whitespace() => {
+                        pos = end;
+                    }
+                    None => {
+                        pos = len;
+                    }
+                    Some(_) => {
+                        // A `]` followed immediately by non-whitespace (e.g. `[::1]:443`) belongs
+                        // to a single whitespace-delimited token rather than a bracketed timestamp.
+                        if let Some(offset) = memchr::memchr3(b' ', b'\t', b'"', &line[start..]) {
+                            pos = start + offset;
+                        } else {
+                            pos = len;
+                        }
+                    }
                 }
                 fields.push((start, pos));
             }

@@ -58,6 +58,7 @@ pub(crate) use merge::{PARALLEL_MERGE_MIN_GROUPS, run_parallel};
 pub(crate) use spill::{GroupConsumeResult, GroupSpillPartitions, SpilledGroupOutputStream};
 pub(crate) use state::PartialAggregateState;
 pub(crate) use top_n::TopNPruneSpec;
+pub(crate) use ungrouped_spill::UngroupedSpill;
 
 const SPILL_OUTPUT_BATCH_ROWS: usize = 4096;
 
@@ -161,7 +162,7 @@ impl BatchGroupByOperator {
     }
 
     pub(crate) fn consume_partial(mut self) -> StreamResult<PartialAggregateState> {
-        match self.consume_state_with_spill(None, None)? {
+        match self.consume_state_with_spill(None, None, false)?.0 {
             GroupConsumeResult::InMemory(state) => Ok(*state),
             GroupConsumeResult::Spilled(_) | GroupConsumeResult::UngroupedBatch(_) => {
                 unreachable!("spill disabled when spill_cfg is None")
@@ -177,7 +178,23 @@ impl BatchGroupByOperator {
         spill_cfg: Option<(usize, usize)>,
         soft_flush_bytes: Option<usize>,
     ) -> StreamResult<GroupConsumeResult> {
-        self.consume_state_with_spill(spill_cfg, soft_flush_bytes)
+        self.consume_state_with_spill(spill_cfg, soft_flush_bytes, false)
+            .map(|(r, _)| r)
+    }
+
+    /// Like [`Self::consume_partial_or_spill`], but when the child stream fails after yielding one
+    /// or more batches (used by parallel `SELECT DISTINCT`), returns the accumulated valid prefix
+    /// alongside the error so rows strictly preceding the failing line are still emitted.
+    pub(crate) fn consume_partial_or_spill_preserving_prefix(
+        mut self,
+        spill_cfg: Option<(usize, usize)>,
+        soft_flush_bytes: Option<usize>,
+    ) -> Result<GroupConsumeResult, (Option<GroupConsumeResult>, StreamError)> {
+        match self.consume_state_with_spill(spill_cfg, soft_flush_bytes, true) {
+            Ok((res, None)) => Ok(res),
+            Ok((res, Some(err))) => Err((Some(res), err)),
+            Err(err) => Err((None, err)),
+        }
     }
 
     fn group_spill_hook_rows(&self) -> Option<usize> {
@@ -192,7 +209,8 @@ impl BatchGroupByOperator {
         &mut self,
         spill_cfg: Option<(usize, usize)>,
         soft_flush_bytes: Option<usize>,
-    ) -> StreamResult<GroupConsumeResult> {
+        preserve_prefix_on_error: bool,
+    ) -> StreamResult<(GroupConsumeResult, Option<StreamError>)> {
         let defs: Vec<_> = self.aggregates.iter().map(AggregateDef::from_named_aggregate).collect();
         let spill_hook_rows = self.group_spill_hook_rows();
         let spill_budget_ok =
@@ -220,7 +238,17 @@ impl BatchGroupByOperator {
         let mut dict_groups = Vec::new();
         let mut row_vars = Variables::new();
         let child_scopes = self.child.scopes().to_vec();
-        while let Some(batch) = self.child.next_batch()? {
+        let mut deferred_error: Option<StreamError> = None;
+        loop {
+            let batch = match self.child.next_batch() {
+                Ok(Some(batch)) => batch,
+                Ok(None) => break,
+                Err(err) if preserve_prefix_on_error => {
+                    deferred_error = Some(err);
+                    break;
+                }
+                Err(err) => return Err(err),
+            };
             let sources: Vec<_> = defs
                 .iter()
                 .map(|def| resolve_extraction(&def.extraction, &batch, &child_scopes, &self.variables))
@@ -349,7 +377,13 @@ impl BatchGroupByOperator {
                             &expression.expression_value_impl(&row_vars, Some(&self.variables), &self.registry)?,
                         )?,
                         InputSource::RecordCapture => {
-                            accumulator.accumulate(&Value::Object(Box::new(row_vars.clone())))?
+                            let mut captured = Variables::default();
+                            for (k, v) in row_vars.iter() {
+                                if !matches!(v, Value::Missing) {
+                                    captured.insert(k.clone(), v.clone());
+                                }
+                            }
+                            accumulator.accumulate(&Value::Object(Box::new(captured)))?
                         }
                     }
                     match update_charge(&mut state.reservation, accumulator, previous) {
@@ -398,16 +432,16 @@ impl BatchGroupByOperator {
             let names = state.names.clone();
             let batch = us.finish(&mut state.accumulators[..stride], names)?;
             drop(state);
-            Ok(GroupConsumeResult::UngroupedBatch(batch))
+            Ok((GroupConsumeResult::UngroupedBatch(batch), deferred_error))
         } else if let Some(mut sp) = spill {
             if state.len() > 0 {
                 sp.flush_state(&mut state)?;
             }
             drop(state);
-            Ok(GroupConsumeResult::Spilled(sp.finish()?))
+            Ok((GroupConsumeResult::Spilled(sp.finish()?), deferred_error))
         } else {
             state.reservation.flush_headroom();
-            Ok(GroupConsumeResult::InMemory(Box::new(state)))
+            Ok((GroupConsumeResult::InMemory(Box::new(state)), deferred_error))
         }
     }
 }
@@ -432,8 +466,8 @@ impl BatchStream for BatchGroupByOperator {
             .limit()
             .filter(|&b| b >= MIN_HASH_SPILL_BUDGET)
             .map(|b| (b / 3).max(16 * 1024));
-        let consumed = match self.consume_state_with_spill(spill_cfg, soft_flush) {
-            Ok(res) => res,
+        let consumed = match self.consume_state_with_spill(spill_cfg, soft_flush, false) {
+            Ok((res, _)) => res,
             Err(error) => {
                 self.child.close();
                 return Err(error);

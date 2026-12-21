@@ -4,6 +4,15 @@
 
 ### Breaking Changes
 
+- **Duplicate table names or aliases in `FROM` / `JOIN` are rejected**:
+  - `SELECT count(*) FROM t JOIN t ON t.id = t.id` (and `FROM t, t`, `FROM a x JOIN b x`, `FROM t JOIN (...) AS t`) previously compiled into a cross join against the single alias. Duplicate names/aliases (including `AT` ordinality aliases) now fail with `table name or alias \`...\` is specified more than once; assign distinct aliases to each table`.
+- **`json_extract`, `json_extract_scalar`, and `json_size` reject invalid or unsupported JSONPath syntax and support quoted keys**:
+  - Quoted member names (`$["x-id"]`, `$['x-id']`, `$."a.b"`, `$.'a.b'`) are now supported. Malformed or unsupported paths (missing leading `$`, `$[*]`, `$.a[-1]`, `$.a[foo]`, `$..a`, trailing `.`, unclosed quotes/brackets) now return an error instead of `NULL`.
+- **`round(int, decimals)` preserves `Int64` precision**:
+  - Passing an `Int64` value to 2-arg `round` now returns `Int64` (checked for overflow, rounding half away from zero) instead of converting through `Float64`.
+- **`HttpRequest` Rust API uses `Cow<'static, str>` for method and version; internal `DataSource::SpooledStdin` added**:
+  - `HttpRequest.http_method` and `HttpRequest.http_version` changed from `&'static str` to `std::borrow::Cow<'static, str>` (keeping zero-allocation `Cow::Borrowed` for standard methods and versions while accepting RFC 9110 extension methods such as `PROPFIND`/`PRI` and `HTTP/<digits>[.<digits>]` versions).
+  - `DataSource` gained a `#[doc(hidden)]` `SpooledStdin(StdinSpool, String, String)` variant backed by an anonymous unlinked temporary file.
 - **Output columns without a name are `_N`, their position in the `SELECT` list counted from 1**:
   - `SELECT id + 1, upper(s)` returns `_1` and `_2`. Scalar projections and `SELECT VALUE [...]` used to count from 0 (`_0`, `_1`), aggregates counted from 1, and a `GROUP BY` expression was numbered by its place in `GROUP BY`. Queries that read `_0`, or a grouped column by its `GROUP BY` position, need the new name or an alias.
 - **`HAVING` rejects a column that a group does not have**:
@@ -14,6 +23,40 @@
 
 ### Bug Fixes
 
+- **Join regressions, spill reliability, and `stdin` / `GROUP BY` / `DISTINCT` streaming**:
+  - Eliminated the `O(N * M)` blowup on `HashJoin` when join keys contain `NULL`/`MISSING` alongside fallible residuals (such as `a.x >= b.x`, arithmetic `a.x + 1 >= b.x`, and casts) across batch, Grace spill, and row pipelines (`HashJoinStream`) while preserving `UNKNOWN AND err` semantics: unified `ValueSummary` (type masks + exact `i64` interval bounds) skips absent-key error scans whenever the residual is provably error-free for the observed domains, `Constant(false)` short-circuits before fallible conjuncts, Grace Hash Join absent-key scans chunk row buffers and break on the error cutoff, and `build_tables` reserves spill headroom across the narrow left-build memory window.
+  - Eliminated the streaming-join/set-op slowdown when `stdin` is queried with `LIMIT` and a spilled right side under `--max-memory` (including CSV `stdin` and `--on-error skip`): right spill records are length-prefixed so non-matching rows skip decoding, non-blocking buffered left batches grow exponentially (1..=4096) only when a complete non-blocking record is already buffered (never blocking an open pipe on partial or malformed trailing input), and spilled partitions reuse a bounded LRU cache without reopening oversized partitions.
+  - Unbudgeted `HashJoin` builds (no `--max-memory`) that exceed the 512 MiB default ceiling now spill to Grace Hash Join instead of failing with `query exceeded memory budget`, keeping the unbudgeted dense append fast path when below the ceiling.
+  - Bare nested paths on the right side of a join (such as `SELECT o.q FROM b JOIN a ...`, including `LEFT JOIN` and root-level shadowing) no longer resolve to `NULL` due to `\0leaf\0` stripping and asymmetric leaf flattening.
+  - `columnar_top_n`, `columnar_sort`, and `batch_orderby` now build `TypedColumn::Mixed` validity bitmaps via `TypedColumn::mixed_from_values` (with defense-in-depth `all_present` scanning) so `NULL` join keys from `ORDER BY ... LIMIT` subqueries/CTEs no longer match `0` or `""`.
+  - Multi-read `stdin` spooling now uses an anonymous `tempfile::tempfile()` with positional reads (`pread`/`seek_read`) instead of a named `logq-stdin-*` file, so SIGINT/SIGTERM/SIGHUP never leaves raw log data in the temp directory.
+  - Row-pipeline `GroupByStream` now supports external grouped and ungrouped spill under `--max-memory` (preserving first-occurrence order).
+  - Staged `ErrorTracker` around speculative eager join builds so `--on-error skip` does not double-count skipped lines on fallback/retry, and guarded row-reader UTF-8 BOM stripping to `line_number == 1` so mid-file BOMs after skipped invalid UTF-8 lines are not stripped.
+  - Parallel `SELECT DISTINCT` preserves and emits valid distinct rows strictly preceding a malformed input line before returning the error, matching sequential execution.
+- **Planner, parser, `CASE`, functions, aggregates, and casts**:
+  - `LIMIT 0` in batch execution retains statically known output column names so `UNION ALL` right branches keep their columns and `FULL JOIN` does not panic.
+  - `SELECT u.* ... ORDER BY k` on joins no longer falls back to another table's `k` when `u.k` is missing.
+  - `GROUP AS g` binds `Aggregate::GroupAs(Named::Star)`, preserves original input rows without injecting missing keys or `g: null`, and omits `Value::Missing` entries during `RecordCapture`.
+  - `NULL` and `MISSING` literals are accepted in boolean positions (`WHERE`, `ON`, `HAVING`, `CASE`, `AND`/`OR`/`NOT`) and treated as error-free three-valued `UNKNOWN` (not two-valued).
+  - Multi-branch simple `CASE` with non-leaf operands lowers to `Expression::SimpleCase` instead of duplicating the operand per `WHEN`, keeping nested `CASE` linear and evaluating the operand once.
+  - `percentile_disc` and `approx_percentile` accept arbitrary expressions in `WITHIN GROUP (ORDER BY expr [ASC|DESC])`, and `discrete_percentile_index` computes exact decimal `ceil(len * p)` in `u128` (so e.g. `25 * 0.28 = 7`, not `8`).
+  - Left-factored `(expr)` / `(query)` and `IN (...)` parsing so nested `IN ((SELECT ...), 1)` runs in linear time, bounded `WITH` chains with `ChainGuard`, and enforced `MAX_PLAN_DEPTH = 512` (with iterative `node_count_capped` / `depth_capped`) so thousands of chained CTEs fail cleanly instead of overflowing the stack.
+  - `MIN` and `MAX` compare `Host` and `HttpRequest` values via their string representation to match `ORDER BY` (and `Array`/`Object` continue to tie as in `ORDER BY`).
+  - `round` divides/multiplies by `10^(-d)` for negative float decimals (avoiding `1e-5` rounding drift) and uses exact `i128` rounding for `Int64`.
+  - `url_port` returns explicit default ports (`:80`, `:443`), `url_path` / `url_path_segments` / `url_path_bucket` keep leading-`/` relative paths (`//wp-login.php`, `///etc/passwd`) and dot-segments (`/static/../../etc/passwd`) verbatim without `Url::join` normalization, `url_host` strips IPv6 brackets, and `host.rs` strips brackets on `Host` and IP arguments.
+  - `json_extract` and `json_extract_scalar` navigate raw validated JSON slices (last-key-wins on duplicate keys) so integers wider than 64 bits are preserved verbatim.
+  - `array_join` formats nested `Array` and `Object` elements as JSON instead of `"array"` / `"object"`.
+  - `CAST` and `try_cast` support converting `DateTime`, `Host`, and `HttpRequest` to `VARCHAR`; `time_bucket` accepts singular and plural unit names for any count; `now()` is pinned to a single UTC timestamp at query execution start across all rows and subqueries (while keeping `Volatility::Volatile`).
+  - Updated `docs/functions.md` (`regexp_replace` capture expansion, `now()` pinning, `url_port`, `json_*` JSONPath subset, `typeof` returning `'integer'`) and `README.md` (naive `datetime:` UTC default).
+- **CSV, tokenizer, log formats, diagnostics, threads, table output, and clippy**:
+  - Chunked CSV framing (`read_csv_chunk`) tracks `AfterClosingQuoteCr` and `SkipToNewline` to match `CsvRecordReader` + `discard_to_newline` under `--on-error skip` after malformed quotes.
+  - Fixed-format tokenizer treats `[...]` as a bracketed token only when `]` is followed by EOF or ASCII whitespace, so IPv6 endpoints like `[::1]:443` stay intact without shifting subsequent columns.
+  - `clf` and `combined` accept TLS probes, single-word requests (`"GET"`), empty/dash/trailing-space requests without failing the query; fixed-format `request` parsing treats `"-"` and `"- - -"` (ELB TCP/SSL listeners) as `NULL`, allows spaces inside URLs via `rsplit_once`, and accepts RFC 9110 extension methods and `HTTP/<major>[.<minor>]` versions.
+  - User-defined `--format-file` `datetime:` formats without timezone specifiers parse as naive UTC timestamps (while offset-bearing formats such as `clf`/`combined` still require offsets), and both row and batch regex readers report the underlying `RegexFormatError` detail identically.
+  - Fixed UTF-8 char-boundary panic in `diagnostics::subquery_offset` when queries contain non-ASCII text before a failing scalar subquery, and clamped `diagnostic::render` offsets to a char boundary.
+  - Clamped `resolve_threads` to `MAX_THREADS = 1024` (reused in `pipeline/source.rs` and `parallel.rs`) and switched worker-count multipliers to `saturating_mul` so extreme `--threads` values such as `usize::MAX` do not panic or overflow.
+  - `--output table` renders a single `(empty)` column with `{}` cells when a query returns column-less rows (such as `{}`) instead of printing nothing.
+  - Resolved Rust/clippy 1.100.1 warnings in `batch_hash_join/grace_spill.rs`, `stream/group_by.rs`, and `tests/lean_differential.rs`.
 - **Function volatility, `DISTINCT` argument matching, and JSON integer exactness**:
   - Added `Volatility` (`Immutable` / `Volatile`) metadata to `FunctionRegistry` (`register` defaults to `Volatile` for custom UDFs; `register_with_volatility` opts pure UDFs into `Immutable`; `rand`, `random`, `shuffle`, and `now` are marked `Volatile`). The planner no longer deduplicates volatile aggregates (such as `SELECT sum(random()) + 0 AS a, sum(random()) + 0 AS b FROM it`), `HAVING`/`ORDER BY` volatile aggregates, `SELECT DISTINCT ... ORDER BY` volatile expressions, or `ORDER BY` hidden/reused volatile expressions.
   - `same_expression` compares `FuncCall` and `DistinctFuncCall` argument lists directly (including `SelectExpression::Star` and aliases) instead of skipping stars via `for_each_child`, so `SELECT DISTINCT count(*) AS n ... ORDER BY count()` and `SELECT DISTINCT upper('a') AS r ... ORDER BY upper('a', *)` are rejected rather than matching `count(*)` / `upper('a')`.

@@ -22,7 +22,7 @@ impl InputSlots {
     /// Private names also protect earlier, different inputs from alias collisions.
     /// The caller inserts the projection at its original SELECT-list position.
     pub(super) fn bind_projection(&mut self, aggregate: &mut Aggregate, projections: &[Named]) -> Option<Named> {
-        let (expression, alias) = match aggregate {
+        let (expression, alias, is_percentile) = match aggregate {
             Aggregate::Avg(Named::Expression(expression, alias))
             | Aggregate::Count(Named::Expression(expression, alias))
             | Aggregate::Sum(Named::Expression(expression, alias))
@@ -33,9 +33,15 @@ impl InputSlots {
             | Aggregate::ApproxCountDistinct(Named::Expression(expression, alias))
             | Aggregate::CountDistinct(Named::Expression(expression, alias))
             | Aggregate::SumDistinct(Named::Expression(expression, alias))
-            | Aggregate::AvgDistinct(Named::Expression(expression, alias)) => (expression.clone(), alias.clone()),
-            Aggregate::PercentileDisc(_, path, _) | Aggregate::ApproxPercentile(_, path, _) => {
-                (Expression::Variable(path.clone()), Some(path.unwrap_last()))
+            | Aggregate::AvgDistinct(Named::Expression(expression, alias)) => {
+                (expression.clone(), alias.clone(), false)
+            }
+            Aggregate::PercentileDisc(_, expr, _) | Aggregate::ApproxPercentile(_, expr, _) => {
+                let alias = match expr {
+                    Expression::Variable(path) => Some(path.unwrap_last()),
+                    _ => None,
+                };
+                (expr.clone(), alias, true)
             }
             _ => return None,
         };
@@ -47,13 +53,18 @@ impl InputSlots {
             let previous_output = alias.clone().unwrap_or_else(|| unnamed_column(index));
             previous_output == output && (previous != &expression || !matches!(expression, Expression::Variable(_)))
         });
-        let needs_variable_binding = matches!(&expression, Expression::Variable(path)
-            if !matches!(path.path_segments.as_slice(), [PathSegment::AttrName(name)] if name == &output));
+        let needs_variable_binding = match &expression {
+            Expression::Variable(path) => {
+                !matches!(path.path_segments.as_slice(), [PathSegment::AttrName(name)] if name == &output)
+            }
+            _ => is_percentile,
+        };
         if !collision && !needs_variable_binding {
             return None;
         }
 
-        let bound_output = if collision {
+        let force_private = collision || (is_percentile && !matches!(&expression, Expression::Variable(_)));
+        let bound_output = if force_private {
             loop {
                 let candidate = format!("__logq_aggregate_input_{}", self.next);
                 self.next += 1;
@@ -79,7 +90,9 @@ impl InputSlots {
             | Aggregate::AvgDistinct(input) => {
                 *input = Named::Expression(Expression::Variable(path), Some(bound_output.clone()));
             }
-            Aggregate::PercentileDisc(_, input, _) | Aggregate::ApproxPercentile(_, input, _) => *input = path,
+            Aggregate::PercentileDisc(_, input, _) | Aggregate::ApproxPercentile(_, input, _) => {
+                *input = Expression::Variable(path);
+            }
             _ => unreachable!("only supported aggregate arguments can collide"),
         }
         Some(Named::Expression(expression, Some(bound_output)))

@@ -361,6 +361,22 @@ impl TableCollector {
 
     fn render<W: Write>(self, writer: W, query: &str) -> AppResult<()> {
         if self.columns.is_empty() {
+            if self.rows.is_empty() {
+                return Ok(());
+            }
+            let mut out = BufWriter::new(writer);
+            let widths = [7usize];
+            let header = [Cow::Borrowed("(empty)")];
+            let cell = [Cow::Borrowed("{}")];
+            write_border(&mut out, &widths)?;
+            write_visual_row(&mut out, &header, &widths)?;
+            write_border(&mut out, &widths)?;
+            for row in self.rows.into_rows().map_err(|e| render_runtime_error(query, e))? {
+                let _ = row.map_err(|e| render_runtime_error(query, e))?;
+                write_visual_row(&mut out, &cell, &widths)?;
+            }
+            write_border(&mut out, &widths)?;
+            out.flush().map_err(AppError::WriteIo)?;
             return Ok(());
         }
         let mut out = BufWriter::new(writer);

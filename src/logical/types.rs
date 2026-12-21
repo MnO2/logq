@@ -112,14 +112,16 @@ impl Node {
         }
     }
 
-    /// Count logical plan nodes up to `cap`, stopping early so exponential CTE expansions
-    /// can be rejected before cloning huge trees.
+    /// Count logical plan nodes up to `cap`, stopping early and traversing iteratively so
+    /// exponential or deeply chained CTE expansions cannot OOM or overflow the stack.
     pub(crate) fn node_count_capped(&self, cap: usize) -> usize {
-        fn visit(node: &Node, acc: &mut usize, cap: usize) {
-            if *acc >= cap {
-                return;
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            if count >= cap {
+                break;
             }
-            *acc += 1;
+            count += 1;
             match node {
                 Node::DataSource(..) => {}
                 Node::Filter(_, child)
@@ -130,7 +132,7 @@ impl Node {
                 | Node::OrderBy(_, _, child)
                 | Node::Distinct(child)
                 | Node::Alias(_, _, _, child)
-                | Node::Unnest { source: child, .. } => visit(child, acc, cap),
+                | Node::Unnest { source: child, .. } => stack.push(child),
                 Node::CrossJoin(l, r)
                 | Node::LeftJoin(l, r, _)
                 | Node::RightJoin(l, r, _)
@@ -138,18 +140,59 @@ impl Node {
                 | Node::Union(l, r, _)
                 | Node::Intersect(l, r, _, _)
                 | Node::Except(l, r, _, _) => {
-                    visit(l, acc, cap);
-                    visit(r, acc, cap);
+                    stack.push(r);
+                    stack.push(l);
                 }
                 Node::HashJoin { left, right, .. } => {
-                    visit(left, acc, cap);
-                    visit(right, acc, cap);
+                    stack.push(right);
+                    stack.push(left);
                 }
             }
         }
-        let mut count = 0;
-        visit(self, &mut count, cap);
         count
+    }
+
+    /// Measure maximum plan depth up to `cap` iteratively so deeply chained CTEs can be rejected
+    /// before recursive optimization, cloning, physical lowering, or drop.
+    pub(crate) fn depth_capped(&self, cap: usize) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack = vec![(self, 1usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > max_depth {
+                max_depth = depth;
+                if max_depth >= cap {
+                    return cap;
+                }
+            }
+            let next = depth + 1;
+            match node {
+                Node::DataSource(..) => {}
+                Node::Filter(_, child)
+                | Node::Map(_, child)
+                | Node::GroupBy(_, _, child)
+                | Node::Limit(_, child)
+                | Node::Offset(_, child)
+                | Node::OrderBy(_, _, child)
+                | Node::Distinct(child)
+                | Node::Alias(_, _, _, child)
+                | Node::Unnest { source: child, .. } => stack.push((child, next)),
+                Node::CrossJoin(l, r)
+                | Node::LeftJoin(l, r, _)
+                | Node::RightJoin(l, r, _)
+                | Node::FullJoin(l, r, _)
+                | Node::Union(l, r, _)
+                | Node::Intersect(l, r, _, _)
+                | Node::Except(l, r, _, _) => {
+                    stack.push((r, next));
+                    stack.push((l, next));
+                }
+                Node::HashJoin { left, right, .. } => {
+                    stack.push((right, next));
+                    stack.push((left, next));
+                }
+            }
+        }
+        max_depth
     }
 
     pub(crate) fn physical(&self) -> Box<execution::Node> {
@@ -315,6 +358,11 @@ pub(crate) enum Expression {
     Subquery(Box<Node>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
+    SimpleCase {
+        operand: Box<Expression>,
+        branches: Vec<(Expression, Expression)>,
+        else_expr: Option<Box<Expression>>,
+    },
 }
 
 impl Expression {
@@ -351,6 +399,15 @@ impl Expression {
             Expression::NullIf(left, right) => {
                 Box::new(execution::Expression::NullIf(left.physical(), right.physical()))
             }
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => Box::new(execution::Expression::SimpleCase {
+                operand: operand.physical(),
+                branches: branches.iter().map(|(w, t)| (*w.physical(), *t.physical())).collect(),
+                else_expr: else_expr.as_deref().map(Expression::physical),
+            }),
         }
     }
 
@@ -381,6 +438,15 @@ impl Expression {
             Expression::Cast(inner, ty) => Expression::Cast(Box::new(f(*inner)), ty),
             Expression::Coalesce(exprs) => Expression::Coalesce(exprs.into_iter().map(&mut *f).collect()),
             Expression::NullIf(l, r) => Expression::NullIf(Box::new(f(*l)), Box::new(f(*r))),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => Expression::SimpleCase {
+                operand: Box::new(f(*operand)),
+                branches: branches.into_iter().map(|(w, t)| (f(w), f(t))).collect(),
+                else_expr: else_expr.map(|e| Box::new(f(*e))),
+            },
         }
     }
 
@@ -411,6 +477,17 @@ impl Expression {
             Expression::Cast(inner, _) => inner.is_deterministic(registry),
             Expression::Coalesce(exprs) => exprs.iter().all(|e| e.is_deterministic(registry)),
             Expression::NullIf(l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.is_deterministic(registry)
+                    && branches
+                        .iter()
+                        .all(|(w, t)| w.is_deterministic(registry) && t.is_deterministic(registry))
+                    && else_expr.as_deref().is_none_or(|e| e.is_deterministic(registry))
+            }
         }
     }
 }
@@ -608,8 +685,8 @@ pub(crate) enum Aggregate {
     SumDistinct(Named),
     AvgDistinct(Named),
     ApproxCountDistinct(Named),
-    PercentileDisc(OrderedFloat<f64>, ast::PathExpr, Ordering),
-    ApproxPercentile(OrderedFloat<f64>, ast::PathExpr, Ordering),
+    PercentileDisc(OrderedFloat<f64>, Expression, Ordering),
+    ApproxPercentile(OrderedFloat<f64>, Expression, Ordering),
     GroupAs(Named),
 }
 
@@ -639,14 +716,24 @@ impl Aggregate {
             Aggregate::AvgDistinct(named) => {
                 execution::Aggregate::AvgDistinct(execution::AvgDistinctAggregate::new(), *named.physical())
             }
-            Aggregate::PercentileDisc(percentile, column_name, ordering) => execution::Aggregate::PercentileDisc(
-                execution::PercentileDiscAggregate::new(*percentile, ordering.physical()),
-                column_name.unwrap_last(),
-            ),
-            Aggregate::ApproxPercentile(percentile, column_name, ordering) => execution::Aggregate::ApproxPercentile(
-                execution::ApproxPercentileAggregate::new(*percentile, ordering.physical()),
-                column_name.unwrap_last(),
-            ),
+            Aggregate::PercentileDisc(percentile, expr, ordering) => {
+                let Expression::Variable(column_name) = expr else {
+                    unreachable!("aggregate_input binds non-variable percentile expressions before physical lowering");
+                };
+                execution::Aggregate::PercentileDisc(
+                    execution::PercentileDiscAggregate::new(*percentile, ordering.physical()),
+                    column_name.unwrap_last(),
+                )
+            }
+            Aggregate::ApproxPercentile(percentile, expr, ordering) => {
+                let Expression::Variable(column_name) = expr else {
+                    unreachable!("aggregate_input binds non-variable percentile expressions before physical lowering");
+                };
+                execution::Aggregate::ApproxPercentile(
+                    execution::ApproxPercentileAggregate::new(*percentile, ordering.physical()),
+                    column_name.unwrap_last(),
+                )
+            }
         }
     }
 }

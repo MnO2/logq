@@ -282,7 +282,7 @@ pub(super) fn render_planning_error(
         ParseError::InvalidPercentile { func, .. } => (
             find_identifier(query, func),
             "invalid percentile aggregate",
-            Some("use `percentile_disc(p) WITHIN GROUP (ORDER BY col)`".to_string()),
+            Some("use `percentile_disc(p) WITHIN GROUP (ORDER BY expr)`".to_string()),
         ),
         ParseError::DuplicateCte(_) => (
             find_identifier(query, "with"),
@@ -414,7 +414,7 @@ fn subquery_offset(query: &str) -> usize {
             let abs = start + rel;
             let rest = query[abs + 1..].trim_start_matches(|c: char| c.is_whitespace() || c == '(');
             for kw in ["select", "with"] {
-                if rest.len() >= kw.len()
+                if rest.is_char_boundary(kw.len())
                     && rest[..kw.len()].eq_ignore_ascii_case(kw)
                     && !rest[kw.len()..].chars().next().is_some_and(is_ident_char)
                 {

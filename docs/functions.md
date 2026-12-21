@@ -84,7 +84,7 @@ The binary concatenation operator `||` concatenates two strings (propagating `NU
 | `regexp_like(s, pattern)` | 2 | `true` if `s` matches regex `pattern`. |
 | `regexp_extract(s, pattern[, group])` | 2–3 | First match (or capture group `group`, default `0`), or `NULL`. |
 | `regexp_extract_all(s, pattern)` | 2 | Array of all non-overlapping matches of `pattern` in `s`. |
-| `regexp_replace(s, pattern, replacement)` | 3 | Replace all matches of `pattern` in `s` with `replacement`. |
+| `regexp_replace(s, pattern, replacement)` | 3 | Replace all matches of `pattern` in `s` with `replacement` (supports Rust `regex` capture expansions `$0`, `$1`, `$name`, `${name}`; unknown names expand to `""`; write `$$` for a literal `$`). |
 | `regexp_split(s, pattern)` | 2 | Split `s` by regex `pattern` into an array of strings. |
 | `regexp_count(s, pattern)` | 2 | Count of non-overlapping matches of `pattern` in `s`. |
 
@@ -112,7 +112,7 @@ All timestamp functions accept both native `DateTime` values (from ELB/ALB/S3/Sq
 | `day_of_year(ts)` | 1 | Day of year `1..366` (`Int64`). |
 | `from_unixtime(epoch)` | 1 | Convert Unix epoch seconds (`Int64` or `Float64`) to UTC `DateTime`. |
 | `to_unixtime(ts)` | 1 | Convert `DateTime` / timestamp string to Unix epoch seconds (`Int64`). |
-| `now()` | 0 | Current UTC `DateTime`. |
+| `now()` | 0 | Current UTC `DateTime` (fixed at query execution start). |
 
 ## URL, Host & Network (Log Inspection)
 
@@ -121,7 +121,7 @@ URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column
 | Function | Arity | Description |
 | --- | --- | --- |
 | `url_host(url)` | 1 | Host component of a URL (`NULL` for path-relative URLs). |
-| `url_port(url)` | 1 | Port number (`Int64`) or `NULL`. |
+| `url_port(url)` | 1 | Explicit port number (`Int64`, including explicit default ports like `:80`/`:443`) or `NULL`. |
 | `url_path(url)` | 1 | Path component of a URL. |
 | `url_query(url)` | 1 | Query string component of a URL. |
 | `url_fragment(url)` | 1 | Fragment (`#...`) component of a URL. |
@@ -171,18 +171,18 @@ URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column
 | --- | --- | --- |
 | `json_parse(s)` | 1 | Validate that `s` is valid JSON text and return `s` unchanged as a string (errors on invalid JSON). |
 | `json_format(v)` | 1 | Serialize any `Value` to JSON text. |
-| `json_extract(doc, path)` | 2 | Extract JSON value at JSONPath `path` (`$.a.b[0]`). |
-| `json_extract_scalar(doc, path)` | 2 | Extract scalar at JSONPath `path` as a string (non-scalars return `NULL`). |
+| `json_extract(doc, path)` | 2 | Extract JSON value at JSONPath `path` (supports `$`, `$.key`, `$."a.b"`, `$.'a.b'`, `$["x-id"]`, `$['x-id']`, and `$[0]`; errors on invalid or unsupported syntax such as `$[*]`, `$[-1]`, or `$..a`). |
+| `json_extract_scalar(doc, path)` | 2 | Extract scalar at JSONPath `path` as a string (non-scalars return `NULL`; same JSONPath subset as `json_extract`). |
 | `json_array_length(doc)` | 1 | Length of a JSON array (`NULL` for non-arrays). |
 | `json_array_contains(doc, val)` | 2 | `true` if JSON array `doc` contains `val` (integer tokens compare with exact precision against `Int` and `Float`; decimal/exponent tokens compare as `Float`). |
-| `json_size(doc, path)` | 2 | Size of JSON array/object at `path` (`0` for scalars). |
+| `json_size(doc, path)` | 2 | Size of JSON array/object at `path` (`0` for scalars; same JSONPath subset as `json_extract`). |
 | `is_json_scalar(doc)` | 1 | `true` if `doc` is a JSON scalar (not object or array). |
 
 ## Type Inspection & Formatting
 
 | Function | Arity | Description |
 | --- | --- | --- |
-| `typeof(v)` | 1 | Type name string (`'int'`, `'float'`, `'string'`, `'boolean'`, `'datetime'`, `'array'`, `'object'`, `'null'`, `'missing'`, `'host'`, `'http_request'`). |
+| `typeof(v)` | 1 | Type name string (`'integer'`, `'float'`, `'string'`, `'boolean'`, `'datetime'`, `'array'`, `'object'`, `'null'`, `'missing'`, `'host'`, `'http_request'`). |
 | `try_cast(v, type_name)` | 2 | Cast `v` to `'int'`, `'float'`, `'varchar'`/`'string'`, `'boolean'`, or `'timestamp'`/`'datetime'`, returning `NULL` on failure instead of an error. |
 | `to_base(n, radix)` | 2 | Format `Int64` `n` in base `radix` (`2..=36`). |
 | `from_base(s, radix)` | 2 | Parse string `s` in base `radix` (`2..=36`) to `Int64`. |

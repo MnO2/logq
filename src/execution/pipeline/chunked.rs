@@ -186,13 +186,15 @@ pub(crate) enum ChunkInput {
     /// planner lets a query read stdin only once (`StdinReadMoreThanOnce`), so nothing else
     /// consumes it.
     Stdin,
+    /// Anonymous spooled `stdin` handle shared across multiple scans.
+    SpooledStdin(crate::common::types::StdinSpool),
 }
 
 impl ChunkInput {
     pub(crate) fn label(&self) -> String {
         match self {
             ChunkInput::Path(path) => path.display().to_string(),
-            ChunkInput::Stdin => "stdin".to_string(),
+            ChunkInput::Stdin | ChunkInput::SpooledStdin(_) => "stdin".to_string(),
         }
     }
 }
@@ -411,6 +413,8 @@ enum QuoteState {
     Unquoted { field_start: bool },
     InQuotes,
     AfterClosingQuote,
+    AfterClosingQuoteCr,
+    SkipToNewline,
 }
 
 /// Read quote-aware RFC 4180 CSV/TSV records into a chunk of at least `target_bytes`.
@@ -470,7 +474,7 @@ fn read_csv_chunk(
                             state = if is_field_start {
                                 QuoteState::InQuotes
                             } else {
-                                QuoteState::Unquoted { field_start: false }
+                                QuoteState::SkipToNewline
                             };
                         }
                     }
@@ -491,6 +495,8 @@ fn read_csv_chunk(
                         state = QuoteState::InQuotes;
                     } else if b == delimiter {
                         state = QuoteState::Unquoted { field_start: true };
+                    } else if b == b'\r' {
+                        state = QuoteState::AfterClosingQuoteCr;
                     } else if b == b'\n' {
                         state = QuoteState::Unquoted { field_start: true };
                         if data.len().saturating_add(cursor) >= target_bytes {
@@ -498,9 +504,35 @@ fn read_csv_chunk(
                             break;
                         }
                     } else {
-                        state = QuoteState::Unquoted { field_start: false };
+                        state = QuoteState::SkipToNewline;
                     }
                 }
+                QuoteState::AfterClosingQuoteCr => {
+                    let b = buf[cursor];
+                    cursor += 1;
+                    if b == b'\n' {
+                        state = QuoteState::Unquoted { field_start: true };
+                        if data.len().saturating_add(cursor) >= target_bytes {
+                            finished = true;
+                            break;
+                        }
+                    } else {
+                        state = QuoteState::SkipToNewline;
+                    }
+                }
+                QuoteState::SkipToNewline => match memchr::memchr(b'\n', &buf[cursor..]) {
+                    None => {
+                        cursor = buf.len();
+                    }
+                    Some(rel) => {
+                        cursor = cursor + rel + 1;
+                        state = QuoteState::Unquoted { field_start: true };
+                        if data.len().saturating_add(cursor) >= target_bytes {
+                            finished = true;
+                            break;
+                        }
+                    }
+                },
             }
         }
 
@@ -565,6 +597,7 @@ pub(crate) fn spawn_chunked_feeder(
                 let opened = match &source.input {
                     ChunkInput::Path(path) => crate::execution::datasource::open_path(path),
                     ChunkInput::Stdin => crate::execution::datasource::open_stdin(),
+                    ChunkInput::SpooledStdin(spool) => crate::execution::datasource::open_spooled_stdin(spool),
                 };
                 let raw = match opened {
                     Ok(reader) => reader,

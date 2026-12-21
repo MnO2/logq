@@ -510,7 +510,7 @@ impl DistinctKeySet {
             return acc.len_u64();
         }
 
-        let partitions = (workers * 4).max(8);
+        let partitions = workers.saturating_mul(4).max(8);
 
         // Fast path 1: all non-empty worker sets are flat-arena `StrDistinctSet` (zero re-hashing).
         if non_empty.iter().all(|s| matches!(s.inner, DistinctKeySetInner::Str(_))) {

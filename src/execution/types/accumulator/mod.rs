@@ -760,6 +760,8 @@ pub(crate) fn value_less_than(a: &Value, b: &Value) -> bool {
         (Value::String(s1), Value::String(s2)) => s1 < s2,
         (Value::DateTime(d1), Value::DateTime(d2)) => d1 < d2,
         (Value::Boolean(b1), Value::Boolean(b2)) => !b1 & b2,
+        (Value::Host(h1), Value::Host(h2)) => h1.to_string() < h2.to_string(),
+        (Value::HttpRequest(r1), Value::HttpRequest(r2)) => r1.to_string() < r2.to_string(),
         _ => false,
     }
 }

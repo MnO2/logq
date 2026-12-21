@@ -18,12 +18,43 @@ pub(crate) fn round_f64_decimals(val: f64, decimals: i32) -> f64 {
     if decimals <= -309 {
         return 0.0;
     }
+    if decimals < 0 {
+        let factor = 10.0_f64.powi(-decimals);
+        if !factor.is_finite() || factor == 0.0 {
+            return 0.0;
+        }
+        return (val / factor).round() * factor;
+    }
     let factor = 10.0_f64.powi(decimals);
     let scaled = val * factor;
     if !factor.is_finite() || factor == 0.0 || !scaled.is_finite() {
         return if decimals > 0 { val } else { 0.0 };
     }
     scaled.round() / factor
+}
+
+/// Round an exact `i64` to `decimals` decimal places (half away from zero), preserving `i64`
+/// precision without passing through binary64.
+#[inline]
+pub(crate) fn round_i64_decimals(val: i64, decimals: i32) -> Result<i64, ExpressionError> {
+    if decimals >= 0 {
+        return Ok(val);
+    }
+    if decimals <= -20 {
+        return Ok(0);
+    }
+    let step = 10_i128.pow((-decimals) as u32);
+    let v = i128::from(val);
+    let rem = v % step;
+    let half = step / 2;
+    let rounded = if rem >= half {
+        v - rem + step
+    } else if rem <= -half {
+        v - rem - step
+    } else {
+        v - rem
+    };
+    i64::try_from(rounded).map_err(|_| ExpressionError::NumericOverflow)
 }
 
 /// Thread-local SplitMix64 PRNG seeded without panicking even if the system clock precedes the
@@ -273,17 +304,22 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                         _ => Err(ExpressionError::InvalidArguments),
                     }
                 } else {
-                    // 2-arg form: round(value, decimals) → Float
-                    let val = match &args[0] {
-                        Value::Float(v) => v.into_inner(),
-                        Value::Int(v) => *v as f64,
-                        _ => return Err(ExpressionError::InvalidArguments),
-                    };
+                    // 2-arg form: round(value, decimals) preserves Int precision for Int inputs.
                     let decimals = match &args[1] {
-                        Value::Int(d) => i32::try_from(*d).map_err(|_| ExpressionError::InvalidArguments)?,
+                        Value::Int(d) => *d,
                         _ => return Err(ExpressionError::InvalidArguments),
                     };
-                    Ok(Value::Float(OrderedFloat(round_f64_decimals(val, decimals))))
+                    match &args[0] {
+                        Value::Int(v) => {
+                            let d = i32::try_from(decimals).map_err(|_| ExpressionError::InvalidArguments)?;
+                            Ok(Value::Int(round_i64_decimals(*v, d)?))
+                        }
+                        Value::Float(v) => {
+                            let d = i32::try_from(decimals).map_err(|_| ExpressionError::InvalidArguments)?;
+                            Ok(Value::Float(OrderedFloat(round_f64_decimals(v.into_inner(), d))))
+                        }
+                        _ => Err(ExpressionError::InvalidArguments),
+                    }
                 }
             }),
         },

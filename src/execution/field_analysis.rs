@@ -190,6 +190,10 @@ pub(crate) struct JsonProjection {
     /// Set on the nullable side of an outer join so unmatched rows NULL-pad the root object
     /// (`b.req = NULL` -> `b.req.status = MISSING`) rather than NULL-padding a flattened leaf.
     disable_leaf_flattening: bool,
+    /// Specific root fields whose nested paths must stay unflattened (for example bare nested
+    /// paths across multiple `preserve_bare` join inputs, so root-level shadowing and outer-join
+    /// padding match `Record::merge` without disabling flattening on unrelated qualified paths).
+    unflattened_roots: HashSet<String>,
 }
 
 impl JsonProjection {
@@ -248,6 +252,7 @@ impl JsonProjection {
             let proj = &self.fields[field];
             root_names.push(field.clone());
             let can_flatten = !self.disable_leaf_flattening
+                && !self.unflattened_roots.contains(field)
                 && !field.contains('\u{0}')
                 && matches!(proj, JsonFieldProjection::Object(_))
                 && proj.can_flatten_subtree();
@@ -401,6 +406,20 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
         Expression::NullIf(left, right) => {
             collect_expr_fields(left, out);
             collect_expr_fields(right, out);
+        }
+        Expression::SimpleCase {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            collect_expr_fields(operand, out);
+            for (when_expr, then_expr) in branches {
+                collect_expr_fields(when_expr, out);
+                collect_expr_fields(then_expr, out);
+            }
+            if let Some(expr) = else_expr {
+                collect_expr_fields(expr, out);
+            }
         }
     }
 }
@@ -735,11 +754,13 @@ impl ScopedProjections {
     }
 
     pub(crate) fn is_qualified(&self, alias: &str, col: &str) -> bool {
-        self.qualified_cols.get(alias).is_some_and(|set| set.contains(col))
+        let root = parse_leaf_column_name(col).and_then(|mut s| s.next()).unwrap_or(col);
+        self.qualified_cols.get(alias).is_some_and(|set| set.contains(root))
     }
 
     pub(crate) fn is_bare(&self, col: &str) -> bool {
-        self.bare_cols.contains(col)
+        let root = parse_leaf_column_name(col).and_then(|mut s| s.next()).unwrap_or(col);
+        self.bare_cols.contains(root)
     }
 }
 
@@ -971,10 +992,18 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
     if collector.unsupported {
         return None;
     }
+    let preserve_bare_count = aliases.iter().filter(|(_, pb, _)| *pb).count();
     for (alias, proj) in &mut collector.projections.by_alias {
         proj.names.sort();
         if nullable_aliases.contains(alias) {
             proj.disable_leaf_flattening = true;
+        }
+        if preserve_bare_count > 1 && aliases.iter().any(|(a, pb, _)| a == alias && *pb) {
+            for root in &collector.projections.bare_cols {
+                if matches!(proj.fields.get(root), Some(JsonFieldProjection::Object(_))) {
+                    proj.unflattened_roots.insert(root.clone());
+                }
+            }
         }
     }
     Some(collector.projections)

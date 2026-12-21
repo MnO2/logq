@@ -330,9 +330,13 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                     let raw = &lines[row].as_ref()[start..end];
                     match std::str::from_utf8(raw)
                         .ok()
-                        .and_then(|s| crate::common::types::parse_http_request(s.trim_matches('"')).ok())
+                        .and_then(|s| crate::common::types::parse_nullable_http_request(s).ok())
                     {
-                        Some(req) => data.push(Value::HttpRequest(Box::new(req))),
+                        Some(Some(req)) => data.push(Value::HttpRequest(Box::new(req))),
+                        Some(None) => {
+                            data.push(Value::Null);
+                            null_bm.unset(row);
+                        }
                         None => {
                             note_bad(row);
                             data.push(Value::Null);

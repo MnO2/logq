@@ -215,6 +215,25 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
                 .join(", ")
         ),
         Expression::NullIf(l, r) => format!("NULLIF({}, {})", format_expr(l, vars), format_expr(r, vars)),
+        Expression::SimpleCase {
+            operand,
+            branches,
+            else_expr,
+        } => {
+            let mut s = format!("CASE {}", format_expr(operand, vars));
+            for (when_e, then_e) in branches {
+                s.push_str(&format!(
+                    " WHEN {} THEN {}",
+                    format_expr(when_e, vars),
+                    format_expr(then_e, vars)
+                ));
+            }
+            if let Some(e) = else_expr {
+                s.push_str(&format!(" ELSE {}", format_expr(e, vars)));
+            }
+            s.push_str(" END");
+            s
+        }
     }
 }
 
@@ -333,7 +352,7 @@ fn format_datasource(ds: &DataSource) -> String {
     match ds {
         DataSource::File(path, fmt, table) => format!("{table}:{fmt}={}", path.display()),
         DataSource::Files(paths, fmt, table) => format!("{table}:{fmt}=<{} files>", paths.len()),
-        DataSource::Stdin(fmt, table) => format!("{table}:{fmt}=stdin"),
+        DataSource::Stdin(fmt, table) | DataSource::SpooledStdin(_, fmt, table) => format!("{table}:{fmt}=stdin"),
     }
 }
 

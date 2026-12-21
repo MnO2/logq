@@ -853,9 +853,9 @@ mod tests {
                 port: 65_535,
             })),
             Value::HttpRequest(Box::new(HttpRequest {
-                http_method: "PATCH",
+                http_method: "PATCH".into(),
                 url_raw: "https://example.com/a b?c=雪".into(),
-                http_version: "HTTP/2.0",
+                http_version: "HTTP/2.0".into(),
             })),
             Value::Object(Box::new(object)),
             Value::Array(vec![Value::Array(vec![]), Value::Float(OrderedFloat(-0.0))]),

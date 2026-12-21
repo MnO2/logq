@@ -236,17 +236,28 @@ fn table_source(
     let mut ops_start_idx = 0;
 
     let source = match datasource {
-        DataSource::File(path, format, _) => {
-            let metadata = path.metadata().ok().filter(|m| m.is_file());
-            let is_compressed =
-                metadata.is_some() && crate::execution::datasource::path_is_compressed(path).unwrap_or(false);
-            let is_large_plain_delimited = metadata.as_ref().is_some_and(|m| {
+        DataSource::File(_, format, _) | DataSource::SpooledStdin(_, format, _) => {
+            let (is_compressed, plain_len, chunk_input) = match datasource {
+                DataSource::File(path, ..) => {
+                    let metadata = path.metadata().ok().filter(|m| m.is_file());
+                    let compressed =
+                        metadata.is_some() && crate::execution::datasource::path_is_compressed(path).unwrap_or(false);
+                    (compressed, metadata.map(|m| m.len()), ChunkInput::Path(path.clone()))
+                }
+                DataSource::SpooledStdin(spool, ..) => (
+                    spool.is_compressed(),
+                    Some(spool.len()),
+                    ChunkInput::SpooledStdin(spool.clone()),
+                ),
+                _ => unreachable!(),
+            };
+            let is_large_plain_delimited = plain_len.is_some_and(|len| {
                 !is_compressed
                     && crate::execution::datasource::is_delimited_format(format)
-                    && m.len() >= csv_parallel_threshold()
+                    && len >= csv_parallel_threshold()
             });
             if chunked_budget_ok && (is_compressed || is_large_plain_delimited) {
-                match build_chunked_source(ChunkInput::Path(path.clone()), format)? {
+                match build_chunked_source(chunk_input, format)? {
                     Ok((src, start)) => {
                         ops_start_idx = start;
                         src
@@ -254,7 +265,11 @@ fn table_source(
                     Err(error) => return Some(Err(error)),
                 }
             } else {
-                let input = parallel::open_parallel_input(path)?;
+                let input = match datasource {
+                    DataSource::File(path, ..) => parallel::open_parallel_input(path)?,
+                    DataSource::SpooledStdin(spool, ..) => parallel::open_parallel_spooled_input(spool)?,
+                    _ => unreachable!(),
+                };
                 if format == "jsonl" {
                     PipelineSource::FileJson {
                         input,
@@ -612,17 +627,22 @@ fn extract_pipeline(
     // Never speculatively consume an unspooled `stdin` join build side when a later fallback
     // (Grace spill under `--max-memory`, or another join stage) could discard this pipeline and
     // re-open `io::stdin()` mid-stream.
-    let join_stage_count = stages_top_down
-        .iter()
-        .filter(|s| matches!(s, RawStage::HashJoin { .. }))
-        .count();
     let has_stdin_join = stages_top_down
         .iter()
         .any(|s| matches!(s, RawStage::HashJoin { right, .. } if right.stdin_reads() > 0));
-    if has_stdin_join && (memory.limit().is_some() || join_stage_count > 1) {
+    if has_stdin_join {
+        // Keep stdin-built joins off the speculative parallel build path so a right side that
+        // exceeds the budget (or the 512 MiB default ceiling) spills without reopening stdin.
         return None;
     }
 
+    // Stage skipped-row counts across speculative eager join builds so any fallback (`None`
+    // return to `batch_build.rs` or `RightOnly` retry) never double-counts skipped input lines.
+    let staged_errors = crate::execution::datasource::ErrorTracker::new(options.error_tracker.mode());
+    let staged_options = BatchOptions {
+        error_tracker: &staged_errors,
+        ..options
+    };
     let (source, single_alias, ops_start_idx) = match current {
         Node::HashJoin {
             left,
@@ -641,7 +661,7 @@ fn extract_pipeline(
                 },
                 variables,
                 registry,
-                options,
+                staged_options,
             ) {
                 Ok(join) => (PipelineSource::BucketJoin(Arc::new(join)), None, 0),
                 Err(Some(error)) => return Some(Err(error)),
@@ -698,17 +718,33 @@ fn extract_pipeline(
                     return None;
                 }
                 let right_fields = right.compute_required_fields_for_batch();
-                let right_stream =
-                    match right.try_get_batch_limited(variables, registry, right_fields.as_deref(), None, options) {
-                        Some(Ok(stream)) => stream,
-                        Some(Err(err)) => return Some(Err(err)),
-                        None => return None,
-                    };
+                let right_stream = match right.try_get_batch_limited(
+                    variables,
+                    registry,
+                    right_fields.as_deref(),
+                    None,
+                    staged_options,
+                ) {
+                    Some(Ok(stream)) => stream,
+                    Some(Err(err)) => return Some(Err(err)),
+                    None => return None,
+                };
                 let left_keys: Vec<PathExpr> = equi_keys.iter().map(|(l, _)| l.clone()).collect();
                 let right_keys: Vec<PathExpr> = equi_keys.iter().map(|(_, r)| r.clone()).collect();
                 let is_full = *join_type == crate::execution::types::LogicalJoinType::Full;
                 let check_absent = crate::execution::types::hash_join_needs_absent_key_check(equi_keys, *residual);
                 let retain_absent = is_full || check_absent;
+                // Reserve spill headroom while building in-memory so a join table that nearly fills
+                // `--max-memory` falls back to `batch_build.rs` Grace spill instead of starving
+                // downstream operators.
+                let mut build_headroom = crate::execution::memory::MemoryReservation::new(memory.clone());
+                if memory
+                    .limit()
+                    .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET)
+                    && build_headroom.add(crate::execution::spill::MIN_SPILL_HEADROOM).is_err()
+                {
+                    return None;
+                }
                 let table = match HashJoinTable::build_with_options(
                     right_stream,
                     &right_keys,
@@ -720,13 +756,14 @@ fn extract_pipeline(
                     Err(crate::execution::types::StreamError::MemoryBudgetExceeded)
                         if memory
                             .limit()
-                            .is_some_and(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET) =>
+                            .is_none_or(|b| b >= crate::execution::spill::MIN_HASH_SPILL_BUDGET) =>
                     {
                         // Let `batch_build.rs` handle external Grace Hash Join spill cleanly.
                         return None;
                     }
                     Err(err) => return Some(Err(CreateStreamError::from(err))),
                 };
+                drop(build_headroom);
                 let full_state =
                     is_full.then(|| Arc::new(crate::execution::batch_hash_join::FullJoinProbeState::new(table.rows)));
                 WorkerOp::HashJoinProbe {
@@ -788,6 +825,7 @@ fn extract_pipeline(
         ops.push(op);
     }
 
+    options.error_tracker.record_skipped_n(staged_errors.skipped_count());
     Some(Ok((source, ops)))
 }
 
@@ -1016,20 +1054,23 @@ pub(crate) fn try_build_parallel_distinct(
         .iter()
         .map(|name| PathExpr::new(vec![PathSegment::AttrName(name.clone())]))
         .collect();
-    let stream: Box<dyn BatchStream> = Box::new(MorselAggregateStream::new(
-        source,
-        ops,
-        AggregateSpec {
-            keys,
-            aggregates: Vec::new(),
-            variables: ctx.variables.clone(),
-            registry: ctx.registry.clone(),
-            preserve_missing_keys: true,
-        },
-        ctx.options.memory.clone(),
-        ctx.options.threads,
-        None,
-    ));
+    let stream: Box<dyn BatchStream> = Box::new(
+        MorselAggregateStream::new(
+            source,
+            ops,
+            AggregateSpec {
+                keys,
+                aggregates: Vec::new(),
+                variables: ctx.variables.clone(),
+                registry: ctx.registry.clone(),
+                preserve_missing_keys: true,
+            },
+            ctx.options.memory.clone(),
+            ctx.options.threads,
+            None,
+        )
+        .with_preserve_prefix_on_error(true),
+    );
     Some(Ok(stream))
 }
 

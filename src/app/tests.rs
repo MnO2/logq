@@ -370,9 +370,9 @@ fn batch_csv_output_matches_the_row_writer_for_every_column_kind() {
                         port: 80,
                     })),
                     Value::HttpRequest(Box::new(HttpRequest {
-                        http_method: "GET",
+                        http_method: "GET".into(),
                         url_raw: "http://example.com/\"q\"".into(),
-                        http_version: "HTTP/1.1",
+                        http_version: "HTTP/1.1".into(),
                     })),
                     Value::String("".into()),
                     Value::Float(OrderedFloat(2.5)),

@@ -23,7 +23,7 @@ use crate::execution::datasource::{ErrorTracker, InputOrigin};
 use crate::execution::field_analysis::JsonProjection;
 use crate::execution::regex_format::{
     ACCESS_LOG_TIME_FORMAT, CaptureType, LineMatcher, RegexFormat, RegexFormatError, is_access_log_time,
-    parse_access_log_time,
+    parse_access_log_time, parse_regex_datetime,
 };
 use crate::execution::types::{
     CreateStreamError, CreateStreamResult, Expression, Formula, Relation, StreamError, StreamResult,
@@ -65,7 +65,7 @@ pub(crate) fn scan_schema(format: &RegexFormat, fields: &[usize]) -> BatchSchema
                 CaptureType::Integer => ColumnType::Int64,
                 CaptureType::Float => ColumnType::Float64,
                 // A timestamp keeps its UTC offset, which the typed DateTime column drops.
-                CaptureType::DateTime(_) => ColumnType::Mixed,
+                CaptureType::DateTime(..) => ColumnType::Mixed,
             })
             .collect(),
     }
@@ -216,7 +216,7 @@ impl RegexPrefilter {
                     let is_null = match format.field_type(*field) {
                         CaptureType::Integer => parsed_ints[*field].is_none(),
                         CaptureType::Float => parsed_floats[*field].is_none(),
-                        CaptureType::DateTime(_) => parsed_datetimes[*field].is_none(),
+                        CaptureType::DateTime(..) => parsed_datetimes[*field].is_none(),
                         CaptureType::String => matcher.span(format, *field).is_none(),
                     };
                     Some(if *negated { !is_null } else { is_null })
@@ -364,7 +364,7 @@ fn compile_clause(
                     op: effective_op,
                     rhs: rhs.into_inner(),
                 }),
-                (CaptureType::DateTime(_), Value::DateTime(rhs)) => Some(RegexClause::DateTimeCmp {
+                (CaptureType::DateTime(..), Value::DateTime(rhs)) => Some(RegexClause::DateTimeCmp {
                     field,
                     op: effective_op,
                     rhs: *rhs,
@@ -556,7 +556,7 @@ enum Conversion {
     Float,
     /// [`ACCESS_LOG_TIME_FORMAT`], which has a path around `chrono`'s format interpreter.
     AccessLogTime,
-    DateTime(String),
+    DateTime(String, bool),
 }
 
 /// A capture the scan looks at: one the query reads, or a typed one it must still check.
@@ -592,7 +592,7 @@ impl ColumnBuilder {
             },
             CaptureType::Integer => ColumnData::Int64(Vec::with_capacity(BATCH_SIZE)),
             CaptureType::Float => ColumnData::Float64(Vec::with_capacity(BATCH_SIZE)),
-            CaptureType::DateTime(_) => ColumnData::DateTime(Vec::with_capacity(BATCH_SIZE)),
+            CaptureType::DateTime(..) => ColumnData::DateTime(Vec::with_capacity(BATCH_SIZE)),
         };
         Self {
             data,
@@ -759,8 +759,8 @@ impl LineDecoder {
                 CaptureType::String => Conversion::Text,
                 CaptureType::Integer => Conversion::Integer,
                 CaptureType::Float => Conversion::Float,
-                CaptureType::DateTime(pattern) if pattern == ACCESS_LOG_TIME_FORMAT => Conversion::AccessLogTime,
-                CaptureType::DateTime(pattern) => Conversion::DateTime(pattern.clone()),
+                CaptureType::DateTime(pattern, _) if pattern == ACCESS_LOG_TIME_FORMAT => Conversion::AccessLogTime,
+                CaptureType::DateTime(pattern, has_tz) => Conversion::DateTime(pattern.clone(), *has_tz),
             };
             (column.is_some() || !matches!(conversion, Conversion::Text)).then_some(FieldPlan {
                 field,
@@ -900,9 +900,9 @@ impl LineDecoder {
                         }
                     }
                 },
-                Conversion::DateTime(pattern) => {
+                Conversion::DateTime(pattern, has_tz) => {
                     let Some(parsed) =
-                        capture_text(value).and_then(|value| chrono::DateTime::parse_from_str(value, pattern).ok())
+                        capture_text(value).and_then(|value| parse_regex_datetime(value, pattern, *has_tz).ok())
                     else {
                         return LineOutcome::Error;
                     };
@@ -962,11 +962,11 @@ impl LineDecoder {
                         self.parsed_datetimes[plan.field] = Some(parsed);
                     }
                 },
-                Conversion::DateTime(pattern) => match value {
+                Conversion::DateTime(pattern, has_tz) => match value {
                     None | Some(b"-") => self.parsed_datetimes[plan.field] = None,
                     Some(val) => {
                         let Some(parsed) =
-                            capture_text(val).and_then(|s| chrono::DateTime::parse_from_str(s, pattern).ok())
+                            capture_text(val).and_then(|s| parse_regex_datetime(s, pattern, *has_tz).ok())
                         else {
                             return LineOutcome::Error;
                         };
@@ -1005,7 +1005,7 @@ impl LineDecoder {
                     Some(v) => column.push_float(v),
                     None => column.push_null(),
                 },
-                Conversion::AccessLogTime | Conversion::DateTime(_) => match self.parsed_datetimes[plan.field] {
+                Conversion::AccessLogTime | Conversion::DateTime(..) => match self.parsed_datetimes[plan.field] {
                     Some(dt) => column.push_datetime(dt),
                     None => column.push_null(),
                 },
@@ -1120,13 +1120,19 @@ impl RegexBatchScanOperator {
         reader.fill_buf().map_err(wrap)
     }
 
+    fn line_error_detail(format: &RegexFormat, line: &[u8]) -> String {
+        match std::str::from_utf8(line) {
+            Err(_) => "stream did not contain valid UTF-8".to_string(),
+            Ok(text) => match format.parse_line(text) {
+                Err(err) => err.to_string(),
+                Ok(_) => "input line failed regex format parsing".to_string(),
+            },
+        }
+    }
+
     fn line_error(&self, line: &[u8], local_line: usize) -> StreamError {
-        let detail = if std::str::from_utf8(line).is_err() {
-            "stream did not contain valid UTF-8"
-        } else {
-            "input line failed regex format parsing"
-        };
-        self.format_error(Some(local_line), detail)
+        let detail = Self::line_error_detail(&self.decoder.format, line);
+        self.format_error(Some(local_line), &detail)
     }
 
     /// Append rows until the batch is full or the input ends. Lines are framed as `read_line`
@@ -1142,7 +1148,7 @@ impl RegexBatchScanOperator {
             }
             // The complete lines of the window, straight from the reader's buffer.
             let mut consumed = 0;
-            let mut failed_line: Option<(usize, &'static str)> = None;
+            let mut failed_line: Option<(usize, String)> = None;
             while self.decoder.len < BATCH_SIZE && !(self.decoder.len > 0 && lines_scanned >= BATCH_SIZE) {
                 let Some(newline) = memchr::memchr(b'\n', &window[consumed..]) else {
                     break;
@@ -1157,18 +1163,14 @@ impl RegexBatchScanOperator {
                         self.error_tracker.record_skipped();
                         continue;
                     }
-                    let detail = if std::str::from_utf8(line).is_err() {
-                        "stream did not contain valid UTF-8"
-                    } else {
-                        "input line failed regex format parsing"
-                    };
+                    let detail = Self::line_error_detail(&self.decoder.format, line);
                     failed_line = Some((line_offset, detail));
                     break;
                 }
             }
             if let Some((line_offset, detail)) = failed_line {
                 self.reader.consume(consumed);
-                return Err(self.format_error(Some(line_offset), detail));
+                return Err(self.format_error(Some(line_offset), &detail));
             }
             if consumed > 0 {
                 self.reader.consume(consumed);

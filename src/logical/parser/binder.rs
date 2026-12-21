@@ -139,7 +139,8 @@ fn fixed_format_of_source(data_source: &common::DataSource) -> Option<&str> {
     let format = match data_source {
         common::DataSource::File(_, format, _)
         | common::DataSource::Files(_, format, _)
-        | common::DataSource::Stdin(format, _) => format.as_str(),
+        | common::DataSource::Stdin(format, _)
+        | common::DataSource::SpooledStdin(_, format, _) => format.as_str(),
     };
     // JSONL, CSV/TSV, and user regex formats do not expose a static planner schema.
     (!execution::datasource::is_dynamic_format(format)).then_some(format)

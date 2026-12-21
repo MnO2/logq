@@ -179,6 +179,7 @@ pub enum RegistryError {
 pub struct FunctionRegistry {
     functions: HashMap<String, Arc<RegisteredFunction>>,
     default_volatility: Volatility,
+    has_builtin_now: bool,
 }
 
 // Manual Debug impl because FunctionDef contains closures
@@ -201,6 +202,7 @@ impl FunctionRegistry {
         FunctionRegistry {
             functions: HashMap::with_capacity(150),
             default_volatility: Volatility::Volatile,
+            has_builtin_now: false,
         }
     }
 
@@ -219,6 +221,40 @@ impl FunctionRegistry {
     // Explicitly mark volatile built-in functions inside `register_all()`.
     pub(super) fn register_volatile(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
         self.register_entry(def, None, Volatility::Volatile)
+    }
+
+    pub(super) fn register_builtin_now(&mut self, def: FunctionDef) -> Result<(), RegistryError> {
+        self.register_volatile(def)?;
+        self.has_builtin_now = true;
+        Ok(())
+    }
+
+    /// Return a registry sharing every entry except the built-in `now()`, which is pinned to `now`
+    /// for the duration of one query (while preserving its [`Volatility::Volatile`] classification).
+    /// Nested subqueries inherit the pinned clone without re-pinning.
+    pub(crate) fn with_pinned_now(self: &Arc<Self>, now: chrono::DateTime<chrono::FixedOffset>) -> Arc<Self> {
+        if !self.has_builtin_now {
+            return Arc::clone(self);
+        }
+        let mut functions = self.functions.clone();
+        functions.insert(
+            "now".to_string(),
+            Arc::new(RegisteredFunction {
+                definition: FunctionDef {
+                    name: "now".to_string(),
+                    arity: Arity::Exact(0),
+                    null_handling: NullHandling::Propagate,
+                    func: Box::new(move |_args| Ok(Value::DateTime(now))),
+                },
+                kernel: None,
+                volatility: Volatility::Volatile,
+            }),
+        );
+        Arc::new(FunctionRegistry {
+            functions,
+            default_volatility: self.default_volatility,
+            has_builtin_now: false,
+        })
     }
 
     // Only the function library's own registration supplies this trusted implementation tag.
@@ -262,6 +298,11 @@ impl FunctionRegistry {
     /// Return the registered [`Volatility`] of `name`, if known.
     pub fn volatility(&self, name: &str) -> Option<Volatility> {
         self.lookup(name).map(|entry| entry.volatility)
+    }
+
+    /// Return the trusted [`BuiltinKernel`] of `name`, if registered as a built-in.
+    pub(crate) fn builtin_kernel(&self, name: &str) -> Option<BuiltinKernel> {
+        self.lookup(name).and_then(|entry| entry.kernel)
     }
 
     /// Return `true` iff `name` is registered and marked [`Volatility::Immutable`].
@@ -605,5 +646,54 @@ mod tests {
             .unwrap();
         assert_eq!(registry.volatility("user_opaque"), Some(Volatility::Volatile));
         assert_eq!(registry.volatility("user_pure"), Some(Volatility::Immutable));
+    }
+
+    #[test]
+    fn with_pinned_now_keeps_timestamp_and_volatility_across_clones() {
+        let mut reg = FunctionRegistry::new();
+        crate::functions::datetime::register(&mut reg).unwrap();
+        let shared = Arc::new(reg);
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let t2 = chrono::DateTime::parse_from_rfc3339("2027-01-01T00:00:00Z").unwrap();
+        let pinned = shared.with_pinned_now(t1);
+        assert_eq!(pinned.volatility("now"), Some(Volatility::Volatile));
+        assert_eq!(pinned.call("now", &[]), Ok(Value::DateTime(t1)));
+        let repinned = pinned.with_pinned_now(t2);
+        assert!(Arc::ptr_eq(&pinned, &repinned));
+        assert_eq!(repinned.call("now", &[]), Ok(Value::DateTime(t1)));
+        assert_ne!(shared.call("now", &[]), Ok(Value::DateTime(t1)));
+    }
+
+    #[test]
+    fn simple_case_evaluates_volatile_operand_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let mut reg = FunctionRegistry::new();
+        reg.register(FunctionDef {
+            name: "tick".into(),
+            arity: Arity::Exact(0),
+            null_handling: NullHandling::Propagate,
+            func: Box::new(move |_| Ok(Value::Int(calls_clone.fetch_add(1, Ordering::SeqCst) as i64))),
+        })
+        .unwrap();
+        let reg = Arc::new(reg);
+        let expr = crate::execution::types::Expression::SimpleCase {
+            operand: Box::new(crate::execution::types::Expression::Function("tick".into(), vec![])),
+            branches: vec![
+                (
+                    crate::execution::types::Expression::Constant(Value::Int(10)),
+                    crate::execution::types::Expression::Constant(Value::Int(1)),
+                ),
+                (
+                    crate::execution::types::Expression::Constant(Value::Int(0)),
+                    crate::execution::types::Expression::Constant(Value::Int(42)),
+                ),
+            ],
+            else_expr: Some(Box::new(crate::execution::types::Expression::Constant(Value::Int(99)))),
+        };
+        let vars = crate::common::types::Variables::default();
+        assert_eq!(expr.expression_value(&vars, &reg), Ok(Value::Int(42)));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -368,6 +368,11 @@ pub trait RecordStream {
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         Vec::new()
     }
+    /// Returns `true` only when the next `next()` call can complete from already-buffered input
+    /// without blocking on an external source (such as an open `stdin` pipe).
+    fn has_buffered_input(&self) -> bool {
+        false
+    }
 }
 
 pub struct InMemoryStream {
@@ -399,6 +404,10 @@ impl LogFileStream {
 }
 
 impl RecordStream for LogFileStream {
+    fn has_buffered_input(&self) -> bool {
+        self.reader.has_buffered_input()
+    }
+
     fn next(&mut self) -> StreamResult<Option<Record>> {
         if let Some(record) = self.reader.read_record()? {
             Ok(Some(record))

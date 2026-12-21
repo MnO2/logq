@@ -353,17 +353,33 @@ impl<'a> OrderByBinder<'a> {
                     return Ok(ast::Expression::Column(hidden));
                 }
                 validate_input_column(self.plan_ctx, path)?;
-                let is_bare = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
-                if output_first_bare && is_bare {
-                    let hidden = self.project_star_input(path);
-                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
-                        operand: None,
-                        branches: vec![(
-                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
-                            ast::Expression::Column(path.clone()),
-                        )],
-                        else_expr: Some(Box::new(ast::Expression::Column(hidden))),
-                    }))
+                if output_first_bare {
+                    if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+                        let output_only = matches!(
+                            &self.star_scope,
+                            DynamicStarScope::QualifiedStarOnly {
+                                expanded_aliases,
+                                explicit_outputs,
+                            } if (self.table_aliases.len() > 1
+                                && !expanded_aliases.is_empty()
+                                && expanded_aliases.len() < self.table_aliases.len())
+                                || explicit_outputs.iter().any(|o| o.name == *name)
+                        );
+                        if output_only {
+                            return Ok(ast::Expression::Column(path.clone()));
+                        }
+                        let hidden = self.project_star_input(path);
+                        Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                            operand: None,
+                            branches: vec![(
+                                ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
+                                ast::Expression::Column(path.clone()),
+                            )],
+                            else_expr: Some(Box::new(ast::Expression::Column(hidden))),
+                        }))
+                    } else {
+                        Ok(input_first_path_fallback(path, &mut |p| self.project_star_input(p)))
+                    }
                 } else {
                     Ok(input_first_path_fallback(path, &mut |p| self.project_star_input(p)))
                 }

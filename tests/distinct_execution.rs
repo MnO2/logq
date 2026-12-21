@@ -602,3 +602,40 @@ fn low_cardinality_distinct_succeeds_deterministically_under_256kib_at_12_thread
         }
     }
 }
+
+/// Regression 4.6: parallel `SELECT DISTINCT` must emit completed distinct rows prior to a
+/// trailing malformed line instead of swallowing the entire output behind a blocking sink.
+#[test]
+fn parallel_distinct_emits_prior_rows_before_malformed_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.jsonl");
+    let mut body = String::new();
+    for i in 0..4_000 {
+        body.push_str(&format!("{{\"k\":{},\"pad\":\"{}\"}}\n", i % 5, "x".repeat(40)));
+    }
+    body.push_str("{bad\n");
+    std::fs::write(&path, &body).unwrap();
+    let spec = format!("it:jsonl={}", path.display());
+    let run = |threads: &str| {
+        Command::new(env!("CARGO_BIN_EXE_logq"))
+            .env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1")
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                threads,
+                "--table",
+                &spec,
+                "select distinct k from it",
+            ])
+            .output()
+            .unwrap()
+    };
+    let one = run("1");
+    let four = run("4");
+    assert!(!one.status.success());
+    assert!(!four.status.success());
+    assert_eq!(String::from_utf8_lossy(&one.stdout).lines().count(), 5);
+    assert_eq!(four.stdout, one.stdout);
+}

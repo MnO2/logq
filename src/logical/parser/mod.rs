@@ -43,6 +43,7 @@ use std::sync::Arc;
 pub(in crate::logical::parser) struct CteBinding {
     pub(in crate::logical::parser) node: types::Node,
     pub(in crate::logical::parser) derived_schema: DerivedSchema,
+    pub(in crate::logical::parser) depth: usize,
 }
 
 struct PlanCtx<'a> {
@@ -166,6 +167,9 @@ fn apply_where_clause(
 /// Upper bound on logical plan nodes produced during CTE expansion to prevent exponential OOM
 /// from nested `WITH` DAGs (`c(i) = c(i-1) UNION ALL c(i-1)`).
 const MAX_PLAN_NODES: usize = 100_000;
+/// Upper bound on logical plan nesting depth produced during CTE expansion to prevent stack
+/// overflow from linear `WITH` chains (`c1 -> c2 -> ... -> cN`).
+pub(super) const MAX_PLAN_DEPTH: usize = 512;
 
 pub(crate) fn parse_query_top(
     q: ast::Query,
@@ -263,7 +267,8 @@ fn parse_query_top_aligned(
                     &scoped_ctes,
                     outer_aliases,
                 )?;
-                if cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+                let depth = cte_node.depth_capped(MAX_PLAN_DEPTH + 1);
+                if depth > MAX_PLAN_DEPTH || cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
                     return Err(ParseError::PlanSizeLimitExceeded);
                 }
                 scoped_ctes.insert(
@@ -271,6 +276,7 @@ fn parse_query_top_aligned(
                     CteBinding {
                         node: cte_node,
                         derived_schema,
+                        depth,
                     },
                 );
             }
@@ -283,7 +289,9 @@ fn parse_query_top_aligned(
                 setop_ctx,
                 slot_allocator,
             )?;
-            if body_plan.node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+            if body_plan.node.depth_capped(MAX_PLAN_DEPTH + 1) > MAX_PLAN_DEPTH
+                || body_plan.node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES
+            {
                 return Err(ParseError::PlanSizeLimitExceeded);
             }
             Ok(body_plan)

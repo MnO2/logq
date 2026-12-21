@@ -252,9 +252,9 @@ pub(super) fn static_plan_columns(node: &execution::types::Node) -> Option<Vec<S
                 return None;
             }
             let format = match ds {
-                common::types::DataSource::File(_, format, _) | common::types::DataSource::Stdin(format, _) => {
-                    format.as_str()
-                }
+                common::types::DataSource::File(_, format, _)
+                | common::types::DataSource::Stdin(format, _)
+                | common::types::DataSource::SpooledStdin(_, format, _) => format.as_str(),
                 common::types::DataSource::Files(paths, format, _) if !paths.is_empty() => format.as_str(),
                 _ => return None,
             };

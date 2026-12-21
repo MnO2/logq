@@ -172,7 +172,7 @@ impl PartialAggregateState {
     ) -> StreamResult<Vec<(ColumnBatch, MemoryReservation)>> {
         let mode = normalize_partition_key_mode(&mut states);
         let tracker = states[0].reservation.tracker();
-        let partitions = threads * 4;
+        let partitions = threads.saturating_mul(4);
         let mut index_charge = MemoryReservation::new(tracker.clone());
         if index_charge.is_enabled() {
             let groups: usize = states.iter().map(Self::len).sum();

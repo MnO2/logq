@@ -17,6 +17,7 @@ use crate::execution::columnar_sort::SortKey;
 use crate::execution::memory::{MemoryReservation, estimate_values};
 use crate::execution::prefix_sort::{compare_value_with_str_ordered, compare_values_ordered};
 use crate::execution::types::{Ordering, StreamError, StreamResult};
+#[cfg(test)]
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use std::cmp::Ordering as CmpOrdering;
@@ -384,14 +385,7 @@ pub(crate) fn held_rows_to_batch(rows: Vec<HeldRow>, names: &[String]) -> Column
         }
     }
     ColumnBatch {
-        columns: columns
-            .into_iter()
-            .map(|data| TypedColumn::Mixed {
-                data,
-                null: Bitmap::all_set(len),
-                missing: Bitmap::all_set(len),
-            })
-            .collect(),
+        columns: columns.into_iter().map(TypedColumn::mixed_from_values).collect(),
         names: names.to_vec(),
         selection: SelectionVector::All,
         len,

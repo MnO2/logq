@@ -36,9 +36,45 @@ pub(crate) fn validate_percentile(percentile: f64) -> AggregateResult<()> {
 }
 
 pub(crate) fn discrete_percentile_index(len: usize, percentile: f64) -> usize {
-    // Nearest rank is one-based; p=0 selects the first input as well.
-    let rank = ((len as f64) * percentile).ceil() as usize;
-    rank.saturating_sub(1).min(len - 1)
+    // Nearest rank is one-based; p=0 selects the first input, p=1 selects the last.
+    if percentile <= 0.0 || len <= 1 {
+        return 0;
+    }
+    if percentile >= 1.0 {
+        return len - 1;
+    }
+    // Evaluate `ceil(len * percentile)` on `percentile`'s shortest decimal spelling so binary64
+    // artifacts such as `25.0 * 0.28 = 7.000000000000001` never bump the rank by one.
+    let text = percentile.to_string();
+    let (mantissa, exp) = match text.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
+        None => (text.as_str(), 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    let mut scale = frac_part.len() as i32 - exp;
+    while digits.ends_with('0') && scale > 0 {
+        digits.pop();
+        scale -= 1;
+    }
+    let num = digits.parse::<u128>().unwrap_or(0);
+    if num == 0 {
+        return 0;
+    }
+    if scale <= 0 {
+        return len - 1;
+    }
+    let scale = scale as u32;
+    if scale > 38 {
+        // `len <= u64::MAX < 10^20` and shortest f64 `num < 10^17`, so `0 < len * num / 10^scale < 1`.
+        return 0;
+    }
+    let denom = 10_u128.pow(scale);
+    let prod = (len as u128).saturating_mul(num);
+    let rank = prod.saturating_add(denom - 1) / denom;
+    (rank as usize).saturating_sub(1).min(len - 1)
 }
 
 pub(crate) fn cardinality_value(count: impl TryInto<i64>) -> AggregateResult<Value> {

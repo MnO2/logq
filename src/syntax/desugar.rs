@@ -153,24 +153,30 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
         Expression::Subquery(q) => Expression::Subquery(Box::new(desugar_query(*q))),
         Expression::CaseWhenExpression(cwe) => {
             let operand = cwe.operand.map(|op| desugar_expr(*op));
+            // Keep non-leaf simple `CASE expr WHEN ...` native when there are 2+ branches (matching
+            // `BETWEEN` and `NULLIF`) so nested `CASE` avoids exponential AST blowup and evaluates
+            // volatile/expensive operands once per row.
+            let inline_operand = operand
+                .as_ref()
+                .is_some_and(|op| cwe.branches.len() <= 1 || is_leaf_expr(op));
             let branches = cwe
                 .branches
                 .into_iter()
                 .map(|(cond, then_expr)| {
                     let cond = desugar_expr(cond);
                     let then_expr = desugar_expr(then_expr);
-                    let rewritten_cond = match &operand {
-                        Some(op) => {
-                            Expression::BinaryOperator(BinaryOperator::Equal, Box::new(op.clone()), Box::new(cond))
-                        }
-                        None => cond,
+                    let rewritten_cond = if inline_operand {
+                        let op = operand.as_ref().unwrap();
+                        Expression::BinaryOperator(BinaryOperator::Equal, Box::new(op.clone()), Box::new(cond))
+                    } else {
+                        cond
                     };
                     (rewritten_cond, then_expr)
                 })
                 .collect();
             let else_expr = cwe.else_expr.map(|e| Box::new(desugar_expr(*e)));
             Expression::CaseWhenExpression(CaseWhenExpression {
-                operand: None,
+                operand: if inline_operand { None } else { operand.map(Box::new) },
                 branches,
                 else_expr,
             })

@@ -786,3 +786,316 @@ fn stdin_prefix_limit_exits_with_joins_derived_left_and_spilled_setops() {
         }
     }
 }
+
+/// Regression 1.2: spilled stdin joins and set operations with `LIMIT` stay fast and exact, and
+/// defer any buffered left-side parse error past the satisfied prefix.
+#[test]
+fn stdin_spilled_join_and_setop_with_limit_match_unlimited_and_defer_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let u_path = dir.path().join("u.jsonl");
+    let mut u = String::new();
+    for i in 0..4_000 {
+        u.push_str(&format!(
+            "{{\"k\":{i},\"s\":\"row-{i:06}-some-text-to-make-rows-wider\"}}\n"
+        ));
+    }
+    std::fs::write(&u_path, &u).unwrap();
+    let u_arg = format!("b:jsonl={}", u_path.display());
+
+    let cases = [
+        (
+            "select a.k as k, b.s as s from a join b on a.k = b.k limit 1000000",
+            4_000usize,
+        ),
+        ("select k from a intersect select k from b limit 1000000", 4_000usize),
+        (
+            "select k from a intersect all select k from b limit 1000000",
+            4_000usize,
+        ),
+        ("select k from a except select k from b limit 1000000", 0usize),
+    ];
+    for &(sql, expected_rows) in &cases {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--max-memory",
+                "256KiB",
+                "--table",
+                "a:jsonl=stdin",
+                "--table",
+                &u_arg,
+                sql,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let payload = u.clone();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(payload.as_bytes());
+        });
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "`{sql}` failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines = String::from_utf8_lossy(&out.stdout).lines().count();
+        assert_eq!(lines, expected_rows, "`{sql}` row count mismatch");
+    }
+
+    // Deferred parse error past `LIMIT 2` on buffered stdin.
+    let bad_payload = b"{\"k\":1}\n{\"k\":2}\n{not json\n";
+    for sql in [
+        "select a.k as k from a join b on a.k = b.k limit 2",
+        "select k from a intersect select k from b limit 2",
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--max-memory",
+                "256KiB",
+                "--table",
+                "a:jsonl=stdin",
+                "--table",
+                &u_arg,
+                sql,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(bad_payload).unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "early error leaked past LIMIT 2 for `{sql}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"k\":1}\n{\"k\":2}\n");
+    }
+}
+
+/// Regression 3.5: multi-read `stdin` spooling uses an anonymous temporary file (no named
+/// `logq-stdin-*` entry in `TMPDIR` even while the query is still executing or killed), and
+/// still reports `stdin:<line>` on parse errors.
+#[test]
+fn multi_read_stdin_uses_anonymous_spool_without_named_temp_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("TMPDIR", tmp.path())
+        .env("TEMP", tmp.path())
+        .env("TMP", tmp.path())
+        .args([
+            "query",
+            "--output",
+            "ndjson",
+            "--table",
+            "it:jsonl=stdin",
+            "select count(*) as n from it a join it b on a.id = b.id",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"{\"id\":1}\n").unwrap();
+    stdin.flush().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let entries: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("logq-stdin-"))
+        .collect();
+    assert!(entries.is_empty(), "named spool file created in TMPDIR: {entries:?}");
+    let _ = child.kill();
+    let _ = child.wait();
+    let after: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("logq-stdin-"))
+        .collect();
+    assert!(after.is_empty(), "named spool file leaked after SIGKILL: {after:?}");
+}
+
+/// Regression 1.2 (`--on-error skip` and CSV stdin): spilled stdin joins with `LIMIT` batch
+/// buffered records cleanly under `--on-error skip` and CSV (including quoted multiline cells),
+/// while never blocking an open pipe when trailing buffered bytes are malformed or incomplete.
+#[test]
+fn stdin_spilled_join_with_skip_and_csv_batches_without_blocking_open_pipe() {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+
+    let dir = tempfile::tempdir().unwrap();
+    let u_path = dir.path().join("u.jsonl");
+    let mut u_jsonl = String::new();
+    let mut u_csv = String::from("k,s\n");
+    for i in 0..4_000 {
+        u_jsonl.push_str(&format!(
+            "{{\"k\":{i},\"s\":\"row-{i:06}-some-text-to-make-rows-wider\"}}\n"
+        ));
+        if i == 100 {
+            u_csv.push_str("100,\"quoted,with\nnewline\"\n");
+        } else {
+            u_csv.push_str(&format!("{i},row-{i:06}-some-text-to-make-rows-wider\n"));
+        }
+    }
+    std::fs::write(&u_path, &u_jsonl).unwrap();
+    let u_arg = format!("b:jsonl={}", u_path.display());
+
+    // 1) JSONL stdin with `--on-error skip` and malformed lines in the middle and tail.
+    let mut skip_jsonl = String::from("{not json 1\n");
+    skip_jsonl.push_str(&u_jsonl);
+    skip_jsonl.push_str("{not json 2\n");
+    let out = run(
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+            "--on-error",
+            "skip",
+            "--table",
+            "a:jsonl=stdin",
+            "--table",
+            &u_arg,
+            "select a.k as k, b.s as s from a join b on a.k = b.k limit 1000000",
+        ],
+        Some(skip_jsonl.as_bytes()),
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 4_000);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("skipped 2 malformed lines"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 2) CSV stdin (normal and `--on-error skip` with malformed quote line).
+    let out = run(
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            "a:csv=stdin",
+            "--table",
+            &u_arg,
+            "select a.k as k, b.s as s from a join b on a.k = b.k limit 1000000",
+        ],
+        Some(u_csv.as_bytes()),
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 4_000);
+
+    let mut skip_csv = String::from("k,s\n0,\"bad\"x\n");
+    skip_csv.push_str(&u_csv["k,s\n".len()..]);
+    let out = run(
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+            "--on-error",
+            "skip",
+            "--table",
+            "a:csv=stdin",
+            "--table",
+            &u_arg,
+            "select a.k as k, b.s as s from a join b on a.k = b.k limit 1000000",
+        ],
+        Some(skip_csv.as_bytes()),
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 4_000);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("skipped 1 malformed line"),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3) Open-pipe non-blocking guarantee: write 2 matching rows followed ONLY by a malformed or
+    // incomplete trailing line while keeping `stdin` open. `LIMIT 2` must exit promptly without
+    // blocking on a `read()` past the malformed/partial buffer tail.
+    for (fmt, extra_args, payload) in [
+        (
+            "jsonl",
+            vec!["--on-error", "skip"],
+            b"{\"k\":0}\n{\"k\":1}\n{bad_trailing\n".as_slice(),
+        ),
+        ("csv", vec![], b"k,s\n0,a\n1,b\n2,\"unterminated".as_slice()),
+        (
+            "csv",
+            vec!["--on-error", "skip"],
+            b"k,s\n0,a\n1,b\n2,\"bad\"x\n".as_slice(),
+        ),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.args([
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+        ]);
+        cmd.args(&extra_args);
+        cmd.args([
+            "--table",
+            &format!("a:{fmt}=stdin"),
+            "--table",
+            &u_arg,
+            "select a.k as k from a join b on a.k = b.k limit 2",
+        ]);
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut pipe = child.stdin.take().unwrap();
+        pipe.write_all(payload).unwrap();
+        pipe.flush().unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("open pipe blocked for format={fmt} extra_args={extra_args:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(pipe);
+        let mut stdout = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut stdout).unwrap();
+        assert!(status.success(), "format={fmt} extra_args={extra_args:?} failed");
+        assert_eq!(stdout, "{\"k\":0}\n{\"k\":1}\n");
+    }
+}

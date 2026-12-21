@@ -87,7 +87,11 @@ impl Node {
             Node::Filter(scan, formula) => (Some(formula.as_ref()), scan.as_ref()),
             scan => (None, scan),
         };
-        let Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), bindings) = scan else {
+        let Node::DataSource(
+            DataSource::File(_, format, _) | DataSource::Files(_, format, _) | DataSource::SpooledStdin(_, format, _),
+            bindings,
+        ) = scan
+        else {
             return None;
         };
         if format != "jsonl" || !bindings.is_empty() {
@@ -263,7 +267,9 @@ impl Node {
                     }
                 };
                 let format = match data_source {
-                    DataSource::File(_, format, _) | DataSource::Files(_, format, _) => format,
+                    DataSource::File(_, format, _)
+                    | DataSource::Files(_, format, _)
+                    | DataSource::SpooledStdin(_, format, _) => format,
                     DataSource::Stdin(format, _) if crate::execution::datasource::stdin_reads_in_batches(format) => {
                         format
                     }
@@ -450,9 +456,9 @@ impl Node {
     /// Walk down the plan tree to find the datasource format and path.
     pub(crate) fn find_datasource_format(&self) -> Option<String> {
         match self {
-            Node::DataSource(DataSource::File(_, format, _), _) | Node::DataSource(DataSource::Stdin(format, _), _) => {
-                Some(format.clone())
-            }
+            Node::DataSource(DataSource::File(_, format, _), _)
+            | Node::DataSource(DataSource::Stdin(format, _), _)
+            | Node::DataSource(DataSource::SpooledStdin(_, format, _), _) => Some(format.clone()),
             Node::DataSource(DataSource::Files(paths, format, _), _) => (!paths.is_empty()).then(|| format.clone()),
             Node::Filter(source, _)
             | Node::Map(_, source)
@@ -489,9 +495,12 @@ impl Node {
             // streaming pipes (e.g. `tail -f access.log | logq '... limit 10'`) exit as soon
             // as the requested rows arrive instead of blocking to fill a chunk/batch.
             Node::DataSource(DataSource::Stdin(..), _) => true,
-            Node::DataSource(DataSource::File(_, format, _) | DataSource::Files(_, format, _), _) => {
-                format == "jsonl" || crate::execution::datasource::is_delimited_format(format)
-            }
+            Node::DataSource(
+                DataSource::File(_, format, _)
+                | DataSource::Files(_, format, _)
+                | DataSource::SpooledStdin(_, format, _),
+                _,
+            ) => format == "jsonl" || crate::execution::datasource::is_delimited_format(format),
             Node::Map(_, source)
             | Node::Filter(source, _)
             | Node::Distinct(source)

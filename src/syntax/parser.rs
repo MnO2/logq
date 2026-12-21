@@ -394,12 +394,17 @@ fn value(i: &str) -> IResult<&str, ast::Value, nom::error::Error<&str>> {
     ))(i)
 }
 
-fn parens(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    delimited(
-        ws0,
-        delimited(tuple((tag("("), ws0)), expression, tuple((ws0, tag(")")))),
-        ws0,
-    )(i)
+fn starts_with_query_keyword(i: &str) -> bool {
+    let i = ws0(i).map_or(i, |(rest, _)| rest);
+    for kw in ["select", "with"] {
+        if i.is_char_boundary(kw.len())
+            && i[..kw.len()].eq_ignore_ascii_case(kw)
+            && !i[kw.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn order_by_clause_for_within_group(i: &str) -> IResult<&str, ast::OrderByExpression, nom::error::Error<&str>> {
@@ -459,19 +464,38 @@ fn select_column_reference(i: &str) -> IResult<&str, ast::PathExpr, nom::error::
     terminated(path_expr, not(char('(')))(i)
 }
 
-fn subquery(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
-    map(
-        delimited(tuple((ws0, tag("("), ws0)), query_inner, tuple((ws0, tag(")"), ws0))),
-        |q| ast::Expression::Subquery(Box::new(q)),
-    )(i)
+/// Left-factored `(expr)` / `(query)` parser so nested parenthesized expressions such as
+/// `((SELECT 1), 2)` are parsed once instead of retrying `query_inner` and `expression`.
+fn parenthesized_expr_or_subquery(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
+    let (i, _) = ws0(i)?;
+    let (i, _) = tag("(")(i)?;
+    let (i, _) = ws0(i)?;
+    let (i, inner) = if starts_with_query_keyword(i) {
+        let (i, q) = query_inner(i).map_err(|e| match e {
+            nom::Err::Error(err) => nom::Err::Failure(err),
+            other => other,
+        })?;
+        (i, ast::Expression::Subquery(Box::new(q)))
+    } else {
+        let (i, expr) = expression(i)?;
+        if let ast::Expression::Subquery(q) = expr {
+            let (i, q) = query_tail_with_intersect(i, *q, true)?;
+            (i, ast::Expression::Subquery(Box::new(q)))
+        } else {
+            (i, expr)
+        }
+    };
+    let (i, _) = ws0(i)?;
+    let (i, _) = tag(")")(i)?;
+    let (i, _) = ws0(i)?;
+    Ok((i, inner))
 }
 
 fn factor(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     delimited(
         ws0,
         alt((
-            subquery, // Try subquery first (parenthesized SELECT)
-            parens,
+            parenthesized_expr_or_subquery,
             map(value, ast::Expression::Value),
             func_call,
             map(select_column_reference, ast::Expression::Column),
@@ -1256,18 +1280,41 @@ fn parse_postfix_in<'a>(
     let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
     let (i, _) = ws0(i)?;
-    // Try subquery (`IN (SELECT ...)` / `IN (WITH ...)`) before expression list.
-    if let Ok((i_sub, q)) = query_inner(i) {
-        if let Ok((i_end, _)) = preceded(ws0, tag::<&str, &str, nom::error::Error<&str>>(")"))(i_sub) {
+    // Left-factored subquery (`IN (SELECT ...)` / `IN (WITH ...)`) vs expression list so
+    // `IN ((SELECT ...), 1)` parses the inner expression only once.
+    if starts_with_query_keyword(i) {
+        let (i_sub, q) = query_inner(i).map_err(|e| match e {
+            nom::Err::Error(err) => nom::Err::Failure(err),
+            other => other,
+        })?;
+        let (i_end, _) = preceded(ws0, tag(")"))(i_sub).map_err(|e| match e {
+            nom::Err::Error(err) => nom::Err::Failure(err),
+            other => other,
+        })?;
+        return if negated {
+            Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
+        } else {
+            Ok((i_end, ast::Expression::InSubquery(Box::new(expr), Box::new(q))))
+        };
+    }
+    let (i, first) = expression(i)?;
+    let (i, first) = if let ast::Expression::Subquery(q) = first {
+        let (i_tail, q) = query_tail_with_intersect(i, *q, true)?;
+        let (i_ws, _) = ws0(i_tail)?;
+        if let Ok((i_end, _)) = tag::<&str, &str, nom::error::Error<&str>>(")")(i_ws) {
             return if negated {
                 Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
             } else {
                 Ok((i_end, ast::Expression::InSubquery(Box::new(expr), Box::new(q))))
             };
         }
-    }
-    // Parse comma-separated list of expressions
-    let (i, first) = expression(i)?;
+        if i_tail.len() != i.len() {
+            return Err(nom::Err::Error(Error::new(i_ws, ErrorKind::Tag)));
+        }
+        (i_ws, ast::Expression::Subquery(Box::new(q)))
+    } else {
+        (i, first)
+    };
     let (i, rest) = many0(|i: &'a str| {
         let (i, _) = ws0(i)?;
         let (i, _) = tag(",")(i)?;
@@ -1638,27 +1685,37 @@ fn set_op_term(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&
     }
 }
 
-fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
-    let (mut remaining, (mut result, mut wrapped)) = set_op_term(i)?;
+fn set_op_intersect_tail(
+    mut remaining: &str,
+    mut result: ast::Query,
+    mut wrapped: bool,
+) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
     let mut chain = ChainGuard::new();
     loop {
         let (i2, _) = ws0(remaining)?;
-        if let Ok((i3, (op, all))) = intersect_operator(i2) {
-            chain.step(i2)?;
-            let (i4, (right, _)) = set_op_term(i3)?;
-            result = ast::Query::SetOp {
-                op,
-                all,
-                left: Box::new(result),
-                right: Box::new(right),
-            };
-            wrapped = true;
-            remaining = i4;
-        } else {
-            break;
+        match intersect_operator(i2) {
+            Ok((i3, (op, all))) => {
+                chain.step(i2)?;
+                let (i4, (right, _)) = set_op_term(i3)?;
+                result = ast::Query::SetOp {
+                    op,
+                    all,
+                    left: Box::new(result),
+                    right: Box::new(right),
+                };
+                wrapped = true;
+                remaining = i4;
+            }
+            Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+            Err(_) => break,
         }
     }
     Ok((remaining, (result, wrapped)))
+}
+
+fn set_op_intersect(i: &str) -> IResult<&str, (ast::Query, bool), nom::error::Error<&str>> {
+    let (remaining, (result, wrapped)) = set_op_term(i)?;
+    set_op_intersect_tail(remaining, result, wrapped)
 }
 
 fn cte_definition(i: &str) -> IResult<&str, ast::Cte, nom::error::Error<&str>> {
@@ -1685,33 +1742,50 @@ fn with_clause(i: &str) -> IResult<&str, Vec<ast::Cte>, nom::error::Error<&str>>
     let (i, _) = ws0(i)?;
     let (i, _) = tag_no_case("with")(i)?;
     let (i, _) = ws1(i)?;
-    let (i, ctes) = separated_list1(delimited(ws0, char(','), ws0), cte_definition)(i)?;
-    let (i, _) = ws0(i)?;
-    Ok((i, ctes))
+    let (mut remaining, first) = cte_definition(i)?;
+    let mut ctes = vec![first];
+    let mut chain = ChainGuard::new();
+    loop {
+        let (i2, _) = ws0(remaining)?;
+        let Ok((i3, _)) = char::<&str, nom::error::Error<&str>>(',')(i2) else {
+            remaining = i2;
+            break;
+        };
+        chain.step(i2)?;
+        let (i4, _) = ws0(i3)?;
+        let (i5, cte) = cte_definition(i4)?;
+        ctes.push(cte);
+        remaining = i5;
+    }
+    Ok((remaining, ctes))
 }
 
-fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
-    let _depth = DepthGuard::enter(i)?;
-    let (i, ctes_opt) = opt(with_clause)(i)?;
-    let (mut remaining, (mut result, mut wrapped)) = set_op_intersect(i)?;
+fn query_tail_with_intersect(
+    i: &str,
+    result: ast::Query,
+    wrapped: bool,
+) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    let (mut remaining, (mut result, mut wrapped)) = set_op_intersect_tail(i, result, wrapped)?;
 
     // SQL precedence: INTERSECT binds tighter than UNION and EXCEPT (each level left-associative).
     let mut chain = ChainGuard::new();
     loop {
         let (i2, _) = ws0(remaining)?;
-        if let Ok((i3, (op, all))) = union_except_operator(i2) {
-            chain.step(i2)?;
-            let (i4, (right, _)) = set_op_intersect(i3)?;
-            result = ast::Query::SetOp {
-                op,
-                all,
-                left: Box::new(result),
-                right: Box::new(right),
-            };
-            wrapped = true;
-            remaining = i4;
-        } else {
-            break;
+        match union_except_operator(i2) {
+            Ok((i3, (op, all))) => {
+                chain.step(i2)?;
+                let (i4, (right, _)) = set_op_intersect(i3)?;
+                result = ast::Query::SetOp {
+                    op,
+                    all,
+                    left: Box::new(result),
+                    right: Box::new(right),
+                };
+                wrapped = true;
+                remaining = i4;
+            }
+            Err(nom::Err::Failure(e)) => return Err(nom::Err::Failure(e)),
+            Err(_) => break,
         }
     }
 
@@ -1733,6 +1807,15 @@ fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
             };
         }
     }
+
+    Ok((remaining, result))
+}
+
+fn query_inner(i: &str) -> IResult<&str, ast::Query, nom::error::Error<&str>> {
+    let _depth = DepthGuard::enter(i)?;
+    let (i, ctes_opt) = opt(with_clause)(i)?;
+    let (i, (result, wrapped)) = set_op_term(i)?;
+    let (remaining, mut result) = query_tail_with_intersect(i, result, wrapped)?;
 
     if let Some(ctes) = ctes_opt {
         result = ast::Query::With {

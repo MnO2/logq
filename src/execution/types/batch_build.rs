@@ -125,13 +125,16 @@ impl Node {
         let open = |data_source: &DataSource| -> crate::execution::datasource::ReaderResult<Box<dyn std::io::Read>> {
             match data_source {
                 DataSource::Stdin(..) => crate::execution::datasource::open_stdin(),
+                DataSource::SpooledStdin(spool, ..) => crate::execution::datasource::open_spooled_stdin(spool),
                 DataSource::File(path, ..) => crate::execution::datasource::open_path(path),
                 DataSource::Files(..) => unreachable!("a single source"),
             }
         };
         let origin_for = |data_source: &DataSource| -> Option<crate::execution::datasource::InputOrigin> {
             match data_source {
-                DataSource::Stdin(..) => Some(crate::execution::datasource::InputOrigin::known("stdin", 1)),
+                DataSource::Stdin(..) | DataSource::SpooledStdin(..) => {
+                    Some(crate::execution::datasource::InputOrigin::known("stdin", 1))
+                }
                 DataSource::File(path, ..) => Some(crate::execution::datasource::InputOrigin::known(
                     path.display().to_string(),
                     1,
@@ -143,7 +146,9 @@ impl Node {
             DataSource::Stdin(file_format, _) if !crate::execution::datasource::stdin_reads_in_batches(file_format) => {
                 None
             }
-            DataSource::File(_, file_format, _) | DataSource::Stdin(file_format, _) => {
+            DataSource::File(_, file_format, _)
+            | DataSource::Stdin(file_format, _)
+            | DataSource::SpooledStdin(_, file_format, _) => {
                 let origin = origin_for(data_source);
                 if file_format == "jsonl" {
                     let fields = effective_json?.clone();
@@ -468,14 +473,15 @@ impl Node {
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         if count == 0 {
             // LIMIT 0 yields no rows and must not eagerly build blocking children
-            // (joins, set operations, sorts) (`Logq.runQuery_limit_zero`).
-            let empty = crate::execution::batch::PrecomputedBatchStream::new(
-                vec![],
-                BatchSchema {
-                    names: vec![],
-                    types: vec![],
-                },
-            );
+            // (joins, set operations, sorts) (`Logq.runQuery_limit_zero`), while keeping a
+            // statically known output schema so `UNION ALL` and `FULL JOIN` do not see 0 columns.
+            let names = match source.batch_schema_shape() {
+                super::pipeline_choice::BatchSchemaShape::Fixed(names) => names,
+                super::pipeline_choice::BatchSchemaShape::UniformOpaque
+                | super::pipeline_choice::BatchSchemaShape::Varying => vec![],
+            };
+            let types = vec![ColumnType::Mixed; names.len()];
+            let empty = crate::execution::batch::PrecomputedBatchStream::new(vec![], BatchSchema { names, types });
             return Some(Ok(Box::new(empty) as Box<dyn BatchStream>));
         }
         let count = row_count(count);
@@ -742,8 +748,9 @@ impl Node {
         ctx: BatchPlanCtx<'_>,
     ) -> Option<CreateStreamResult<Box<dyn BatchStream>>> {
         // DISTINCT reads its whole input unless a LIMIT above it stops early, so the
-        // scan workers can group the rows and the consumer merges their states. Under a
-        // LIMIT the streaming operator stays, so later input and its errors stay unread.
+        // scan workers can group the rows and the consumer merges their states (preserving
+        // any valid prefix strictly before a stream error via `preserve_prefix_on_error`).
+        // Under a LIMIT the streaming operator stays, so later input and its errors stay unread.
         // A budgeted query keeps it too: each worker would retain its own copy of a key
         // that occurs in several chunks, so acceptance would depend on the thread count.
         if row_limit.is_none() && ctx.options.memory.limit().is_none() {
@@ -851,13 +858,20 @@ impl Node {
         } else {
             ctx.options
         };
+        // Stage skipped-row counts while eagerly building `right` so a fallback to row execution
+        // (when `left` returns `None`) never double-counts skipped rows on re-scan.
+        let right_staged_errors = crate::execution::datasource::ErrorTracker::new(ctx.options.error_tracker.mode());
+        let right_options = BatchOptions {
+            error_tracker: &right_staged_errors,
+            ..join_side_options
+        };
         let right_fields = right.compute_required_fields_for_batch();
         let right_stream = match right.try_get_batch_limited(
             ctx.variables,
             ctx.registry,
             right_fields.as_deref(),
             None,
-            join_side_options,
+            right_options,
         ) {
             Some(Ok(stream)) => stream,
             Some(Err(e)) => return Some(Err(e)),
@@ -887,6 +901,9 @@ impl Node {
             Some(Err(e)) => return Some(Err(e)),
             None => return None,
         };
+        ctx.options
+            .error_tracker
+            .record_skipped_n(right_staged_errors.skipped_count());
         let probe_spec = crate::execution::batch_hash_join::JoinProbeSpec {
             left_key_fields: left_keys,
             residual: residual.cloned(),

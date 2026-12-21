@@ -112,6 +112,14 @@ fn is_error_free_expr(expr: &Expression) -> bool {
 pub(crate) fn is_error_free_formula(formula: &Formula) -> bool {
     match formula {
         Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
+        Formula::ExpressionPredicate(e)
+            if matches!(
+                e.as_ref(),
+                Expression::Constant(crate::common::types::Value::Null | crate::common::types::Value::Missing)
+            ) =>
+        {
+            true
+        }
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             is_error_free_expr(e)
         }

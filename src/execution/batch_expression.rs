@@ -35,6 +35,11 @@ pub(crate) enum BoundExpression {
     Branch(Vec<BoundBranch>, Option<Box<Self>>),
     Coalesce(Vec<Self>),
     NullIf(Box<Self>, Box<Self>),
+    SimpleCase {
+        operand: Box<Self>,
+        branches: Vec<(Self, Self)>,
+        else_expr: Option<Box<Self>>,
+    },
 }
 
 /// One `WHEN condition THEN value` of a `CASE`, with the formula the condition was bound
@@ -69,6 +74,15 @@ impl BoundExpression {
             Expression::Subquery(_) => true,
             Expression::Coalesce(exprs) => exprs.iter().all(Self::supports),
             Expression::NullIf(left, right) => Self::supports(left) && Self::supports(right),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                Self::supports(operand)
+                    && branches.iter().all(|(w, t)| Self::supports(w) && Self::supports(t))
+                    && else_expr.as_ref().is_none_or(|e| Self::supports(e))
+            }
         }
     }
 
@@ -154,6 +168,25 @@ impl BoundExpression {
                 Box::new(Self::bind_scoped(left, schema, scopes, scope, registry)),
                 Box::new(Self::bind_scoped(right, schema, scopes, scope, registry)),
             ),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => Self::SimpleCase {
+                operand: Box::new(Self::bind_scoped(operand, schema, scopes, scope, registry)),
+                branches: branches
+                    .iter()
+                    .map(|(w, t)| {
+                        (
+                            Self::bind_scoped(w, schema, scopes, scope, registry),
+                            Self::bind_scoped(t, schema, scopes, scope, registry),
+                        )
+                    })
+                    .collect(),
+                else_expr: else_expr
+                    .as_ref()
+                    .map(|e| Box::new(Self::bind_scoped(e, schema, scopes, scope, registry))),
+            },
         }
     }
 
@@ -237,6 +270,20 @@ impl BoundExpression {
                 } else {
                     Ok(lv)
                 }
+            }
+            Self::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let op_val = operand.evaluate(batch, row)?;
+                for (when_expr, then_expr) in branches {
+                    let when_val = when_expr.evaluate(batch, row)?;
+                    if Relation::Equal.compare_ref(&op_val, &when_val)? == Some(true) {
+                        return then_expr.evaluate(batch, row);
+                    }
+                }
+                else_expr.as_mut().map_or(Ok(Value::Null), |e| e.evaluate(batch, row))
             }
         }
     }
@@ -636,6 +683,20 @@ pub(crate) fn resolve_literal_names(expression: &Expression, scope: &Variables) 
             Expression::NullIf(left, right) => {
                 rewrite_expression(left, scope);
                 rewrite_expression(right, scope);
+            }
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                rewrite_expression(operand, scope);
+                for (w, t) in branches {
+                    rewrite_expression(w, scope);
+                    rewrite_expression(t, scope);
+                }
+                if let Some(e) = else_expr {
+                    rewrite_expression(e, scope);
+                }
             }
         }
     }

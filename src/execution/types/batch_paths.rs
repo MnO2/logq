@@ -349,7 +349,7 @@ impl Node {
     /// Check if the source exposes a known timestamp type for bucket projection.
     fn supports_time_bucket_source(node: &Node) -> bool {
         match node {
-            Node::DataSource(DataSource::File(_, format, _), _) => {
+            Node::DataSource(DataSource::File(_, format, _) | DataSource::SpooledStdin(_, format, _), _) => {
                 crate::execution::datasource::is_time_ordered(format).is_some()
             }
             Node::DataSource(DataSource::Files(_, _, _), _) => false,

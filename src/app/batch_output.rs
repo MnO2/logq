@@ -581,7 +581,7 @@ pub(super) fn write_batches<W: Write>(
         }
     };
 
-    let window = 2 * workers;
+    let window = workers.saturating_mul(2);
     let mut stream_done = false;
     let mut stream_error = None;
     loop {

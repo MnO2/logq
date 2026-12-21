@@ -55,12 +55,44 @@ struct RegexFormatFile {
     types: BTreeMap<String, String>,
 }
 
+fn datetime_format_has_timezone(pattern: &str) -> bool {
+    use chrono::format::{Fixed, Item, Numeric, StrftimeItems};
+    StrftimeItems::new(pattern).any(|item| {
+        matches!(
+            item,
+            Item::Fixed(
+                Fixed::TimezoneOffset
+                    | Fixed::TimezoneOffsetColon
+                    | Fixed::TimezoneOffsetDoubleColon
+                    | Fixed::TimezoneOffsetTripleColon
+                    | Fixed::TimezoneOffsetColonZ
+                    | Fixed::TimezoneOffsetZ
+                    | Fixed::TimezoneName
+                    | Fixed::RFC2822
+                    | Fixed::RFC3339
+            ) | Item::Numeric(Numeric::Timestamp, _)
+        )
+    })
+}
+
+pub(crate) fn parse_regex_datetime(
+    value: &str,
+    pattern: &str,
+    has_tz: bool,
+) -> Result<chrono::DateTime<chrono::FixedOffset>, chrono::format::ParseError> {
+    if has_tz {
+        chrono::DateTime::parse_from_str(value, pattern)
+    } else {
+        chrono::NaiveDateTime::parse_from_str(value, pattern).map(|naive| naive.and_utc().fixed_offset())
+    }
+}
+
 #[derive(Debug)]
 pub(crate) enum CaptureType {
     String,
     Integer,
     Float,
-    DateTime(String),
+    DateTime(String, bool),
 }
 
 #[derive(Debug)]
@@ -107,7 +139,7 @@ impl RegexFormat {
                     CaptureType::String => "String".to_string(),
                     CaptureType::Integer => "Int64".to_string(),
                     CaptureType::Float => "Float64".to_string(),
-                    CaptureType::DateTime(fmt) => format!("DateTime ({fmt})"),
+                    CaptureType::DateTime(fmt, _) => format!("DateTime ({fmt})"),
                 };
                 (f.name.clone(), ty)
             })
@@ -144,10 +176,10 @@ impl RegexFormat {
     pub(crate) fn builtin(name: &str) -> Result<Self, RegexFormatError> {
         let pattern = match name {
             "clf" => {
-                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:(?P<method>(?:\\.|[^\s"\\])+) (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?|-|)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-)$"#
+                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:-|(?P<method>(?:\\.|[^\s"\\])+)(?: (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?)?|(?:\\.|[^"\\])*)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-)$"#
             }
             "combined" => {
-                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:(?P<method>(?:\\.|[^\s"\\])+) (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?|-|)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-) "(?P<referer>(?:\\.|[^"\\])*)" "(?P<user_agent>(?:\\.|[^"\\])*)"$"#
+                r#"^(?P<remote_addr>\S+) \S+ (?P<remote_user>\S+) \[(?P<timestamp>[^]]+)\] "(?:-|(?P<method>(?:\\.|[^\s"\\])+)(?: (?P<path>(?:\\.|[^\s"\\])+)(?: (?P<protocol>(?:\\.|[^"\\])+))?)?|(?:\\.|[^"\\])*)" (?P<status>\d{3}) (?P<body_bytes_sent>\d+|-) "(?P<referer>(?:\\.|[^"\\])*)" "(?P<user_agent>(?:\\.|[^"\\])*)"$"#
             }
             _ => unreachable!("validated built-in regex format"),
         };
@@ -202,7 +234,9 @@ impl RegexFormat {
                     "int" | "integer" => CaptureType::Integer,
                     "float" => CaptureType::Float,
                     value if value.starts_with("datetime:") => {
-                        CaptureType::DateTime(value["datetime:".len()..].to_string())
+                        let fmt = value["datetime:".len()..].to_string();
+                        let has_tz = datetime_format_has_timezone(&fmt);
+                        CaptureType::DateTime(fmt, has_tz)
                     }
                     kind => {
                         return Err(RegexFormatError::UnsupportedType {
@@ -284,8 +318,8 @@ impl RegexFormat {
                     }
                     Value::Float(OrderedFloat::from(f))
                 }
-                CaptureType::DateTime(format) => {
-                    Value::DateTime(chrono::DateTime::parse_from_str(value, format).map_err(|source| {
+                CaptureType::DateTime(format, has_tz) => {
+                    Value::DateTime(parse_regex_datetime(value, format, *has_tz).map_err(|source| {
                         RegexFormatError::ParseDateTime {
                             field: field.name.clone(),
                             source,
@@ -867,7 +901,7 @@ mod tests {
                     (Value::String(value), CaptureType::String) => assert_eq!(value.as_str(), capture),
                     (Value::Null, CaptureType::Integer) => assert_eq!(capture, "-"),
                     (Value::Int(value), CaptureType::Integer) => assert_eq!(value.to_string(), capture),
-                    (Value::DateTime(value), CaptureType::DateTime(_)) => {
+                    (Value::DateTime(value), CaptureType::DateTime(..)) => {
                         assert_eq!(Some(*value), parse_access_log_time(capture.as_bytes()))
                     }
                     other => panic!("{name}: {other:?}"),
