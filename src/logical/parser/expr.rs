@@ -22,6 +22,7 @@ fn empty_plan_ctx<'a>(
 ) -> PlanCtx<'a> {
     PlanCtx {
         parsing: ctx,
+        names: super::binder::NameScope::Query,
         ctes,
         fixed_format: super::binder::single_source_fixed_format(&ctx.data_sources),
         outer_aliases: aliases,
@@ -206,6 +207,9 @@ pub(super) fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Pars
         },
         ast::Expression::Value(value_expr) => match value_expr {
             ast::Value::Boolean(b) => Ok(Box::new(types::Formula::Constant(*b))),
+            ast::Value::Null | ast::Value::Missing => {
+                Ok(Box::new(types::Formula::ExpressionPredicate(parse_value(value_expr)?)))
+            }
             _ => Err(ParseError::TypeMismatch),
         },
         ast::Expression::Cast(..)
@@ -259,6 +263,25 @@ fn parse_case_when_expression(
     ctx: &PlanCtx<'_>,
     case_when_expr: &ast::CaseWhenExpression,
 ) -> ParseResult<Box<types::Expression>> {
+    if let Some(operand_ast) = &case_when_expr.operand {
+        let operand = parse_value_expression_ctx(ctx, operand_ast)?;
+        let mut branches = Vec::with_capacity(case_when_expr.branches.len());
+        for (when_ast, then_ast) in &case_when_expr.branches {
+            let when_expr = *parse_value_expression_ctx(ctx, when_ast)?;
+            let then_expr = *parse_value_expression_ctx(ctx, then_ast)?;
+            branches.push((when_expr, then_expr));
+        }
+        let else_expr = case_when_expr
+            .else_expr
+            .as_deref()
+            .map(|e| parse_value_expression_ctx(ctx, e))
+            .transpose()?;
+        return Ok(Box::new(types::Expression::SimpleCase {
+            operand,
+            branches,
+            else_expr,
+        }));
+    }
     let mut branches = Vec::new();
     for (condition, then_expr) in &case_when_expr.branches {
         let formula = parse_logic_ctx(ctx, condition)?;
@@ -588,16 +611,10 @@ pub(super) fn parse_aggregate_ctx(
                         });
                     }
                     let ordering = parse_ordering(within_group_clause.ordering_term.ordering)?;
-                    let ast::Expression::Column(column) = within_group_clause.ordering_term.expr.clone() else {
-                        return Err(ParseError::InvalidPercentile {
-                            func: func_name.clone(),
-                            details: format!("{func_name} WITHIN GROUP (ORDER BY ...) requires a column path"),
-                        });
-                    };
-                    validate_input_column(ctx, &column)?;
+                    let order_expr = *parse_value_expression_ctx(ctx, &within_group_clause.ordering_term.expr)?;
                     match func_name.to_ascii_lowercase().as_str() {
-                        "percentile_disc" => types::Aggregate::PercentileDisc(percentile, column, ordering),
-                        "approx_percentile" => types::Aggregate::ApproxPercentile(percentile, column, ordering),
+                        "percentile_disc" => types::Aggregate::PercentileDisc(percentile, order_expr, ordering),
+                        "approx_percentile" => types::Aggregate::ApproxPercentile(percentile, order_expr, ordering),
                         _ => {
                             return Err(ParseError::InvalidPercentile {
                                 func: func_name.clone(),
@@ -611,7 +628,7 @@ pub(super) fn parse_aggregate_ctx(
                     {
                         return Err(ParseError::InvalidPercentile {
                             func: func_name.clone(),
-                            details: format!("{func_name} requires WITHIN GROUP (ORDER BY column ASC|DESC)"),
+                            details: format!("{func_name} requires WITHIN GROUP (ORDER BY expr ASC|DESC)"),
                         });
                     }
                     from_str(func_name, named)?

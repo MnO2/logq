@@ -47,6 +47,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --all-features
+      # The tests ran above. This fails if a contract was renamed, ignored or deleted, and runs the
+      # ones that depend on thread schedules a few more times.
+      - name: Architecture contracts
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          python3 scripts/architecture_harness.py --timeout 900
+          python3 scripts/architecture_harness.py --suite progress --repeat 3
 
   default-features:
     name: Default features (clippy + test + python)

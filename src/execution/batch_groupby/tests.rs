@@ -1270,9 +1270,9 @@ fn key_pool() -> Vec<Value> {
             port: 443,
         })),
         Value::HttpRequest(Box::new(HttpRequest {
-            http_method: "GET",
+            http_method: "GET".into(),
             url_raw: "https://example.com/".into(),
-            http_version: "HTTP/1.1",
+            http_version: "HTTP/1.1".into(),
         })),
     ]
 }

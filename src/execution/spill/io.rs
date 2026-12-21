@@ -726,11 +726,34 @@ impl SpillBlockReader {
         }
     }
 
+    pub(crate) fn skip(&mut self, mut n: usize) -> io::Result<()> {
+        while n > 0 {
+            if self.at == self.buffer.len() {
+                self.refill()?;
+            }
+            let count = n.min(self.buffer.len() - self.at);
+            self.at += count;
+            n -= count;
+        }
+        Ok(())
+    }
+
     pub(crate) fn bytes(&mut self) -> io::Result<Vec<u8>> {
         let n = self.len()?;
         let mut buf = vec![0u8; n];
         self.fill(&mut buf)?;
         Ok(buf)
+    }
+
+    pub(crate) fn read_bytes_into(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+        let n = self.len()?;
+        out.resize(n, 0);
+        self.fill(out)
+    }
+
+    pub(crate) fn skip_bytes(&mut self) -> io::Result<()> {
+        let n = self.len()?;
+        self.skip(n)
     }
 
     pub(crate) fn string(&mut self) -> io::Result<String> {

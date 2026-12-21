@@ -814,8 +814,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         func: Box::new(|args| Ok(Value::Int(extract_timestamp(&args[0])?.timestamp()))),
     })?;
 
-    // now: returns current DateTime
-    registry.register_volatile(FunctionDef {
+    // now: returns current DateTime (pinned at query execution start)
+    registry.register_builtin_now(FunctionDef {
         name: "now".to_string(),
         arity: Arity::Exact(0),
         null_handling: NullHandling::Propagate,

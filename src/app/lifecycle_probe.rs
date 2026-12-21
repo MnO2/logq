@@ -80,10 +80,12 @@ pub fn profile_lifecycle(
             "runs must be positive",
         )));
     }
-    if sources
-        .values()
-        .any(|source| matches!(source, crate::common::types::DataSource::Stdin(..)))
-    {
+    if sources.values().any(|source| {
+        matches!(
+            source,
+            crate::common::types::DataSource::Stdin(..) | crate::common::types::DataSource::SpooledStdin(..)
+        )
+    }) {
         return Err(AppError::WriteIo(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "lifecycle reuse requires reopenable file inputs",
@@ -93,7 +95,9 @@ pub fn profile_lifecycle(
         let paths: &[std::path::PathBuf] = match source {
             crate::common::types::DataSource::File(path, ..) => std::slice::from_ref(path),
             crate::common::types::DataSource::Files(paths, ..) => paths,
-            crate::common::types::DataSource::Stdin(..) => unreachable!("stdin rejected above"),
+            crate::common::types::DataSource::Stdin(..) | crate::common::types::DataSource::SpooledStdin(..) => {
+                unreachable!("stdin rejected above")
+            }
         };
         for path in paths {
             if !std::fs::metadata(path)?.is_file() {

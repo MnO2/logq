@@ -397,9 +397,9 @@ mod skip_tests {
                 port: 8080,
             })),
             Value::HttpRequest(Box::new(HttpRequest {
-                http_method: "GET",
+                http_method: "GET".into(),
                 url_raw: "https://example.test/p?q=1".into(),
-                http_version: "HTTP/1.1",
+                http_version: "HTTP/1.1".into(),
             })),
             Value::Object(Box::new(object)),
             Value::Array(vec![Value::Int(1), Value::Array(vec![]), Value::Missing]),

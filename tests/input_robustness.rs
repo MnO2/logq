@@ -620,3 +620,116 @@ fn s3_and_squid_typed_fields_fail_and_skip_across_pipelines() {
         assert!(stderr.contains("skipped 2 malformed lines"), "{table}: got {stderr:?}");
     }
 }
+
+/// Regression 4.5a: `--on-error skip` does not double-count skipped lines when a join's
+/// speculative build (left-side build or parallel right-side build) retries on fallback.
+#[test]
+fn on_error_skip_does_not_double_count_on_join_build_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let l = dir.path().join("l.jsonl");
+    let r = dir.path().join("r.jsonl");
+    let mut lb = String::new();
+    for i in 0..1_000 {
+        lb.push_str(&format!("{{\"k\":{i}}}\n"));
+    }
+    lb.push_str("BAD\n");
+    let mut rb = String::new();
+    for i in 0..4_000 {
+        rb.push_str(&format!("{{\"k\":{},\"v\":\"{}\"}}\n", i % 1_000, "x".repeat(90)));
+    }
+    rb.push_str("BAD_R\n");
+    std::fs::write(&l, &lb).unwrap();
+    std::fs::write(&r, &rb).unwrap();
+    let l_spec = format!("l:jsonl={}", l.display());
+    let r_spec = format!("r:jsonl={}", r.display());
+    let sql = "select count(*) as n from l join r on l.k = r.k and r.v <> ''";
+
+    for (threads, budget) in [("1", None), ("1", Some("256KiB")), ("4", Some("256KiB"))] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_logq"));
+        cmd.env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1");
+        cmd.args([
+            "query",
+            "--output",
+            "ndjson",
+            "--on-error",
+            "skip",
+            "--threads",
+            threads,
+        ]);
+        if let Some(mem) = budget {
+            cmd.args(["--max-memory", mem]);
+        }
+        cmd.args(["--table", &l_spec, "--table", &r_spec, sql]);
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "t={threads} b={budget:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"n\":4000}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("skipped 2 malformed lines"),
+            "t={threads} b={budget:?}: expected 2 skipped lines, got {stderr:?}"
+        );
+    }
+}
+
+/// Regression 3.6: row-pipeline `GroupByStream` spills under `--max-memory` (grouped over
+/// `LIMIT` subquery or `UNNEST`, and ungrouped `COUNT(DISTINCT)`).
+#[test]
+fn row_pipeline_group_by_spills_under_max_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let g = dir.path().join("g.jsonl");
+    let mut gb = String::new();
+    for i in 0..5_000 {
+        gb.push_str(&format!("{{\"id\":{i},\"k\":{},\"t\":[\"tag-{i}\"]}}\n", i % 7));
+    }
+    std::fs::write(&g, &gb).unwrap();
+    let g_spec = format!("g:jsonl={}", g.display());
+
+    let cases = [
+        (
+            "select id, count(*) as n from (select id, k from g limit 5000) q group by id",
+            "512KiB",
+            5_000usize,
+        ),
+        (
+            "select tag, count(*) as n from g, g.t as tag group by tag",
+            "256KiB",
+            5_000usize,
+        ),
+        (
+            "select count(distinct id) as n from (select id from g limit 5000) q",
+            "256KiB",
+            1usize,
+        ),
+    ];
+    for &(sql, mem, expected_rows) in &cases {
+        let out = run_cli(
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--max-memory",
+                mem,
+                "--table",
+                &g_spec,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "`{sql}` @ {mem} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines.len(), expected_rows, "`{sql}` @ {mem}");
+        if expected_rows == 1 {
+            assert_eq!(lines[0], "{\"n\":5000}");
+        }
+    }
+}

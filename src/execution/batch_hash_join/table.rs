@@ -316,15 +316,26 @@ impl HashJoinTable {
     /// join keys are kept in storage (and routed to `absent_segment` with global `right_seq` when
     /// spilling).
     pub(crate) fn build_or_spill_with_options(
-        mut right: Box<dyn BatchStream>,
+        right: Box<dyn BatchStream>,
         right_key_fields: &[PathExpr],
         memory: MemoryTracker,
         threads: usize,
         retain_absent_keys: bool,
     ) -> StreamResult<(JoinBuildResult, CapturedPlan)> {
-        let spill_hook = spill_row_threshold("LOGQ_SPILL_JOIN_ROWS");
-        let can_spill = spill_hook.is_some() || memory.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
         let tracker = Self::build_tracker(memory.clone());
+        Self::build_or_spill_with_tracker(right, right_key_fields, memory, tracker, threads, retain_absent_keys)
+    }
+
+    fn build_or_spill_with_tracker(
+        mut right: Box<dyn BatchStream>,
+        right_key_fields: &[PathExpr],
+        memory: MemoryTracker,
+        tracker: MemoryTracker,
+        threads: usize,
+        retain_absent_keys: bool,
+    ) -> StreamResult<(JoinBuildResult, CapturedPlan)> {
+        let spill_hook = spill_row_threshold("LOGQ_SPILL_JOIN_ROWS");
+        let can_spill = spill_hook.is_some() || tracker.limit().is_some_and(|limit| limit >= MIN_HASH_SPILL_BUDGET);
         if !can_spill {
             let (table, plan) =
                 Self::build_in_with_plan(right, right_key_fields, tracker, retain_absent_keys, threads)?;
@@ -342,7 +353,7 @@ impl HashJoinTable {
                                    right: &mut Box<dyn BatchStream>,
                                    reservation: &mut MemoryReservation|
          -> StreamResult<(SpilledRightJoinTable, CapturedPlan)> {
-            let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
+            let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
             let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
             let mut absent_writer = if retain_absent_keys {
                 Some(SpillBlockWriter::create(flush_bytes)?)
@@ -433,6 +444,35 @@ impl HashJoinTable {
 
         let soft_limit = memory.limit().map(|b| b / 3);
         while let Some(mut batch) = right.next_batch()? {
+            if batch.len == 0 {
+                continue;
+            }
+            // Keep the dense bulk append fast path when unbudgeted (`soft_limit` is `None`), while
+            // still spilling cleanly to Grace Hash Join if the 512 MiB default ceiling is hit.
+            if spill_hook.is_none() && soft_limit.is_none() && matches!(batch.selection, SelectionVector::All) {
+                if let Some(key_col) = keys.direct_single_key {
+                    if batch.columns[key_col].all_present(batch.len) {
+                        let batch_bytes = acc.append_dense_batch(&batch, retain_absent_keys);
+                        let new_count = if retain_absent_keys {
+                            acc.num_stored
+                        } else {
+                            acc.num_indexed
+                        };
+                        match reservation.add(batch_bytes) {
+                            Ok(()) => continue,
+                            Err(StreamError::MemoryBudgetExceeded) if new_count > 1 => {
+                                let (spilled, right_plan) =
+                                    spill_all_and_drain(acc, None, &mut right, &mut reservation)?;
+                                return Ok((JoinBuildResult::Spilled(spilled), right_plan));
+                            }
+                            Err(err) => {
+                                right.close();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
             for row in 0..batch.len {
                 if !batch.selection.is_active(row, batch.len) {
                     continue;
@@ -485,7 +525,7 @@ impl HashJoinTable {
         let index = match acc.build_index(keys.direct_single_key, retain_absent_keys, threads, &mut reservation) {
             Ok(idx) => idx,
             Err(StreamError::MemoryBudgetExceeded) if total_rows > 1 => {
-                let (num_parts, flush_bytes) = choose_hash_partitions(memory.limit());
+                let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
                 let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
                 let mut absent_writer = if retain_absent_keys {
                     Some(SpillBlockWriter::create(flush_bytes)?)
@@ -1103,5 +1143,65 @@ impl HashJoinTable {
     ) -> u32 {
         self.index
             .probe_head(&self.columns, key_fields, resolved, key_buf, batch, row)
+    }
+}
+
+#[cfg(test)]
+mod unbudgeted_spill_tests {
+    use super::*;
+    use crate::execution::batch::{BatchSchema, ColumnType, PrecomputedBatchStream};
+    use crate::simd::bitmap::Bitmap;
+    use crate::simd::padded_vec::PaddedVec;
+    use crate::syntax::ast::PathSegment;
+
+    #[test]
+    fn unbudgeted_build_spills_when_default_ceiling_is_exceeded() {
+        let rows = 8_192usize;
+        let ids: Vec<i64> = (0..rows as i64).collect();
+        let pad = "x".repeat(64);
+        let mut utf8_data = Vec::with_capacity(rows * pad.len());
+        let mut offsets = Vec::with_capacity(rows + 1);
+        offsets.push(0u32);
+        for _ in 0..rows {
+            utf8_data.extend_from_slice(pad.as_bytes());
+            offsets.push(utf8_data.len() as u32);
+        }
+        let batch = ColumnBatch {
+            columns: vec![
+                TypedColumn::Int64 {
+                    data: PaddedVec::from_vec(ids),
+                    null: Bitmap::all_set(rows),
+                    missing: Bitmap::all_set(rows),
+                },
+                TypedColumn::Utf8 {
+                    data: PaddedVec::from_vec(utf8_data),
+                    offsets: PaddedVec::from_vec(offsets),
+                    null: Bitmap::all_set(rows),
+                    missing: Bitmap::all_set(rows),
+                },
+            ],
+            names: vec!["id".into(), "pad".into()],
+            selection: SelectionVector::All,
+            len: rows,
+        };
+        let stream = Box::new(PrecomputedBatchStream::new(
+            vec![batch],
+            BatchSchema {
+                names: vec!["id".into(), "pad".into()],
+                types: vec![ColumnType::Int64, ColumnType::Utf8],
+            },
+        ));
+        let key = [PathExpr::new(vec![PathSegment::AttrName("id".into())])];
+        // Unbudgeted caller (`memory.limit() == None`) with a tight synthetic default ceiling.
+        let (result, _) = HashJoinTable::build_or_spill_with_tracker(
+            stream,
+            &key,
+            MemoryTracker::new(None),
+            MemoryTracker::new(Some(256 * 1024)),
+            1,
+            false,
+        )
+        .expect("unbudgeted join exceeding ceiling should spill instead of failing");
+        assert!(matches!(result, JoinBuildResult::Spilled(_)));
     }
 }

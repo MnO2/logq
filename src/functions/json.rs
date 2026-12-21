@@ -9,10 +9,6 @@ fn parse_json(input: &str) -> Result<JsonValue, ExpressionError> {
     serde_json::from_str(input).map_err(|_| ExpressionError::InvalidArguments)
 }
 
-fn stringify_json(value: &JsonValue) -> Result<String, ExpressionError> {
-    serde_json::to_string(value).map_err(|_| ExpressionError::InvalidArguments)
-}
-
 fn skip_json_ws(bytes: &[u8], i: &mut usize) {
     while let Some(&b) = bytes.get(*i) {
         if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
@@ -139,100 +135,233 @@ fn json_number_matches_float(raw: &str, num: &serde_json::Number, target: ordere
     }
 }
 
-/// Navigate a JSON value using a simple JSON path.
-///
-/// Supported path syntax:
-/// - `$` — root value
-/// - `$.key` — object member
-/// - `$.key.subkey` — nested object member
-/// - `$[0]` — array element
-/// - `$.key[0]` — object member then array element
-/// - `$.key[0].name` — chained access
-fn json_navigate<'a>(value: &'a JsonValue, path: &str) -> Option<&'a JsonValue> {
-    let path = path.trim();
-
-    // Strip leading "$"
-    let rest = path.strip_prefix('$').unwrap_or(path);
-
-    // If nothing remains after "$", return root
-    if rest.is_empty() {
-        return Some(value);
-    }
-
-    // Strip leading "." if present (e.g. "$.key" -> "key")
-    let rest = rest.strip_prefix('.').unwrap_or(rest);
-
-    // Parse path into segments: split by "." but also handle "[N]"
-    let segments = parse_path_segments(rest)?;
-
-    let mut current = value;
-    for segment in segments {
-        current = match segment {
-            PathSegment::Key(key) => current.get(&key)?,
-            PathSegment::Index(idx) => current.get(idx)?,
-        };
-    }
-
-    Some(current)
-}
-
 enum PathSegment {
     Key(String),
     Index(usize),
 }
 
-/// Parse a path string like "key.subkey[0].name" into segments.
-/// Returns `None` if a bracket segment is unclosed or contains a non-`usize` index.
-fn parse_path_segments(path: &str) -> Option<Vec<PathSegment>> {
-    let mut segments = Vec::new();
-    let mut chars = path.chars().peekable();
-    let mut current_key = String::new();
-
-    while let Some(&c) = chars.peek() {
-        match c {
-            '.' => {
-                if !current_key.is_empty() {
-                    segments.push(PathSegment::Key(current_key.clone()));
-                    current_key.clear();
-                }
-                chars.next();
-            }
-            '[' => {
-                if !current_key.is_empty() {
-                    segments.push(PathSegment::Key(current_key.clone()));
-                    current_key.clear();
-                }
-                chars.next(); // consume '['
-                let mut idx_str = String::new();
-                let mut closed = false;
-                while let Some(&ic) = chars.peek() {
-                    if ic == ']' {
-                        chars.next(); // consume ']'
-                        closed = true;
-                        break;
+fn parse_quoted_key(input: &str) -> Result<(String, &str), ExpressionError> {
+    let bytes = input.as_bytes();
+    let quote = *bytes.first().ok_or(ExpressionError::InvalidArguments)?;
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            let raw = &input[..=i];
+            let rest = &input[i + 1..];
+            let decoded = if quote == b'"' {
+                serde_json::from_str::<String>(raw).map_err(|_| ExpressionError::InvalidArguments)?
+            } else {
+                let mut out = String::with_capacity(i - 1);
+                let mut chars = input[1..i].chars();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        match chars.next() {
+                            Some('\\') => out.push('\\'),
+                            Some('\'') => out.push('\''),
+                            Some('"') => out.push('"'),
+                            Some('n') => out.push('\n'),
+                            Some('r') => out.push('\r'),
+                            Some('t') => out.push('\t'),
+                            _ => return Err(ExpressionError::InvalidArguments),
+                        }
+                    } else {
+                        out.push(ch);
                     }
-                    idx_str.push(ic);
-                    chars.next();
                 }
-                if !closed {
+                out
+            };
+            return Ok((decoded, rest));
+        }
+        i += 1;
+    }
+    Err(ExpressionError::InvalidArguments)
+}
+
+/// Parse a supported JSONPath expression into segments.
+///
+/// Supported syntax:
+/// - `$` — root value
+/// - `$.key`, `$."quoted.key"`, `$.'quoted.key'` — object member
+/// - `$[0]` — non-negative integer array index
+/// - `$["quoted-key"]`, `$['quoted-key']` — bracket-quoted object member
+///
+/// Returns [`ExpressionError::InvalidArguments`] for malformed or unsupported paths (such as
+/// missing `$`, `$[*]`, `$.a[-1]`, `$.a[foo]`, or `$..a`).
+fn parse_json_path(path: &str) -> Result<Vec<PathSegment>, ExpressionError> {
+    let mut rest = path.trim().strip_prefix('$').ok_or(ExpressionError::InvalidArguments)?;
+    let mut segments = Vec::new();
+    while !rest.is_empty() {
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            if after_dot.starts_with(['"', '\'']) {
+                let (key, next) = parse_quoted_key(after_dot)?;
+                segments.push(PathSegment::Key(key));
+                rest = next;
+            } else {
+                let end = after_dot
+                    .find(|c: char| matches!(c, '.' | '[' | ']' | '"' | '\'' | '*') || c.is_whitespace())
+                    .unwrap_or(after_dot.len());
+                if end == 0 {
+                    return Err(ExpressionError::InvalidArguments);
+                }
+                segments.push(PathSegment::Key(after_dot[..end].to_string()));
+                rest = &after_dot[end..];
+            }
+        } else if let Some(after_bracket) = rest.strip_prefix('[') {
+            if after_bracket.starts_with(['"', '\'']) {
+                let (key, next) = parse_quoted_key(after_bracket)?;
+                rest = next.strip_prefix(']').ok_or(ExpressionError::InvalidArguments)?;
+                segments.push(PathSegment::Key(key));
+            } else {
+                let (idx_str, next) = after_bracket.split_once(']').ok_or(ExpressionError::InvalidArguments)?;
+                if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(ExpressionError::InvalidArguments);
+                }
+                let idx = idx_str
+                    .parse::<usize>()
+                    .map_err(|_| ExpressionError::InvalidArguments)?;
+                segments.push(PathSegment::Index(idx));
+                rest = next;
+            }
+        } else {
+            return Err(ExpressionError::InvalidArguments);
+        }
+    }
+    Ok(segments)
+}
+
+/// Navigate an already-validated JSON document without rounding large numeric tokens.
+/// Uses last-key-wins on duplicate object keys to match `serde_json::Value`.
+fn json_navigate_raw<'a>(json: &'a str, segments: &[PathSegment]) -> Option<&'a str> {
+    let bytes = json.as_bytes();
+    let mut i = 0;
+    skip_json_ws(bytes, &mut i);
+    let start = i;
+    skip_json_value(bytes, &mut i);
+    let mut current = &json[start..i];
+    for segment in segments {
+        let b = current.as_bytes();
+        match segment {
+            PathSegment::Key(target) => {
+                if b.first() != Some(&b'{') {
                     return None;
                 }
-                let idx = idx_str.parse::<usize>().ok()?;
-                segments.push(PathSegment::Index(idx));
+                let mut pos = 1;
+                skip_json_ws(b, &mut pos);
+                let mut found = None;
+                if b.get(pos) == Some(&b'}') {
+                    return None;
+                }
+                while pos < b.len() {
+                    let key_start = pos;
+                    skip_json_string(b, &mut pos);
+                    let raw_key = &current[key_start..pos];
+                    skip_json_ws(b, &mut pos);
+                    if b.get(pos) != Some(&b':') {
+                        return None;
+                    }
+                    pos += 1;
+                    skip_json_ws(b, &mut pos);
+                    let val_start = pos;
+                    skip_json_value(b, &mut pos);
+                    let val_slice = &current[val_start..pos];
+                    let key_inner = &raw_key[1..raw_key.len() - 1];
+                    let matches_key = if key_inner.contains('\\') {
+                        serde_json::from_str::<String>(raw_key)
+                            .ok()
+                            .is_some_and(|decoded| decoded == *target)
+                    } else {
+                        key_inner == target.as_str()
+                    };
+                    if matches_key {
+                        found = Some(val_slice);
+                    }
+                    skip_json_ws(b, &mut pos);
+                    if b.get(pos) == Some(&b',') {
+                        pos += 1;
+                        skip_json_ws(b, &mut pos);
+                    } else {
+                        break;
+                    }
+                }
+                current = found?;
             }
-            ']' => return None,
-            _ => {
-                current_key.push(c);
-                chars.next();
+            PathSegment::Index(target) => {
+                if b.first() != Some(&b'[') {
+                    return None;
+                }
+                let mut pos = 1;
+                skip_json_ws(b, &mut pos);
+                if b.get(pos) == Some(&b']') {
+                    return None;
+                }
+                let mut idx = 0usize;
+                let mut found = None;
+                while pos < b.len() {
+                    let val_start = pos;
+                    skip_json_value(b, &mut pos);
+                    if idx == *target {
+                        found = Some(&current[val_start..pos]);
+                        break;
+                    }
+                    idx += 1;
+                    skip_json_ws(b, &mut pos);
+                    if b.get(pos) == Some(&b',') {
+                        pos += 1;
+                        skip_json_ws(b, &mut pos);
+                    } else {
+                        break;
+                    }
+                }
+                current = found?;
             }
         }
     }
+    Some(current)
+}
 
-    if !current_key.is_empty() {
-        segments.push(PathSegment::Key(current_key));
+/// Remove JSON whitespace outside string literals while keeping every numeric token verbatim.
+fn compact_json_raw(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if !bytes.iter().any(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+        return raw.to_string();
     }
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                let start = i;
+                skip_json_string(bytes, &mut i);
+                out.push_str(&raw[start..i]);
+            }
+            b' ' | b'\t' | b'\r' | b'\n' => i += 1,
+            _ => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && !matches!(bytes[i], b'"' | b' ' | b'\t' | b'\r' | b'\n') {
+                    i += 1;
+                }
+                out.push_str(&raw[start..i]);
+            }
+        }
+    }
+    out
+}
 
-    Some(segments)
+fn json_navigate<'a>(value: &'a JsonValue, segments: &[PathSegment]) -> Option<&'a JsonValue> {
+    let mut current = value;
+    for segment in segments {
+        current = match segment {
+            PathSegment::Key(key) => current.get(key)?,
+            PathSegment::Index(idx) => current.get(*idx)?,
+        };
+    }
+    Some(current)
 }
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
@@ -243,9 +372,10 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(json_str), Value::String(path)) => {
-                let parsed = parse_json(json_str)?;
-                match json_navigate(&parsed, path) {
-                    Some(val) => Ok(Value::String(stringify_json(val)?.into())),
+                let segments = parse_json_path(path)?;
+                let _ = parse_json(json_str)?;
+                match json_navigate_raw(json_str, &segments) {
+                    Some(raw) => Ok(Value::String(compact_json_raw(raw).into())),
                     None => Ok(Value::Null),
                 }
             }
@@ -260,12 +390,21 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(json_str), Value::String(path)) => {
-                let parsed = parse_json(json_str)?;
-                match json_navigate(&parsed, path) {
-                    Some(JsonValue::Bool(b)) => Ok(Value::String(b.to_string().into())),
-                    Some(val @ JsonValue::Number(_)) => Ok(Value::String(stringify_json(val)?.into())),
-                    Some(JsonValue::String(s)) => Ok(Value::String(s.as_str().into())),
-                    Some(JsonValue::Object(_) | JsonValue::Array(_) | JsonValue::Null) | None => Ok(Value::Null),
+                let segments = parse_json_path(path)?;
+                let _ = parse_json(json_str)?;
+                match json_navigate_raw(json_str, &segments) {
+                    Some(raw) => match raw.as_bytes().first().copied() {
+                        Some(b'"') => {
+                            let s =
+                                serde_json::from_str::<String>(raw).map_err(|_| ExpressionError::InvalidArguments)?;
+                            Ok(Value::String(s.into()))
+                        }
+                        Some(b't') => Ok(Value::String("true".into())),
+                        Some(b'f') => Ok(Value::String("false".into())),
+                        Some(b'n' | b'{' | b'[') | None => Ok(Value::Null),
+                        _ => Ok(Value::String(raw.into())),
+                    },
+                    None => Ok(Value::Null),
                 }
             }
             _ => Err(ExpressionError::InvalidArguments),
@@ -332,8 +471,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match (&args[0], &args[1]) {
             (Value::String(json_str), Value::String(path)) => {
+                let segments = parse_json_path(path)?;
                 let parsed = parse_json(json_str)?;
-                match json_navigate(&parsed, path) {
+                match json_navigate(&parsed, &segments) {
                     Some(JsonValue::Array(arr)) => Ok(Value::Int(arr.len() as i64)),
                     Some(JsonValue::Object(obj)) => Ok(Value::Int(obj.len() as i64)),
                     Some(_) => Ok(Value::Int(0)),

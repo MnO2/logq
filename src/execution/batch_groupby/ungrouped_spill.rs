@@ -53,7 +53,7 @@ enum SlotSpill {
 }
 
 /// Spill manager for all unbounded accumulators of an ungrouped query.
-pub(super) struct UngroupedSpill {
+pub(crate) struct UngroupedSpill {
     slots: Vec<SlotSpill>,
     memory: MemoryTracker,
 }
@@ -61,7 +61,7 @@ pub(super) struct UngroupedSpill {
 impl UngroupedSpill {
     /// Whether a single-group or ungrouped query with `defs` has at least one spillable unbounded
     /// accumulator and no non-spillable unbounded accumulator (`GroupAs`).
-    pub(super) fn applicable(defs: &[AggregateDef]) -> bool {
+    pub(crate) fn applicable(defs: &[AggregateDef]) -> bool {
         let has_unbounded = defs.iter().any(|d| {
             matches!(
                 d.kind,
@@ -93,7 +93,7 @@ impl UngroupedSpill {
 
     /// Transition the live ungrouped `accumulators` into spilled mode, flushing every
     /// already-accumulated distinct/percentile item to disk and clearing their in-memory buffers.
-    pub(super) fn from_accumulators(
+    pub(crate) fn from_accumulators(
         accumulators: &mut [AccumulatorState],
         memory: MemoryTracker,
     ) -> StreamResult<Self> {
@@ -185,7 +185,7 @@ impl UngroupedSpill {
     }
 
     #[inline]
-    pub(super) fn is_spilled_slot(&self, slot: usize) -> bool {
+    pub(crate) fn is_spilled_slot(&self, slot: usize) -> bool {
         !matches!(self.slots[slot], SlotSpill::InMemory)
     }
 
@@ -198,7 +198,7 @@ impl UngroupedSpill {
         self.push_value(slot, &val)
     }
 
-    pub(super) fn push_value(&mut self, slot: usize, val: &Value) -> StreamResult<()> {
+    pub(crate) fn push_value(&mut self, slot: usize, val: &Value) -> StreamResult<()> {
         if matches!(val, Value::Null | Value::Missing) {
             return Ok(());
         }
@@ -319,7 +319,7 @@ impl UngroupedSpill {
     }
 
     /// Finalize every slot into its single output [`Value`].
-    pub(super) fn finish_values(mut self, accumulators: &mut [AccumulatorState]) -> StreamResult<Vec<Value>> {
+    pub(crate) fn finish_values(mut self, accumulators: &mut [AccumulatorState]) -> StreamResult<Vec<Value>> {
         // Flush all buffered percentile runs and release their reservations up front so later
         // k-way merges or hash-partition finalizations do not compete with residual buffers.
         for slot in &mut self.slots {

@@ -16,6 +16,150 @@ use std::collections::VecDeque;
 /// Compile-time tunable batch size.
 pub const BATCH_SIZE: usize = 1024;
 
+/// Compact bitmask and integer range summary of non-absent runtime [`Value`] categories used to
+/// prove predicates (ordered comparisons, `LIKE`, checked integer arithmetic, casts, and pure
+/// built-in functions) error-free over an entire column or row-join input domain.
+pub(crate) mod value_type_mask {
+    use crate::common::types::Value;
+
+    pub(crate) const INT: u8 = 1 << 0;
+    pub(crate) const FLOAT: u8 = 1 << 1;
+    pub(crate) const STR: u8 = 1 << 2;
+    pub(crate) const BOOL: u8 = 1 << 3;
+    pub(crate) const DATETIME: u8 = 1 << 4;
+    pub(crate) const HOST: u8 = 1 << 5;
+    pub(crate) const HTTP_REQUEST: u8 = 1 << 6;
+    pub(crate) const OTHER: u8 = 1 << 7;
+    pub(crate) const NUM: u8 = INT | FLOAT;
+    pub(crate) const VARCHAR_CASTABLE: u8 = INT | FLOAT | STR | BOOL | DATETIME | HOST | HTTP_REQUEST;
+    pub(crate) const ALL: u8 = 0xFF;
+
+    /// Sound over-approximation of the non-absent [`Value`]s observed in a column or row domain.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ValueSummary {
+        pub(crate) mask: u8,
+        /// Inclusive `[int_min, int_max]` bounds over observed `Value::Int` entries (valid when
+        /// `mask & INT != 0`; initialized to `(i64::MAX, i64::MIN)` when no `Int` was observed).
+        pub(crate) int_min: i64,
+        pub(crate) int_max: i64,
+    }
+
+    impl ValueSummary {
+        pub(crate) const EMPTY: Self = Self {
+            mask: 0,
+            int_min: i64::MAX,
+            int_max: i64::MIN,
+        };
+
+        pub(crate) const ANY: Self = Self {
+            mask: ALL,
+            int_min: i64::MIN,
+            int_max: i64::MAX,
+        };
+
+        #[inline]
+        pub(crate) const fn of_mask(mask: u8) -> Self {
+            if mask & INT != 0 {
+                Self {
+                    mask,
+                    int_min: i64::MIN,
+                    int_max: i64::MAX,
+                }
+            } else {
+                Self {
+                    mask,
+                    int_min: i64::MAX,
+                    int_max: i64::MIN,
+                }
+            }
+        }
+
+        #[inline]
+        pub(crate) const fn int_range(int_min: i64, int_max: i64) -> Self {
+            Self {
+                mask: INT,
+                int_min,
+                int_max,
+            }
+        }
+
+        #[inline]
+        pub(crate) const fn has_int(self) -> bool {
+            self.mask & INT != 0
+        }
+
+        #[inline]
+        pub(crate) const fn has_float(self) -> bool {
+            self.mask & FLOAT != 0
+        }
+
+        #[inline]
+        pub(crate) fn of_value(v: &Value) -> Self {
+            let mut s = Self::EMPTY;
+            s.observe(v);
+            s
+        }
+
+        #[inline]
+        pub(crate) fn observe_i64(&mut self, i: i64) {
+            self.mask |= INT;
+            if i < self.int_min {
+                self.int_min = i;
+            }
+            if i > self.int_max {
+                self.int_max = i;
+            }
+        }
+
+        #[inline]
+        pub(crate) fn observe(&mut self, v: &Value) {
+            match v {
+                Value::Null | Value::Missing => {}
+                Value::Int(i) => self.observe_i64(*i),
+                Value::Float(_) => self.mask |= FLOAT,
+                Value::String(_) => self.mask |= STR,
+                Value::Boolean(_) => self.mask |= BOOL,
+                Value::DateTime(_) => self.mask |= DATETIME,
+                Value::Host(_) => self.mask |= HOST,
+                Value::HttpRequest(_) => self.mask |= HTTP_REQUEST,
+                Value::Object(_) | Value::Array(_) => self.mask |= OTHER,
+            }
+        }
+
+        #[inline]
+        pub(crate) const fn union(self, other: Self) -> Self {
+            let int_min = if self.int_min < other.int_min {
+                self.int_min
+            } else {
+                other.int_min
+            };
+            let int_max = if self.int_max > other.int_max {
+                self.int_max
+            } else {
+                other.int_max
+            };
+            Self {
+                mask: self.mask | other.mask,
+                int_min,
+                int_max,
+            }
+        }
+
+        #[inline]
+        pub(crate) const fn is_saturated(self) -> bool {
+            self.mask == ALL && self.int_min == i64::MIN && self.int_max == i64::MAX
+        }
+    }
+
+    /// Exact compatibility check for `Relation::ordered_cmp`: returns `true` iff every non-absent
+    /// pair drawn from categories `a` and `b` compares without raising `TypeMismatch`.
+    #[inline]
+    pub(crate) const fn is_order_compatible(a: u8, b: u8) -> bool {
+        let combined = a | b;
+        a == 0 || b == 0 || (combined & !NUM == 0) || combined == STR || combined == DATETIME
+    }
+}
+
 /// A typed columnar array with NULL and MISSING tracking.
 ///
 /// Each variant carries two bitmaps encoding PartiQL's three-valued logic:
@@ -144,12 +288,84 @@ impl TypedColumn {
         null.and(missing)
     }
 
+    /// Construct a `TypedColumn::Mixed` whose `null` and `missing` bitmaps stay consistent with
+    /// any `Value::Null` and `Value::Missing` entries stored in `data`.
+    pub(crate) fn mixed_from_values(data: Vec<Value>) -> Self {
+        let len = data.len();
+        let mut null = Bitmap::all_set(len);
+        let mut missing = Bitmap::all_set(len);
+        for (i, v) in data.iter().enumerate() {
+            match v {
+                Value::Null => null.unset(i),
+                Value::Missing => missing.unset(i),
+                _ => {}
+            }
+        }
+        TypedColumn::Mixed { data, null, missing }
+    }
+
+    /// Returns a sound summary of non-absent runtime value categories and integer bounds present
+    /// in `0..len` (`NULL` and `MISSING` contribute nothing).
+    pub(crate) fn present_value_summary(&self, len: usize) -> value_type_mask::ValueSummary {
+        use value_type_mask::{self as vm, ValueSummary};
+        if len == 0 {
+            return ValueSummary::EMPTY;
+        }
+        let (null, missing) = self.masks();
+        let null_ones = null.count_ones();
+        let missing_ones = missing.count_ones();
+        if null_ones == 0 || missing_ones == 0 {
+            return ValueSummary::EMPTY;
+        }
+        match self {
+            TypedColumn::Int64 { data, .. } => {
+                let mut s = ValueSummary::EMPTY;
+                if null_ones == len && missing_ones == len {
+                    for &v in &data[..len] {
+                        s.observe_i64(v);
+                    }
+                } else {
+                    for (i, &v) in data[..len].iter().enumerate() {
+                        if null.is_set(i) && missing.is_set(i) {
+                            s.observe_i64(v);
+                        }
+                    }
+                }
+                s
+            }
+            TypedColumn::Float64 { .. } => ValueSummary::of_mask(vm::FLOAT),
+            TypedColumn::Utf8 { .. } | TypedColumn::DictUtf8 { .. } => ValueSummary::of_mask(vm::STR),
+            TypedColumn::Boolean { .. } => ValueSummary::of_mask(vm::BOOL),
+            TypedColumn::DateTime { .. } => ValueSummary::of_mask(vm::DATETIME),
+            TypedColumn::Mixed { data, .. } => {
+                let mut s = ValueSummary::EMPTY;
+                for (i, v) in data.iter().take(len).enumerate() {
+                    if null.is_set(i) && missing.is_set(i) {
+                        s.observe(v);
+                        if s.is_saturated() {
+                            break;
+                        }
+                    }
+                }
+                s
+            }
+        }
+    }
+
     /// Returns true when all rows have present (non-null, non-missing) values.
     /// When true, predicate evaluation can skip null/missing bitmap checks.
     #[inline]
     pub fn all_present(&self, len: usize) -> bool {
         let (null, missing) = self.masks();
-        null.count_ones() == len && missing.count_ones() == len
+        if null.count_ones() != len || missing.count_ones() != len {
+            return false;
+        }
+        match self {
+            TypedColumn::Mixed { data, .. } => {
+                !data.iter().take(len).any(|v| matches!(v, Value::Null | Value::Missing))
+            }
+            _ => true,
+        }
     }
 
     /// Gather rows at `indices` into a new typed column preserving NULL/MISSING bitmaps.

@@ -7,7 +7,6 @@ use crate::execution::types::{StreamError, StreamResult};
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
 
 /// Per-worker memory floor for parallel streaming pipelines (reorder and lookahead buffers).
 pub(crate) const STREAMING_WORKER_BUDGET: usize = 1024 * 1024;
@@ -88,7 +87,7 @@ impl MemoryTracker {
         if bytes == 0 {
             return Ok(());
         }
-        let mut cur = state.used.load(Ordering::Relaxed);
+        let mut cur = state.used.load(Ordering::SeqCst);
         loop {
             let next = cur.saturating_add(bytes);
             if next > state.limit {
@@ -96,7 +95,7 @@ impl MemoryTracker {
             }
             match state
                 .used
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return Ok(()),
                 Err(actual) => cur = actual,
@@ -116,7 +115,7 @@ impl MemoryTracker {
             return Ok(());
         }
         let delta = added - removed;
-        let mut cur = state.used.load(Ordering::Relaxed);
+        let mut cur = state.used.load(Ordering::SeqCst);
         loop {
             let next = cur.saturating_add(delta);
             if next > state.limit {
@@ -124,7 +123,7 @@ impl MemoryTracker {
             }
             match state
                 .used
-                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
             {
                 Ok(_) => return Ok(()),
                 Err(actual) => cur = actual,
@@ -140,35 +139,43 @@ impl MemoryTracker {
         if let Some(state) = &self.state {
             // Saturating release via CAS only if underflow would occur; in normal operation
             // `used >= bytes` always holds, so a single fetch_sub suffices.
-            let prev = state.used.fetch_sub(bytes, Ordering::Relaxed);
+            // `SeqCst` here, in `notify_waiters` and in `wait_until`: either this thread sees the
+            // waiter, or the waiter sees what this thread released.
+            let prev = state.used.fetch_sub(bytes, Ordering::SeqCst);
             if prev < bytes {
-                state.used.store(0, Ordering::Relaxed);
+                state.used.store(0, Ordering::SeqCst);
             }
             self.notify_waiters();
         }
     }
 
-    /// Wake the threads in [`Self::wait_for_release`] to look again.
+    /// Wake the threads in [`Self::wait_until`] to look again. Everything else than a release that
+    /// can make their condition true has to call this after it did.
     #[inline]
     pub(crate) fn notify_waiters(&self) {
         if let Some(state) = &self.state {
-            if state.waiters.load(Ordering::Acquire) > 0 {
-                let _guard = state.release_lock.lock().unwrap();
+            if state.waiters.load(Ordering::SeqCst) > 0 {
+                let _guard = state.release_lock.lock().unwrap_or_else(|e| e.into_inner());
                 state.release_cv.notify_all();
             }
         }
     }
 
-    /// Block briefly until another thread releases memory or `timeout` elapses.
-    /// Zero-cost on the hot `release()` path when no thread is waiting.
-    pub(crate) fn wait_for_release(&self, timeout: Duration) {
+    /// Block until `is_ready` returns true, looking again after every release of this tracker and
+    /// every [`Self::notify_waiters`]. `is_ready` must not release memory of this tracker. Costs
+    /// the hot `release()` path one load while no thread waits.
+    pub(crate) fn wait_until(&self, mut is_ready: impl FnMut() -> bool) {
         let Some(state) = &self.state else {
+            debug_assert!(is_ready(), "nothing is refused without a budget");
             return;
         };
-        let guard = state.release_lock.lock().unwrap();
-        state.waiters.fetch_add(1, Ordering::Release);
-        let _ = state.release_cv.wait_timeout(guard, timeout);
-        state.waiters.fetch_sub(1, Ordering::AcqRel);
+        let mut guard = state.release_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // Before the first look, so that a release after it finds the waiter.
+        state.waiters.fetch_add(1, Ordering::SeqCst);
+        while !is_ready() {
+            guard = state.release_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        state.waiters.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -467,5 +474,51 @@ mod tests {
         first.resize(90).unwrap();
         drop(first);
         assert_eq!(tracker.used(), 0);
+    }
+}
+
+#[cfg(test)]
+mod wait_tests {
+    use super::*;
+    use crate::execution::pipeline::test_support::within_patience;
+
+    /// Every reservation needs the whole budget, so each thread goes on only when another one's
+    /// release wakes it. There is no timeout that would hide a wake-up that is lost.
+    #[test]
+    fn a_release_wakes_whoever_waits_for_it() {
+        within_patience(|| {
+            const ROUNDS: usize = 2_000;
+            let memory = MemoryTracker::new(Some(64));
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    let memory = memory.clone();
+                    std::thread::spawn(move || {
+                        for _ in 0..ROUNDS {
+                            let mut reservation = MemoryReservation::new(memory.clone());
+                            memory.wait_until(|| reservation.resize(64).is_ok());
+                            assert_eq!(memory.used(), 64);
+                        }
+                    })
+                })
+                .collect();
+            threads.into_iter().for_each(|thread| thread.join().unwrap());
+            assert_eq!(memory.used(), 0);
+        });
+    }
+
+    #[test]
+    fn a_waiter_looks_again_when_it_is_told_to() {
+        within_patience(|| {
+            use std::sync::atomic::AtomicBool;
+            let memory = MemoryTracker::new(Some(1));
+            let is_over = Arc::new(AtomicBool::new(false));
+            let waiter = {
+                let (memory, is_over) = (memory.clone(), is_over.clone());
+                std::thread::spawn(move || memory.wait_until(|| is_over.load(Ordering::SeqCst)))
+            };
+            is_over.store(true, Ordering::SeqCst);
+            memory.notify_waiters();
+            waiter.join().unwrap();
+        });
     }
 }

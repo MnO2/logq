@@ -32,6 +32,10 @@ fn is_zstd_magic(magic: &[u8]) -> bool {
             || ((0x50..=0x5f).contains(&magic[0]) && magic[1] == 0x2a && magic[2] == 0x4d && magic[3] == 0x18))
 }
 
+pub(crate) fn is_compressed_magic(magic: &[u8]) -> bool {
+    is_zstd_magic(magic) || (magic.len() >= GZIP_MAGIC.len() && magic[..GZIP_MAGIC.len()] == GZIP_MAGIC)
+}
+
 fn detect_compression(path: &Path, magic: &[u8]) -> Compression {
     if is_zstd_magic(magic) {
         Compression::Zstd
@@ -108,7 +112,43 @@ fn open_reader_auto_decompress<R: Read + 'static>(mut rdr: R) -> ReaderResult<Bo
     }
 }
 
+/// Sequential `Read` cursor backed by an explicit byte offset into a shared [`File`], avoiding
+/// shared OS file-descriptor offsets when multiple readers or threads scan the same spool file.
+struct PositionalFileReader {
+    file: std::sync::Arc<File>,
+    pos: u64,
+}
+
+impl Read for PositionalFileReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(&*self.file, buf, self.pos)?;
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(&*self.file, buf, self.pos)?;
+        #[cfg(not(any(unix, windows)))]
+        let n = {
+            static FALLBACK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = FALLBACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut f = &*self.file;
+            f.seek(SeekFrom::Start(self.pos))?;
+            f.read(buf)?
+        };
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
 /// Open standard input with transparent gzip and zstd magic-byte auto-decompression.
 pub(crate) fn open_stdin() -> ReaderResult<Box<dyn Read>> {
     open_reader_auto_decompress(io::stdin()).map_err(|err| err.with_context(Some("stdin"), None))
+}
+
+/// Open an anonymous spooled `stdin` handle at byte 0 with an independent cursor and automatic
+/// gzip/zstd decompression.
+pub(crate) fn open_spooled_stdin(spool: &crate::common::types::StdinSpool) -> ReaderResult<Box<dyn Read>> {
+    let reader = PositionalFileReader {
+        file: std::sync::Arc::clone(spool.file()),
+        pos: 0,
+    };
+    open_reader_auto_decompress(reader).map_err(|err| err.with_context(Some("stdin"), None))
 }

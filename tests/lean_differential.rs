@@ -1041,7 +1041,7 @@ impl Gen<'_> {
     /// - pure group-key HAVING predicates on total aggregates (`push_having_below_groupby`),
     /// - fallible aggregates + group-key HAVING (`having_pushdown_sum_error_unsound`),
     /// - ungrouped HAVING (`having_pushdown_ungrouped_unsound`),
-    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/having/`),
+    /// - visible aggregate HAVING predicates and HAVING-only hidden aggregates (`src/logical/binding/grouping.rs`),
     /// - optional `WHERE`, `ORDER BY`, `LIMIT`, and `OFFSET`.
     fn having_query(&mut self) -> Query {
         const TOTAL_AGGS: [&str; 7] = ["countstar", "count", "min", "max", "first", "last", "countdistinct"];
@@ -4179,9 +4179,7 @@ fn logq_fixed_format_parity_across_file_stdin_and_shards() {
                 format!(
                     "select elb_status_code, sent_bytes from it where elb_status_code = '200' limit {lim} offset {off}"
                 ),
-                format!(
-                    "select elb_status_code, count(*) as c, sum(sent_bytes) as s from it group by elb_status_code order by elb_status_code asc"
-                ),
+                "select elb_status_code, count(*) as c, sum(sent_bytes) as s from it group by elb_status_code order by elb_status_code asc".into(),
                 format!(
                     "select elb_status_code, sent_bytes from it order by sent_bytes desc nulls last, elb_status_code asc limit {lim}"
                 ),
@@ -4193,7 +4191,7 @@ fn logq_fixed_format_parity_across_file_stdin_and_shards() {
                 "select count(*) as n from it".into(),
                 format!("select method, bytes from it limit {lim}"),
                 format!("select method, bytes from it where method ilike 'get' limit {lim}"),
-                format!("select method, sum(bytes) as total from it group by method order by method asc"),
+                "select method, sum(bytes) as total from it group by method order by method asc".into(),
                 format!("select * from it limit {lim}"),
             ]
         };

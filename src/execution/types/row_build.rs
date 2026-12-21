@@ -37,12 +37,18 @@ impl Drop for ForceRowGuard {
     }
 }
 
+/// Deterministic upper bound on worker parallelism to prevent overflow or runaway fan-out
+/// from extreme `--threads` values (e.g. `usize::MAX`).
+pub(crate) const MAX_THREADS: usize = 1024;
+
 /// Normalize auto once at the query boundary; worker queues remain bounded.
 pub(crate) fn resolve_threads(requested: usize) -> usize {
     if requested == 0 {
-        std::thread::available_parallelism().map_or(1, |n| n.get())
+        std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, MAX_THREADS)
     } else {
-        requested
+        requested.min(MAX_THREADS)
     }
 }
 
@@ -288,6 +294,7 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         error_tracker: ErrorTracker,
     ) -> CreateStreamResult<ExecutionStream> {
+        let registry = registry.with_pinned_now(chrono::Utc::now().fixed_offset());
         let required_roots = self.required_json_projection(&variables);
         let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
         self.get_execution_stream_with_context(
@@ -319,6 +326,7 @@ impl Node {
         memory: crate::execution::memory::MemoryTracker,
         error_tracker: ErrorTracker,
     ) -> CreateStreamResult<Box<dyn RecordStream>> {
+        let registry = registry.with_pinned_now(chrono::Utc::now().fixed_offset());
         let required_roots = self.required_json_projection(&variables);
         let scoped = crate::execution::field_analysis::extract_scoped_projections(self);
         self.get_with_context(
@@ -374,21 +382,18 @@ impl Node {
             }
         }
         if self.stdin_reads() > 1 {
-            let spool = Arc::new(stdin_spool::spool_stdin_to_tempfile()?);
-            let spooled = self.with_stdin_rewritten_to_file(spool.path());
+            let spool = stdin_spool::spool_stdin_to_tempfile()?;
+            let spooled = self.with_stdin_rewritten_to_spool(&spool);
             let _force_row = (!crate::execution::datasource::stdin_reads_in_batches("")).then(ForceRowGuard::enter);
-            let stream = spooled
-                .get_execution_stream_with_context(
-                    variables,
-                    registry,
-                    threads,
-                    memory,
-                    error_tracker,
-                    required_roots,
-                    parent_scoped,
-                )
-                .map_err(|e| stdin_spool::sanitize_create_error(e, spool.path()))?;
-            return Ok(stream.with_stdin_spool(spool));
+            return spooled.get_execution_stream_with_context(
+                variables,
+                registry,
+                threads,
+                memory,
+                error_tracker,
+                required_roots,
+                parent_scoped,
+            );
         }
         if self.has_subquery_formula() {
             let materialized = self.materialize_subqueries(&variables, &registry, threads, &memory, error_tracker)?;
@@ -1002,6 +1007,14 @@ fn build_data_source_rows(
         }
         DataSource::Stdin(file_format, _table_name) => {
             let stdin_reader = crate::execution::datasource::open_stdin()?;
+            Box::new(
+                projected_reader(file_format, bindings, required_roots, scoped, error_tracker)
+                    .with_source_label("stdin")
+                    .with_reader(stdin_reader)?,
+            )
+        }
+        DataSource::SpooledStdin(spool, file_format, _table_name) => {
+            let stdin_reader = crate::execution::datasource::open_spooled_stdin(spool)?;
             Box::new(
                 projected_reader(file_format, bindings, required_roots, scoped, error_tracker)
                     .with_source_label("stdin")

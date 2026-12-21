@@ -5,8 +5,8 @@ use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 use std::collections::HashSet;
 
-/// Convert a Value to a string representation for sorting and joining purposes.
-fn value_to_sort_string(v: &Value) -> String {
+/// Convert a Value to a string representation for `array_join`.
+fn value_to_join_string(v: &Value) -> String {
     match v {
         Value::Int(i) => i.to_string(),
         Value::Float(f) => f.to_string(),
@@ -17,8 +17,7 @@ fn value_to_sort_string(v: &Value) -> String {
         Value::DateTime(dt) => dt.to_string(),
         Value::HttpRequest(hr) => hr.to_string(),
         Value::Host(h) => h.to_string(),
-        Value::Object(_) => "object".to_string(),
-        Value::Array(_) => "array".to_string(),
+        Value::Object(_) | Value::Array(_) => serde_json::to_string(&crate::app::JsonValue(v)).unwrap_or_default(),
     }
 }
 
@@ -107,7 +106,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     Value::Int(i) => Some(i.to_string()),
                     Value::Float(f) => Some(f.to_string()),
                     Value::Boolean(b) => Some(b.to_string()),
-                    other => Some(value_to_sort_string(other)),
+                    other => Some(value_to_join_string(other)),
                 })
                 .collect();
 

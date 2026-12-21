@@ -3,6 +3,7 @@
 use super::{Record, RecordStream};
 use crate::common;
 use crate::common::types::{Value, Variables};
+use crate::execution::batch::value_type_mask::ValueSummary;
 use crate::execution::grace_join::{
     GraceBackend, GraceDrain, GraceErrorState, RightRepartition, execute_grace_partitions,
 };
@@ -10,11 +11,13 @@ use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record
 use crate::execution::plan_trace::{CapturedPlan, PlanChild, join_plan_children};
 use crate::execution::sort_spill::{SpillRow, SpilledRuns};
 use crate::execution::spill::{
-    MIN_HASH_SPILL_BUDGET, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillSegment,
-    choose_hash_partitions, partition_hash, put_bytes, spill_io_error, spill_row_threshold,
+    MIN_HASH_SPILL_BUDGET, MIN_SPILL_HEADROOM, PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter,
+    SpillSegment, choose_hash_partitions, hash_index_soft_limit, partition_hash, put_bytes, spill_io_error,
+    spill_row_threshold,
 };
 use crate::execution::types::{
-    EvalEnv, Formula, LogicalJoinType, Node, Relation, StreamError, StreamResult, hash_join_needs_absent_key_check,
+    EvalEnv, Formula, LogicalJoinType, Node, Relation, StreamError, StreamResult, collect_formula_var_paths,
+    formula_error_free_with_summaries, hash_join_needs_absent_key_check,
 };
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{self, PathSegment};
@@ -530,6 +533,8 @@ enum RowGraceJoinState {
     ReadyToProbe {
         right_parts: Vec<Option<SpillSegment>>,
         absent_right: Option<SpillSegment>,
+        right_part_summaries: Vec<Vec<ValueSummary>>,
+        absent_right_summaries: Vec<ValueSummary>,
         num_parts: usize,
     },
     /// Demand-driven probe over spilled right partitions (used under prefix `LIMIT` when the left
@@ -537,10 +542,15 @@ enum RowGraceJoinState {
     StreamingSpilled {
         right_parts: Vec<Option<SpillSegment>>,
         absent_right: Option<SpillSegment>,
+        right_part_summaries: Vec<Vec<ValueSummary>>,
+        absent_right_summaries: Vec<ValueSummary>,
         num_parts: usize,
         pending: VecDeque<Record>,
         pending_error: Option<StreamError>,
         key_buf: Vec<u8>,
+        cached_parts: VecDeque<(usize, LoadedRowPartition)>,
+        oversized_parts: Vec<bool>,
+        batch_cap: usize,
     },
     Draining(GraceDrain<Record>),
 }
@@ -560,6 +570,18 @@ pub(crate) struct HashJoinStream {
     /// When true, retain build rows with `NULL`/`MISSING` equi-keys and evaluate `residual` on
     /// `UNKNOWN` candidate pairs whose remaining equi-keys are not definitely `FALSE`.
     check_absent_key_errors: bool,
+    /// Deduplicated variable paths referenced in `residual` when `check_absent_key_errors` is set.
+    residual_paths: Vec<ast::PathExpr>,
+    /// Static outer-variable summaries aligned with `residual_paths`.
+    outer_summaries: Vec<ValueSummary>,
+    /// Observed value summaries across all `build_records` (for absent-key left rows).
+    right_all_summaries: Vec<ValueSummary>,
+    /// Observed value summaries across `absent_build_indices` (for present-key left rows).
+    right_absent_summaries: Vec<ValueSummary>,
+    /// Reusable per-row scratch buffer for observing the current left row without allocation.
+    left_probe_summaries: Vec<ValueSummary>,
+    /// Whether the current present-key left row is provably error-free against `absent_build_indices`.
+    current_left_skip_absent: bool,
     /// Ascending build-row indices with `NULL`/`MISSING` equi-keys (non-empty only when
     /// `check_absent_key_errors` is true and at least one absent right key was seen).
     absent_build_indices: Vec<u32>,
@@ -630,6 +652,13 @@ impl HashJoinStream {
             .zip(spec.right_key_fields.iter().cloned())
             .collect();
         let check_absent_key_errors = hash_join_needs_absent_key_check(&key_pairs, spec.residual.as_ref());
+        let mut residual_paths = Vec::new();
+        if check_absent_key_errors {
+            if let Some(res) = spec.residual.as_ref() {
+                collect_formula_var_paths(res, &mut residual_paths);
+            }
+        }
+        let path_count = residual_paths.len();
         HashJoinStream {
             left,
             build_records: Vec::new(),
@@ -641,6 +670,12 @@ impl HashJoinStream {
             right_aliases: Vec::new(),
             residual: spec.residual,
             check_absent_key_errors,
+            residual_paths,
+            outer_summaries: Vec::new(),
+            right_all_summaries: vec![ValueSummary::EMPTY; path_count],
+            right_absent_summaries: vec![ValueSummary::EMPTY; path_count],
+            left_probe_summaries: vec![ValueSummary::EMPTY; path_count],
+            current_left_skip_absent: true,
             absent_build_indices: Vec::new(),
             absent_cursor: 0,
             current_left_absent: false,
@@ -682,8 +717,34 @@ impl HashJoinStream {
     }
 
     pub(crate) fn with_variables(mut self, variables: Variables) -> Self {
+        if self.check_absent_key_errors && !variables.is_empty() && !self.residual_paths.is_empty() {
+            self.outer_summaries = self
+                .residual_paths
+                .iter()
+                .map(|path| {
+                    let val = common::types::get_value_by_path_expr_full(path, 0, &variables, None, None, None, None);
+                    ValueSummary::of_value(&val)
+                })
+                .collect();
+        } else {
+            self.outer_summaries.clear();
+        }
         self.variables = variables;
         self
+    }
+
+    fn residual_error_free_for_summaries(&self, left: &[ValueSummary], right: &[ValueSummary]) -> bool {
+        let Some(residual) = self.residual.as_ref() else {
+            return true;
+        };
+        formula_error_free_with_summaries(residual, &self.registry, &|path| {
+            let idx = self.residual_paths.iter().position(|p| p == path)?;
+            let mut combined = left[idx].union(right[idx]);
+            if let Some(&outer) = self.outer_summaries.get(idx) {
+                combined = combined.union(outer);
+            }
+            Some(combined)
+        })
     }
 
     pub(crate) fn build_eagerly(&mut self) -> StreamResult<()> {
@@ -739,6 +800,24 @@ impl HashJoinStream {
             }
 
             let idx = self.build_records.len() as u32;
+            if self.check_absent_key_errors && !self.residual_paths.is_empty() {
+                observe_record_for_residual(
+                    &record,
+                    &self.right_key_fields,
+                    &self.right_aliases,
+                    &self.residual_paths,
+                    &mut self.right_all_summaries,
+                );
+                if has_null_key {
+                    observe_record_for_residual(
+                        &record,
+                        &self.right_key_fields,
+                        &self.right_aliases,
+                        &self.residual_paths,
+                        &mut self.right_absent_summaries,
+                    );
+                }
+            }
             if !has_null_key {
                 let key = extract_key_with_aliases(&record, &self.right_key_fields, &self.right_aliases);
                 self.hash_table.entry(key).or_default().push(idx);
@@ -769,25 +848,50 @@ impl HashJoinStream {
             None
         };
         let mut key_buf = Vec::new();
+        let mut rec_buf = Vec::new();
         let mut right_seq = 0u32;
+        let path_count = if self.check_absent_key_errors {
+            self.residual_paths.len()
+        } else {
+            0
+        };
+        let mut right_part_summaries: Vec<Vec<ValueSummary>> =
+            (0..num_parts).map(|_| vec![ValueSummary::EMPTY; path_count]).collect();
+        let mut absent_right_summaries: Vec<ValueSummary> = vec![ValueSummary::EMPTY; path_count];
+        let right_key_fields = &self.right_key_fields;
+        let right_aliases = &self.right_aliases;
+        let residual_paths = &self.residual_paths;
+        let track_summaries = self.check_absent_key_errors && path_count > 0;
 
         let mut write_right = |record: &Record| -> StreamResult<()> {
-            if !encode_record_join_key(record, &self.right_key_fields, &self.right_aliases, &mut key_buf) {
+            if !encode_record_join_key(record, right_key_fields, right_aliases, &mut key_buf) {
                 if let Some(aw) = absent_right_writer.as_mut() {
-                    let buf = aw.buf();
-                    buf.extend_from_slice(&right_seq.to_le_bytes());
-                    put_bytes(buf, &[]);
-                    record.encode(buf);
+                    if track_summaries {
+                        observe_record_for_residual(
+                            record,
+                            right_key_fields,
+                            right_aliases,
+                            residual_paths,
+                            &mut absent_right_summaries,
+                        );
+                    }
+                    encode_right_spill_row(aw.buf(), right_seq, &[], record, &mut rec_buf);
                     right_seq = right_seq.wrapping_add(1);
                     aw.maybe_flush()?;
                 }
                 return Ok(());
             }
             let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
-            let buf = writer.buf(p);
-            buf.extend_from_slice(&right_seq.to_le_bytes());
-            put_bytes(buf, &key_buf);
-            record.encode(buf);
+            if track_summaries {
+                observe_record_for_residual(
+                    record,
+                    right_key_fields,
+                    right_aliases,
+                    residual_paths,
+                    &mut right_part_summaries[p],
+                );
+            }
+            encode_right_spill_row(writer.buf(p), right_seq, &key_buf, record, &mut rec_buf);
             right_seq = right_seq.wrapping_add(1);
             writer.maybe_flush(p)
         };
@@ -817,6 +921,8 @@ impl HashJoinStream {
         self.spilled = Some(RowGraceJoinState::ReadyToProbe {
             right_parts,
             absent_right,
+            right_part_summaries,
+            absent_right_summaries,
             num_parts,
         });
         Ok(())
@@ -829,6 +935,8 @@ impl HashJoinStream {
         &mut self,
         right_parts: Vec<Option<SpillSegment>>,
         absent_right: Option<SpillSegment>,
+        right_part_summaries: Vec<Vec<ValueSummary>>,
+        absent_right_summaries: Vec<ValueSummary>,
         num_parts: usize,
     ) -> StreamResult<()> {
         let (_, flush_bytes) = choose_hash_partitions(self.memory.limit());
@@ -843,6 +951,14 @@ impl HashJoinStream {
         } else {
             None
         };
+        let path_count = if self.check_absent_key_errors {
+            self.residual_paths.len()
+        } else {
+            0
+        };
+        let mut left_part_summaries: Vec<Vec<ValueSummary>> =
+            (0..num_parts).map(|_| vec![ValueSummary::EMPTY; path_count]).collect();
+        let mut absent_left_summaries: Vec<ValueSummary> = vec![ValueSummary::EMPTY; path_count];
         let mut key_buf = Vec::new();
         let mut left_seq = 0u64;
         let mut error_state = GraceErrorState::new();
@@ -858,6 +974,15 @@ impl HashJoinStream {
                     left_seq += 1;
                     if !encode_record_join_key(&left_record, &self.left_key_fields, &self.left_aliases, &mut key_buf) {
                         if let Some(aw) = absent_writer.as_mut() {
+                            if self.check_absent_key_errors && path_count > 0 {
+                                observe_record_for_residual(
+                                    &left_record,
+                                    &self.left_key_fields,
+                                    &self.left_aliases,
+                                    &self.residual_paths,
+                                    &mut absent_left_summaries,
+                                );
+                            }
                             let buf = aw.buf();
                             buf.extend_from_slice(&seq.to_le_bytes());
                             put_bytes(buf, &[]);
@@ -867,6 +992,15 @@ impl HashJoinStream {
                         continue;
                     }
                     let p = (partition_hash(&key_buf, 0) as usize) % num_parts;
+                    if self.check_absent_key_errors && path_count > 0 {
+                        observe_record_for_residual(
+                            &left_record,
+                            &self.left_key_fields,
+                            &self.left_aliases,
+                            &self.residual_paths,
+                            &mut left_part_summaries[p],
+                        );
+                    }
                     let buf = left_writer.buf(p);
                     buf.extend_from_slice(&seq.to_le_bytes());
                     put_bytes(buf, &key_buf);
@@ -892,6 +1026,10 @@ impl HashJoinStream {
                 &left_parts,
                 absent_seg.as_ref(),
                 absent_right.as_ref(),
+                &right_part_summaries,
+                &absent_right_summaries,
+                &left_part_summaries,
+                &absent_left_summaries,
                 &mut error_state,
             )?;
         }
@@ -967,155 +1105,469 @@ impl HashJoinStream {
         true
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_row_grace_absent_errors(
         &self,
         right_parts: &[Option<SpillSegment>],
         left_parts: &[Option<SpillSegment>],
         absent_left: Option<&SpillSegment>,
         absent_right: Option<&SpillSegment>,
+        right_part_summaries: &[Vec<ValueSummary>],
+        absent_right_summaries: &[ValueSummary],
+        left_part_summaries: &[Vec<ValueSummary>],
+        absent_left_summaries: &[ValueSummary],
         error_state: &mut GraceErrorState,
     ) -> StreamResult<()> {
+        const LEFT_CHUNK_ROWS: usize = 256;
+        const LEFT_CHUNK_BYTES: usize = 32 * 1024;
         if self.residual.is_none() {
             return Ok(());
         }
-        let check_pair =
-            |lseg: &SpillSegment, rseg: &SpillSegment, error_state: &mut GraceErrorState| -> StreamResult<()> {
-                let mut l_reader = SpillBlockReader::open(lseg.clone());
-                while !l_reader.is_exhausted() {
+        let check_pair = |lseg: &SpillSegment,
+                          lsum: &[ValueSummary],
+                          rseg: &SpillSegment,
+                          rsum: &[ValueSummary],
+                          error_state: &mut GraceErrorState|
+         -> StreamResult<()> {
+            if self.residual_error_free_for_summaries(lsum, rsum) {
+                return Ok(());
+            }
+            let mut l_reader = SpillBlockReader::open(lseg.clone());
+            let mut left_chunk: Vec<(u64, Record)> = Vec::with_capacity(LEFT_CHUNK_ROWS);
+            while !l_reader.is_exhausted() {
+                left_chunk.clear();
+                let mut chunk_bytes = 0usize;
+                while !l_reader.is_exhausted()
+                    && left_chunk.len() < LEFT_CHUNK_ROWS
+                    && (left_chunk.is_empty() || chunk_bytes < LEFT_CHUNK_BYTES)
+                {
                     let (left_seq, _, left_rec) = decode_left_spill_row(&mut l_reader).map_err(spill_io_error)?;
                     if error_state.exceeds_cutoff_at(left_seq, 0) {
                         break;
                     }
-                    let mut r_reader = SpillBlockReader::open(rseg.clone());
-                    while !r_reader.is_exhausted() {
-                        let (right_seq, _, right_rec) =
-                            decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
-                        if error_state.exceeds_cutoff_at(left_seq, right_seq) {
+                    chunk_bytes = chunk_bytes.saturating_add(estimate_record(&left_rec));
+                    left_chunk.push((left_seq, left_rec));
+                }
+                if left_chunk.is_empty() {
+                    break;
+                }
+                let mut r_reader = SpillBlockReader::open(rseg.clone());
+                while !r_reader.is_exhausted() && !left_chunk.is_empty() {
+                    let (right_seq, _, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                    if left_chunk
+                        .iter()
+                        .all(|(ls, _)| error_state.exceeds_cutoff_at(*ls, right_seq))
+                    {
+                        break;
+                    }
+                    let mut tightened = false;
+                    for (left_seq, left_rec) in &left_chunk {
+                        if error_state.exceeds_cutoff_at(*left_seq, right_seq) {
                             continue;
                         }
-                        if !self.equi_keys_not_false(&left_rec, &right_rec) {
+                        if !self.equi_keys_not_false(left_rec, &right_rec) {
                             continue;
                         }
-                        let merged = self.merge_records(&left_rec, &right_rec);
-                        if let Err(err) = self.eval_residual_pair(&merged, &left_rec, &right_rec) {
-                            error_state.record_at(left_seq, right_seq, err);
+                        let merged = self.merge_records(left_rec, &right_rec);
+                        if let Err(err) = self.eval_residual_pair(&merged, left_rec, &right_rec) {
+                            error_state.record_at(*left_seq, right_seq, err);
+                            tightened = true;
                             break;
                         }
                     }
+                    if tightened {
+                        left_chunk.retain(|(ls, _)| !error_state.exceeds_cutoff_at(*ls, right_seq));
+                    }
                 }
-                Ok(())
-            };
+            }
+            Ok(())
+        };
         if let Some(r_abs) = absent_right {
-            for lseg in left_parts.iter().flatten() {
-                check_pair(lseg, r_abs, error_state)?;
+            for (p, lseg) in left_parts.iter().enumerate() {
+                if let Some(lseg) = lseg {
+                    check_pair(
+                        lseg,
+                        &left_part_summaries[p],
+                        r_abs,
+                        absent_right_summaries,
+                        error_state,
+                    )?;
+                }
             }
         }
         if let Some(l_abs) = absent_left {
-            for rseg in right_parts.iter().flatten().chain(absent_right) {
-                check_pair(l_abs, rseg, error_state)?;
+            for (p, rseg) in right_parts.iter().enumerate() {
+                if let Some(rseg) = rseg {
+                    check_pair(
+                        l_abs,
+                        absent_left_summaries,
+                        rseg,
+                        &right_part_summaries[p],
+                        error_state,
+                    )?;
+                }
+            }
+            if let Some(r_abs) = absent_right {
+                check_pair(l_abs, absent_left_summaries, r_abs, absent_right_summaries, error_state)?;
             }
         }
         Ok(())
     }
 
-    fn probe_one_left_streaming_spilled(
+    #[allow(clippy::too_many_arguments)]
+    fn probe_batch_streaming_spilled(
         &self,
-        left_record: &Record,
+        batch: &[Record],
         right_parts: &[Option<SpillSegment>],
         absent_right: Option<&SpillSegment>,
+        right_part_summaries: &[Vec<ValueSummary>],
+        absent_right_summaries: &[ValueSummary],
         num_parts: usize,
         key_buf: &mut Vec<u8>,
+        cached_parts: &mut VecDeque<(usize, LoadedRowPartition)>,
+        oversized_parts: &mut [bool],
         pending: &mut VecDeque<Record>,
     ) -> StreamResult<Option<StreamError>> {
         let is_left_outer = matches!(
             self.join_type,
             LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
         );
-        if !encode_record_join_key(left_record, &self.left_key_fields, &self.left_aliases, key_buf) {
-            if self.check_absent_key_errors && self.residual.is_some() {
-                let mut earliest: Option<(u32, StreamError)> = None;
-                for rseg in right_parts.iter().flatten().chain(absent_right) {
-                    let mut r_reader = SpillBlockReader::open(rseg.clone());
-                    while !r_reader.is_exhausted() {
-                        let (rseq, _, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
-                        if earliest.as_ref().is_some_and(|(prev, _)| rseq >= *prev) {
-                            break;
-                        }
-                        if !self.equi_keys_not_false(left_record, &right_rec) {
-                            continue;
-                        }
-                        let merged = self.merge_records(left_record, &right_rec);
-                        if let Err(err) = self.eval_residual_pair(&merged, left_record, &right_rec) {
-                            earliest = Some((rseq, err));
-                            break;
-                        }
-                    }
-                }
-                if let Some((_, err)) = earliest {
-                    return Ok(Some(err));
-                }
+        let n = batch.len();
+        let mut absent_indices: Vec<usize> = Vec::new();
+        let mut present_indices: Vec<usize> = Vec::new();
+        let mut part_buckets: Vec<Vec<(usize, Vec<u8>)>> = (0..num_parts).map(|_| Vec::new()).collect();
+        for (idx, rec) in batch.iter().enumerate() {
+            if !encode_record_join_key(rec, &self.left_key_fields, &self.left_aliases, key_buf) {
+                absent_indices.push(idx);
+            } else {
+                let p = (partition_hash(key_buf, 0) as usize) % num_parts;
+                present_indices.push(idx);
+                part_buckets[p].push((idx, key_buf.clone()));
             }
-            if is_left_outer {
-                let null_right = self.null_padded_right_record();
-                pending.push_back(self.merge_unmatched_records(left_record, &null_right));
-            }
-            return Ok(None);
         }
 
-        let p = (partition_hash(key_buf, 0) as usize) % num_parts;
-        let mut absent_err: Option<(u32, StreamError)> = None;
+        let mut matches_by_row: Vec<Vec<(u32, Record)>> = (0..n).map(|_| Vec::new()).collect();
+        let mut err_by_row: Vec<Option<(u32, StreamError)>> = (0..n).map(|_| None).collect();
+        let mut global_err: Option<(usize, u32)> = None;
+
+        let record_err = |err_by_row: &mut [Option<(u32, StreamError)>],
+                          global_err: &mut Option<(usize, u32)>,
+                          li: usize,
+                          rseq: u32,
+                          err: StreamError| {
+            let replace = err_by_row[li].as_ref().is_none_or(|(prev, _)| rseq < *prev);
+            if replace {
+                err_by_row[li] = Some((rseq, err));
+            }
+            if global_err.is_none_or(|g| (li, rseq) < g) {
+                *global_err = Some((li, rseq));
+            }
+        };
+
         if self.check_absent_key_errors && self.residual.is_some() {
-            if let Some(r_abs) = absent_right {
-                let mut r_reader = SpillBlockReader::open(r_abs.clone());
+            let path_count = self.residual_paths.len();
+            let row_summary = |li: usize| -> Vec<ValueSummary> {
+                let mut sum = vec![ValueSummary::EMPTY; path_count];
+                if path_count > 0 {
+                    observe_record_for_residual(
+                        &batch[li],
+                        &self.left_key_fields,
+                        &self.left_aliases,
+                        &self.residual_paths,
+                        &mut sum,
+                    );
+                }
+                sum
+            };
+            let scan_segment_for_indices = |rseg: &SpillSegment,
+                                            indices: &[usize],
+                                            err_by_row: &mut [Option<(u32, StreamError)>],
+                                            global_err: &mut Option<(usize, u32)>|
+             -> StreamResult<()> {
+                if indices.is_empty() {
+                    return Ok(());
+                }
+                let mut r_reader = SpillBlockReader::open(rseg.clone());
                 while !r_reader.is_exhausted() {
                     let (rseq, _, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
-                    if !self.equi_keys_not_false(left_record, &right_rec) {
-                        continue;
-                    }
-                    let merged = self.merge_records(left_record, &right_rec);
-                    if let Err(err) = self.eval_residual_pair(&merged, left_record, &right_rec) {
-                        absent_err = Some((rseq, err));
+                    if indices.iter().all(|&li| {
+                        err_by_row[li].as_ref().is_some_and(|(prev, _)| rseq >= *prev)
+                            || global_err.is_some_and(|g| (li, rseq) >= g)
+                    }) {
                         break;
                     }
+                    for &li in indices {
+                        if global_err.is_some_and(|g| (li, rseq) >= g) {
+                            break;
+                        }
+                        if err_by_row[li].as_ref().is_some_and(|(prev, _)| rseq >= *prev) {
+                            continue;
+                        }
+                        if !self.equi_keys_not_false(&batch[li], &right_rec) {
+                            continue;
+                        }
+                        let merged = self.merge_records(&batch[li], &right_rec);
+                        if let Err(err) = self.eval_residual_pair(&merged, &batch[li], &right_rec) {
+                            record_err(err_by_row, global_err, li, rseq, err);
+                            break;
+                        }
+                    }
+                }
+                Ok(())
+            };
+            if !absent_indices.is_empty() {
+                let absent_sums: Vec<Vec<ValueSummary>> = absent_indices.iter().map(|&li| row_summary(li)).collect();
+                let mut need_indices: Vec<usize> = Vec::new();
+                for (p, rseg_opt) in right_parts.iter().enumerate() {
+                    let Some(rseg) = rseg_opt else { continue };
+                    need_indices.clear();
+                    for (&li, lsum) in absent_indices.iter().zip(&absent_sums) {
+                        if !self.residual_error_free_for_summaries(lsum, &right_part_summaries[p]) {
+                            need_indices.push(li);
+                        }
+                    }
+                    scan_segment_for_indices(rseg, &need_indices, &mut err_by_row, &mut global_err)?;
+                }
+                if let Some(r_abs) = absent_right {
+                    need_indices.clear();
+                    for (&li, lsum) in absent_indices.iter().zip(&absent_sums) {
+                        if !self.residual_error_free_for_summaries(lsum, absent_right_summaries) {
+                            need_indices.push(li);
+                        }
+                    }
+                    scan_segment_for_indices(r_abs, &need_indices, &mut err_by_row, &mut global_err)?;
+                }
+            }
+            if let Some(r_abs) = absent_right {
+                if !present_indices.is_empty() {
+                    let need_present: Vec<usize> = present_indices
+                        .iter()
+                        .copied()
+                        .filter(|&li| !self.residual_error_free_for_summaries(&row_summary(li), absent_right_summaries))
+                        .collect();
+                    scan_segment_for_indices(r_abs, &need_present, &mut err_by_row, &mut global_err)?;
                 }
             }
         }
-        let mut matched = false;
-        let mut match_err: Option<(u32, StreamError)> = None;
-        if let Some(ref rseg) = right_parts[p] {
-            let mut r_reader = SpillBlockReader::open(rseg.clone());
-            while !r_reader.is_exhausted() {
-                let (rseq, rkey, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
-                if absent_err.as_ref().is_some_and(|(err_seq, _)| rseq >= *err_seq) {
-                    break;
+
+        let probe_one_right_row = |this: &Self,
+                                   li: usize,
+                                   rseq: u32,
+                                   right_rec: &Record,
+                                   matches_by_row: &mut [Vec<(u32, Record)>],
+                                   err_by_row: &mut [Option<(u32, StreamError)>],
+                                   global_err: &mut Option<(usize, u32)>| {
+            if global_err.is_some_and(|g| (li, rseq) >= g)
+                || err_by_row[li].as_ref().is_some_and(|(prev, _)| rseq >= *prev)
+            {
+                return;
+            }
+            let merged = this.merge_records(&batch[li], right_rec);
+            match this.eval_residual_pair(&merged, &batch[li], right_rec) {
+                Ok(Some(true)) => matches_by_row[li].push((rseq, merged)),
+                Ok(_) => {}
+                Err(err) => record_err(err_by_row, global_err, li, rseq, err),
+            }
+        };
+
+        let soft_limit = hash_index_soft_limit(&self.memory);
+        let mut rkey_buf = Vec::new();
+        for (p, bucket) in part_buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let Some(ref rseg) = right_parts[p] else {
+                continue;
+            };
+            if let Some(pos) = cached_parts.iter().position(|(cp, _)| *cp == p) {
+                let entry = cached_parts.remove(pos).unwrap();
+                {
+                    let (records, table, _) = &entry.1;
+                    for (li, k) in &bucket {
+                        if let Some(hits) = table.get(k.as_slice()) {
+                            for &ri in hits {
+                                let (rseq, ref right_rec) = records[ri];
+                                probe_one_right_row(
+                                    self,
+                                    *li,
+                                    rseq,
+                                    right_rec,
+                                    &mut matches_by_row,
+                                    &mut err_by_row,
+                                    &mut global_err,
+                                );
+                            }
+                        }
+                    }
                 }
-                if rkey != key_buf.as_slice() {
+                cached_parts.push_back(entry);
+                continue;
+            }
+
+            let mut left_map: HashMap<&[u8], SmallVec<[usize; 1]>> = HashMap::with_capacity(bucket.len());
+            for (li, k) in &bucket {
+                if global_err.is_none_or(|g| *li <= g.0) {
+                    left_map.entry(k.as_slice()).or_default().push(*li);
+                }
+            }
+            if left_map.is_empty() {
+                continue;
+            }
+
+            let mut r_reader = SpillBlockReader::open(rseg.clone());
+            // For small (1-row) probes on an open pipe, try caching the right partition in our
+            // bounded LRU so consecutive rows hitting the same partition avoid disk re-reads.
+            let try_cache = n == 1 && !oversized_parts[p];
+            if try_cache {
+                let mut mem = MemoryReservation::new(self.memory.clone());
+                let mut records: Vec<(u32, Record)> = Vec::new();
+                let mut table: HashMap<Vec<u8>, SmallVec<[usize; 1]>> = HashMap::new();
+                let mut fit = true;
+                while !r_reader.is_exhausted() {
+                    let (rseq, rkey, right_rec) = decode_right_spill_row(&mut r_reader).map_err(spill_io_error)?;
+                    let bytes = estimate_record(&right_rec)
+                        .saturating_add(rkey.len())
+                        .saturating_add(80);
+                    let mut admitted = false;
+                    loop {
+                        let over_soft = soft_limit.is_some_and(|s| mem.bytes().saturating_add(bytes) > s);
+                        let low_headroom = self
+                            .memory
+                            .available()
+                            .is_some_and(|avail| avail < bytes.saturating_add(MIN_SPILL_HEADROOM));
+                        if !over_soft && !low_headroom && (!mem.is_enabled() || mem.add(bytes).is_ok()) {
+                            admitted = true;
+                            break;
+                        }
+                        if cached_parts.pop_front().is_none() {
+                            break;
+                        }
+                    }
+                    if !admitted {
+                        if let Some(hits) = left_map.get(rkey.as_slice()) {
+                            for &li in hits {
+                                probe_one_right_row(
+                                    self,
+                                    li,
+                                    rseq,
+                                    &right_rec,
+                                    &mut matches_by_row,
+                                    &mut err_by_row,
+                                    &mut global_err,
+                                );
+                            }
+                        }
+                        fit = false;
+                        break;
+                    }
+                    let ri = records.len();
+                    records.push((rseq, right_rec));
+                    table.entry(rkey).or_default().push(ri);
+                }
+                if fit {
+                    for b in table.values_mut() {
+                        if b.len() > 1 {
+                            b.sort_unstable_by_key(|&i| records[i].0);
+                        }
+                    }
+                    for (li, k) in &bucket {
+                        if let Some(hits) = table.get(k.as_slice()) {
+                            for &ri in hits {
+                                let (rseq, ref right_rec) = records[ri];
+                                probe_one_right_row(
+                                    self,
+                                    *li,
+                                    rseq,
+                                    right_rec,
+                                    &mut matches_by_row,
+                                    &mut err_by_row,
+                                    &mut global_err,
+                                );
+                            }
+                        }
+                    }
+                    cached_parts.push_back((p, (records, table, mem)));
                     continue;
                 }
-                let merged = self.merge_records(left_record, &right_rec);
-                match self.eval_residual_pair(&merged, left_record, &right_rec) {
-                    Ok(Some(true)) => {
-                        matched = true;
-                        pending.push_back(merged);
+                // Partition exceeded cache cap: probe already-buffered rows and continue scanning
+                // the already-open reader without reopening the segment from byte 0.
+                oversized_parts[p] = true;
+                for (li, k) in &bucket {
+                    if let Some(hits) = table.get(k.as_slice()) {
+                        for &ri in hits {
+                            let (rseq, ref right_rec) = records[ri];
+                            probe_one_right_row(
+                                self,
+                                *li,
+                                rseq,
+                                right_rec,
+                                &mut matches_by_row,
+                                &mut err_by_row,
+                                &mut global_err,
+                            );
+                        }
                     }
-                    Ok(_) => {}
-                    Err(err) => {
-                        match_err = Some((rseq, err));
-                        break;
+                }
+                drop(records);
+                drop(table);
+                drop(mem);
+            }
+
+            while !r_reader.is_exhausted() {
+                let rseq = u32::from_le_bytes(r_reader.fixed().map_err(spill_io_error)?);
+                r_reader.read_bytes_into(&mut rkey_buf).map_err(spill_io_error)?;
+                if let Some(hits) = left_map.get(rkey_buf.as_slice()) {
+                    let any_active = hits.iter().any(|&li| {
+                        global_err.is_none_or(|g| (li, rseq) < g)
+                            && err_by_row[li].as_ref().is_none_or(|(prev, _)| rseq < *prev)
+                    });
+                    if any_active {
+                        let _rec_len = r_reader.len().map_err(spill_io_error)?;
+                        let right_rec = Record::decode(&mut r_reader).map_err(spill_io_error)?;
+                        for &li in hits {
+                            probe_one_right_row(
+                                self,
+                                li,
+                                rseq,
+                                &right_rec,
+                                &mut matches_by_row,
+                                &mut err_by_row,
+                                &mut global_err,
+                            );
+                        }
+                    } else {
+                        r_reader.skip_bytes().map_err(spill_io_error)?;
                     }
+                } else {
+                    r_reader.skip_bytes().map_err(spill_io_error)?;
                 }
             }
         }
-        let first_err = match (match_err, absent_err) {
-            (Some((rs1, e1)), Some((rs2, e2))) => Some(if rs1 <= rs2 { e1 } else { e2 }),
-            (Some((_, e)), None) | (None, Some((_, e))) => Some(e),
-            (None, None) => None,
-        };
-        if first_err.is_none() && !matched && is_left_outer {
-            let null_right = self.null_padded_right_record();
-            pending.push_back(self.merge_unmatched_records(left_record, &null_right));
+
+        let mut null_right: Option<Record> = None;
+        for li in 0..n {
+            let mut row_matches = std::mem::take(&mut matches_by_row[li]);
+            if row_matches.len() > 1 {
+                row_matches.sort_unstable_by_key(|(rseq, _)| *rseq);
+            }
+            if let Some((err_rseq, err)) = err_by_row[li].take() {
+                for (rseq, rec) in row_matches {
+                    if rseq < err_rseq {
+                        pending.push_back(rec);
+                    }
+                }
+                return Ok(Some(err));
+            }
+            if row_matches.is_empty() && is_left_outer {
+                let nr = null_right.get_or_insert_with(|| self.null_padded_right_record());
+                pending.push_back(self.merge_unmatched_records(&batch[li], nr));
+            } else {
+                for (_, rec) in row_matches {
+                    pending.push_back(rec);
+                }
+            }
         }
-        Ok(first_err)
+        Ok(None)
     }
 
     fn merge_records(&self, left: &Record, right: &Record) -> Record {
@@ -1195,9 +1647,18 @@ fn encode_record_join_key(
     true
 }
 
+fn encode_right_spill_row(buf: &mut Vec<u8>, seq: u32, key: &[u8], rec: &Record, rec_buf: &mut Vec<u8>) {
+    rec_buf.clear();
+    rec.encode(rec_buf);
+    buf.extend_from_slice(&seq.to_le_bytes());
+    put_bytes(buf, key);
+    put_bytes(buf, rec_buf);
+}
+
 fn decode_right_spill_row(reader: &mut SpillBlockReader) -> std::io::Result<(u32, Vec<u8>, Record)> {
     let seq = u32::from_le_bytes(reader.fixed()?);
     let key = reader.bytes()?;
+    let _rec_len = reader.len()?;
     let rec = Record::decode(reader)?;
     Ok((seq, key, rec))
 }
@@ -1273,6 +1734,7 @@ impl GraceBackend for RowGraceBackend<'_> {
         let mut first_key: Option<Vec<u8>> = None;
         let mut has_multiple_keys = false;
         let mut reader = SpillBlockReader::open(right_seg);
+        let mut rec_buf = Vec::new();
         while !reader.is_exhausted() {
             let (right_seq, key, rec) = decode_right_spill_row(&mut reader).map_err(spill_io_error)?;
             if !has_multiple_keys {
@@ -1287,10 +1749,7 @@ impl GraceBackend for RowGraceBackend<'_> {
                 part_seen[p] = true;
                 non_empty_parts += 1;
             }
-            let buf = sub_right.buf(p);
-            buf.extend_from_slice(&right_seq.to_le_bytes());
-            put_bytes(buf, &key);
-            rec.encode(buf);
+            encode_right_spill_row(sub_right.buf(p), right_seq, &key, &rec, &mut rec_buf);
             sub_right.maybe_flush(p)?;
         }
         Ok(RightRepartition {
@@ -1430,6 +1889,73 @@ impl GraceBackend for RowGraceBackend<'_> {
     }
 }
 
+fn observe_record_for_residual(
+    record: &Record,
+    key_fields: &[ast::PathExpr],
+    known_aliases: &[String],
+    paths: &[ast::PathExpr],
+    out: &mut [ValueSummary],
+) {
+    use crate::execution::batch::value_type_mask as vm;
+    let vars = record.to_variables();
+    let scopes = record.scopes();
+    for (path, summary) in paths.iter().zip(out.iter_mut()) {
+        let Some(first) = path.path_segments.first() else {
+            continue;
+        };
+        match first {
+            PathSegment::Hidden(_) => {}
+            PathSegment::AttrName(root) => {
+                if let Some(v) = vars.get(root) {
+                    if path.path_segments.len() == 1 {
+                        summary.observe(v);
+                    } else {
+                        let nested = common::types::apply_path_to_value(path, 1, v);
+                        summary.observe(&nested);
+                    }
+                }
+                if let Some(v) = scopes.and_then(|s| s.get(root)) {
+                    if path.path_segments.len() == 1 {
+                        summary.observe(v);
+                    } else {
+                        let nested = common::types::apply_path_to_value(path, 1, v);
+                        summary.observe(&nested);
+                    }
+                } else if !known_aliases.iter().any(|a| a == root)
+                    && key_fields.iter().any(|kf| {
+                        kf.path_segments.len() > 1
+                            && matches!(kf.path_segments.first(), Some(PathSegment::AttrName(s)) if s == root)
+                    })
+                {
+                    if path.path_segments.len() == 1 {
+                        summary.mask |= vm::OTHER;
+                    } else {
+                        let nested = common::types::get_value_by_path_expr_full(path, 1, vars, None, None, None, None);
+                        summary.observe(&nested);
+                    }
+                }
+            }
+            PathSegment::ArrayIndex(root, idx) => {
+                for container in [vars.get(root), scopes.and_then(|s| s.get(root))].into_iter().flatten() {
+                    if let Value::Array(arr) = container {
+                        if let Some(elem) = arr.get(*idx) {
+                            if path.path_segments.len() == 1 {
+                                summary.observe(elem);
+                            } else {
+                                let nested = common::types::apply_path_to_value(path, 1, elem);
+                                summary.observe(&nested);
+                            }
+                        }
+                    }
+                }
+            }
+            PathSegment::Wildcard | PathSegment::WildcardAttr => {
+                *summary = ValueSummary::ANY;
+            }
+        }
+    }
+}
+
 fn add_join_scopes(scopes: &mut Variables, record: &Record, key_fields: &[ast::PathExpr], known_aliases: &[String]) {
     for path in key_fields {
         let [PathSegment::AttrName(scope), ..] = path.path_segments.as_slice() else {
@@ -1456,6 +1982,8 @@ impl RecordStream for HashJoinStream {
                 let Some(RowGraceJoinState::ReadyToProbe {
                     right_parts,
                     absent_right,
+                    right_part_summaries,
+                    absent_right_summaries,
                     num_parts,
                 }) = self.spilled.take()
                 else {
@@ -1465,13 +1993,24 @@ impl RecordStream for HashJoinStream {
                     self.spilled = Some(RowGraceJoinState::StreamingSpilled {
                         right_parts,
                         absent_right,
+                        right_part_summaries,
+                        absent_right_summaries,
                         num_parts,
                         pending: VecDeque::new(),
                         pending_error: None,
                         key_buf: Vec::new(),
+                        cached_parts: VecDeque::new(),
+                        oversized_parts: vec![false; num_parts],
+                        batch_cap: 1,
                     });
                 } else {
-                    self.execute_grace_probe(right_parts, absent_right, num_parts)?;
+                    self.execute_grace_probe(
+                        right_parts,
+                        absent_right,
+                        right_part_summaries,
+                        absent_right_summaries,
+                        num_parts,
+                    )?;
                 }
             }
             if matches!(self.spilled, Some(RowGraceJoinState::StreamingSpilled { .. })) {
@@ -1479,10 +2018,15 @@ impl RecordStream for HashJoinStream {
                     let Some(RowGraceJoinState::StreamingSpilled {
                         right_parts,
                         absent_right,
+                        right_part_summaries,
+                        absent_right_summaries,
                         num_parts,
                         mut pending,
                         mut pending_error,
                         mut key_buf,
+                        mut cached_parts,
+                        mut oversized_parts,
+                        mut batch_cap,
                     }) = self.spilled.take()
                     else {
                         unreachable!()
@@ -1491,42 +2035,94 @@ impl RecordStream for HashJoinStream {
                         self.spilled = Some(RowGraceJoinState::StreamingSpilled {
                             right_parts,
                             absent_right,
+                            right_part_summaries,
+                            absent_right_summaries,
                             num_parts,
                             pending,
                             pending_error,
                             key_buf,
+                            cached_parts,
+                            oversized_parts,
+                            batch_cap,
                         });
                         return Ok(Some(rec));
                     }
                     if let Some(err) = pending_error.take() {
                         return Err(err);
                     }
-                    match self.left.next()? {
-                        Some(left_record) => {
-                            if !self.left_saw_any_row {
-                                self.left_field_names = left_record.to_variables().keys().cloned().collect();
-                                self.left_saw_any_row = true;
-                            }
-                            let err = self.probe_one_left_streaming_spilled(
-                                &left_record,
-                                &right_parts,
-                                absent_right.as_ref(),
-                                num_parts,
-                                &mut key_buf,
-                                &mut pending,
-                            )?;
-                            pending_error = err;
-                            self.spilled = Some(RowGraceJoinState::StreamingSpilled {
-                                right_parts,
-                                absent_right,
-                                num_parts,
-                                pending,
-                                pending_error,
-                                key_buf,
-                            });
-                        }
-                        None => return Ok(None),
+                    if self.left_exhausted {
+                        return Ok(None);
                     }
+                    let Some(first_record) = self.left.next()? else {
+                        self.left_exhausted = true;
+                        return Ok(None);
+                    };
+                    if !self.left_saw_any_row {
+                        self.left_field_names = first_record.to_variables().keys().cloned().collect();
+                        self.left_saw_any_row = true;
+                    }
+                    let mut batch = Vec::with_capacity(batch_cap.min(64));
+                    let mut batch_bytes = estimate_record(&first_record);
+                    batch.push(first_record);
+                    let batch_budget = self
+                        .memory
+                        .limit()
+                        .map(|limit| limit.saturating_sub(MIN_SPILL_HEADROOM).clamp(8 * 1024, 256 * 1024))
+                        .unwrap_or(256 * 1024);
+                    let mut left_err: Option<StreamError> = None;
+                    while batch.len() < batch_cap && batch_bytes < batch_budget && self.left.has_buffered_input() {
+                        match self.left.next() {
+                            Ok(Some(rec)) => {
+                                batch_bytes = batch_bytes.saturating_add(estimate_record(&rec));
+                                batch.push(rec);
+                            }
+                            Ok(None) => {
+                                self.left_exhausted = true;
+                                break;
+                            }
+                            Err(err) => {
+                                left_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    if batch.len() > 1 {
+                        while !cached_parts.is_empty()
+                            && self
+                                .memory
+                                .available()
+                                .is_some_and(|avail| avail < batch_bytes.saturating_add(MIN_SPILL_HEADROOM))
+                        {
+                            cached_parts.pop_front();
+                        }
+                    }
+                    let join_err = self.probe_batch_streaming_spilled(
+                        &batch,
+                        &right_parts,
+                        absent_right.as_ref(),
+                        &right_part_summaries,
+                        &absent_right_summaries,
+                        num_parts,
+                        &mut key_buf,
+                        &mut cached_parts,
+                        &mut oversized_parts,
+                        &mut pending,
+                    )?;
+                    pending_error = join_err.or(left_err);
+                    batch_cap = (batch_cap.saturating_mul(4)).min(4096);
+                    self.spilled = Some(RowGraceJoinState::StreamingSpilled {
+                        right_parts,
+                        absent_right,
+                        right_part_summaries,
+                        absent_right_summaries,
+                        num_parts,
+                        pending,
+                        pending_error,
+                        key_buf,
+                        cached_parts,
+                        oversized_parts,
+                        batch_cap,
+                    });
                 }
             }
             if let Some(RowGraceJoinState::Draining(drain)) = self.spilled.as_mut() {
@@ -1562,7 +2158,7 @@ impl RecordStream for HashJoinStream {
                         self.absent_cursor += 1;
                         (idx, true)
                     })
-                } else if self.check_absent_key_errors {
+                } else if self.check_absent_key_errors && !self.current_left_skip_absent {
                     match (
                         self.current_match_indices.get(self.match_index).copied(),
                         self.absent_build_indices.get(self.absent_cursor).copied(),
@@ -1640,9 +2236,28 @@ impl RecordStream for HashJoinStream {
                     });
 
                     if has_null_key {
-                        if self.check_absent_key_errors && !self.build_records.is_empty() {
+                        let need_absent_scan = if self.check_absent_key_errors && !self.build_records.is_empty() {
+                            self.left_probe_summaries.fill(ValueSummary::EMPTY);
+                            if !self.residual_paths.is_empty() {
+                                observe_record_for_residual(
+                                    &left_record,
+                                    &self.left_key_fields,
+                                    &self.left_aliases,
+                                    &self.residual_paths,
+                                    &mut self.left_probe_summaries,
+                                );
+                            }
+                            !self.residual_error_free_for_summaries(
+                                &self.left_probe_summaries,
+                                &self.right_all_summaries,
+                            )
+                        } else {
+                            false
+                        };
+                        if need_absent_scan {
                             self.current_left = Some(left_record);
                             self.current_left_absent = true;
+                            self.current_left_skip_absent = false;
                             self.current_match_indices.clear();
                             self.match_index = 0;
                             self.absent_cursor = 0;
@@ -1658,11 +2273,27 @@ impl RecordStream for HashJoinStream {
                         continue;
                     }
 
+                    let skip_absent = if self.check_absent_key_errors && !self.absent_build_indices.is_empty() {
+                        self.left_probe_summaries.fill(ValueSummary::EMPTY);
+                        if !self.residual_paths.is_empty() {
+                            observe_record_for_residual(
+                                &left_record,
+                                &self.left_key_fields,
+                                &self.left_aliases,
+                                &self.residual_paths,
+                                &mut self.left_probe_summaries,
+                            );
+                        }
+                        self.residual_error_free_for_summaries(&self.left_probe_summaries, &self.right_absent_summaries)
+                    } else {
+                        true
+                    };
                     let key = extract_key_with_aliases(&left_record, &self.left_key_fields, &self.left_aliases);
                     // Copy only the small index vec, not the full Records
                     self.current_match_indices = self.hash_table.get(&key).cloned().unwrap_or_else(SmallVec::new);
                     self.current_left = Some(left_record);
                     self.current_left_absent = false;
+                    self.current_left_skip_absent = skip_absent;
                     self.match_index = 0;
                     self.absent_cursor = 0;
                     self.matched = false;

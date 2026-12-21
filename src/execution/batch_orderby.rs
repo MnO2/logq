@@ -18,6 +18,7 @@ use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::stream::Record;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
+#[cfg(test)]
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -591,11 +592,7 @@ fn mixed_batches(sorted_values: Vec<Vec<Value>>, total_rows: usize, names: &[Str
         let columns = values
             .iter_mut()
             .take(names.len())
-            .map(|column| TypedColumn::Mixed {
-                data: column.by_ref().take(chunk_len).collect(),
-                null: Bitmap::all_set(chunk_len),
-                missing: Bitmap::all_set(chunk_len),
-            })
+            .map(|column| TypedColumn::mixed_from_values(column.by_ref().take(chunk_len).collect()))
             .collect();
         batches.push(ColumnBatch {
             columns,

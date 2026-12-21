@@ -4544,7 +4544,6 @@ fn batch_a_correctness_and_safety_regressions() {
         &["{\"j\":\"{\\\"a\\\":[10,20]}\",\"xs\":[\"b\",\"a\",\"c\"],\"ts\":\"2026-04-07T10:13:47Z\"}"],
         "select try_cast('true', 'bool') as b1, try_cast(1, 'bool') as b2, \
          array_min(xs) as amin, array_max(xs) as amax, \
-         json_extract(j, '$.a[-1]') as jneg, json_extract(j, '$.a[foo]') as jbad, \
          json_format(xs) as jf_arr, json_format('hi') as jf_str, \
          date_part('YEAR', ts) as yr, date_trunc('DAY', ts) as dtr, \
          time_bucket('5 MINUTES', ts) as tb, date_diff('HOUR', ts, date_add('HOUR', 2, ts)) as dd from it",
@@ -4553,8 +4552,6 @@ fn batch_a_correctness_and_safety_regressions() {
             "b2": null,
             "amin": "a",
             "amax": "c",
-            "jneg": null,
-            "jbad": null,
             "jf_arr": "[\"b\",\"a\",\"c\"]",
             "jf_str": "\"hi\"",
             "yr": 2026.0,
@@ -4563,6 +4560,15 @@ fn batch_a_correctness_and_safety_regressions() {
             "dd": 2,
         }]),
     );
+    for bad_path in ["$.a[-1]", "$.a[foo]", "$[*]"] {
+        let out = query_tables(
+            &[("it", "{\"j\":\"{\\\"a\\\":[10,20]}\"}\n", false)],
+            &format!("select json_extract(j, '{bad_path}') from it"),
+            1,
+            "query",
+        );
+        assert!(!out.status.success(), "expected error for bad JSONPath `{bad_path}`");
+    }
 
     // 9. Plan-time validation rejections (stray aggregates, unknown column on SELECT * ORDER BY,
     //    correlated Query::Ordered subquery, bad ordinals, COALESCE/NULLIF with *, bad try_cast type,
@@ -7544,7 +7550,7 @@ fn qualified_star_order_by_collision_and_with_correlation_regressions() {
         "select a.id from a where exists (with c as (select b.id from b where b.id = a.id) select c.id from c)",
         "select a.id from a where a.id in (with c as (select b.id from b where b.id = a.id) select c.id from c)",
         "select a.id from a join (with c as (select b.id from b where b.id = a.id) select c.id from c) sub on a.id = sub.id",
-        "select a.id from a join (select b.id from b where b.id = a.id) as a on a.id = 1",
+        "select a.id from a join (select b.id from b where b.id = a.id) as a_sub on a.id = 1",
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_logq"))
             .args([
@@ -9709,4 +9715,622 @@ fn select_distinct_over_every_group_by_key_sorts_by_anything_in_a_group() {
             "`{sql}`: {plan}"
         );
     }
+}
+
+#[test]
+fn audit_group3_planner_parser_case_regressions() {
+    let dir = tempfile::tempdir().unwrap();
+    let b_path = dir.path().join("b.jsonl");
+    std::fs::write(&b_path, "{\"id\":1,\"v\":10}\n{\"id\":2,\"v\":20}\n").unwrap();
+    let b_spec = format!("b:jsonl={}", b_path.display());
+
+    // 2.3: UNION ALL with LIMIT 0 + ORDER BY / GROUP BY left branch preserves right branch columns,
+    // and FULL JOIN over LIMIT 0 does not panic.
+    let u_out = query_tables(
+        &[("b", "{\"id\":1,\"v\":10}\n{\"id\":2,\"v\":20}\n", false)],
+        "select * from ((select v as x from b order by 1 limit 0) union all (select id from b)) z order by x",
+        1,
+        "query",
+    );
+    assert!(u_out.status.success(), "{}", String::from_utf8_lossy(&u_out.stderr));
+    let u_json: serde_json::Value = serde_json::from_slice(&u_out.stdout).unwrap();
+    assert_eq!(u_json, serde_json::json!([{"x": 1}, {"x": 2}]));
+
+    let fj_out = query_tables(
+        &[("b", "{\"id\":1,\"v\":10}\n{\"id\":2,\"v\":20}\n", false)],
+        "select r.id from (select id from b order by 1 limit 0) l full join b r on l.id = r.id order by r.id",
+        1,
+        "query",
+    );
+    assert!(fj_out.status.success(), "{}", String::from_utf8_lossy(&fj_out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fj_out.stdout).unwrap(),
+        serde_json::json!([{"id": 1}, {"id": 2}])
+    );
+
+    // 2.4: `SELECT u.* ... ORDER BY k` must not fall back to `w.k` when `u.k` is missing.
+    let w_data = "{\"id\":1,\"k\":100}\n{\"id\":2,\"k\":1}\n";
+    let u_data = "{\"id\":1,\"k\":5}\n{\"id\":2}\n";
+    for w_stdin in [false, true] {
+        let out = query_tables(
+            &[("w", w_data, w_stdin), ("u", u_data, false)],
+            "select u.* from w join u on u.id = w.id order by k",
+            1,
+            "query",
+        );
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!([{"id": 1, "k": 5}, {"id": 2}]),
+            "w_stdin={w_stdin}"
+        );
+    }
+
+    // 2.6: Duplicate FROM aliases are rejected instead of becoming a cross join.
+    for dup_sql in [
+        "select count(*) from b join b on b.id = b.id",
+        "select count(*) from b, b",
+        "select count(*) from b a join b a on a.id = a.id",
+        "select count(*) from b join (select id from b) as b on b.id = 1",
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &b_spec, dup_sql])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected error for `{dup_sql}`");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("specified more than once"),
+            "unexpected stderr for `{dup_sql}`: {stderr}"
+        );
+    }
+
+    // 2.7: GROUP AS captures the original input rows without injecting missing keys or `g: null`.
+    assert_jsonl_pipelines_match_expected(
+        &[
+            "{\"k\":\"a\",\"v\":1}",
+            "{\"k\":\"a\",\"v\":2}",
+            "{\"k\":null,\"v\":3}",
+            "{\"v\":4}",
+        ],
+        "select k, g from it group by k group as g order by k",
+        serde_json::json!([
+            {"k": "a", "g": [{"k": "a", "v": 1}, {"k": "a", "v": 2}]},
+            {"k": null, "g": [{"k": null, "v": 3}, {"v": 4}]},
+        ]),
+    );
+
+    // 3.7: NULL and MISSING literals in boolean positions.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"id\":1}", "{\"id\":2}"],
+        "select id from it where id = 1 or null order by id",
+        serde_json::json!([{"id": 1}]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &["{\"id\":1}", "{\"id\":2}"],
+        "select id from it where null or missing or not null",
+        serde_json::json!([]),
+    );
+    assert_jsonl_pipelines_match_expected(
+        &["{\"id\":1}", "{\"id\":2}"],
+        "select id from it where (null and true) is null and id = 2",
+        serde_json::json!([{"id": 2}]),
+    );
+
+    // 3.11: Deeply nested simple CASE stays linear, and CASE NULL WHEN NULL yields ELSE.
+    let mut nested_case = "id".to_string();
+    for _ in 0..16 {
+        nested_case = format!("case ({nested_case}) when 1 then 1 when 2 then 2 else 3 end");
+    }
+    assert_jsonl_pipelines_match_expected(
+        &["{\"id\":1}", "{\"id\":2}", "{\"id\":9}"],
+        &format!("select id, {nested_case} as c, case null when null then 1 else 2 end as cn from it order by id"),
+        serde_json::json!([
+            {"id": 1, "c": 1, "cn": 2},
+            {"id": 2, "c": 2, "cn": 2},
+            {"id": 9, "c": 3, "cn": 2},
+        ]),
+    );
+
+    // 3.12: percentile_disc / approx_percentile accept general expressions in WITHIN GROUP.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"v\":10}", "{\"v\":20}", "{\"v\":30}"],
+        "select percentile_disc(0.5) within group (order by v + 1) as pd, \
+         round(approx_percentile(0.5) within group (order by v * 2)) as ap from it",
+        serde_json::json!([{"pd": 21, "ap": 40}]),
+    );
+
+    // 4.4: Chained CTEs beyond the cap and deeply nested `IN ((SELECT ...), 1)` do not stack-overflow or hang.
+    let mut cte_sql = String::from("with c0 as (select id from b)");
+    for i in 1..=2000 {
+        cte_sql.push_str(&format!(", c{i} as (select id from c{})", i - 1));
+    }
+    cte_sql.push_str(" select id from c2000");
+    let cte_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--table", &b_spec, &cte_sql])
+        .output()
+        .unwrap();
+    assert!(!cte_out.status.success(), "expected 2000 chained CTEs to be rejected");
+
+    let mut nested_in = "select id from b where id = 1".to_string();
+    for _ in 0..15 {
+        nested_in = format!("select id from b where id in (({nested_in}), 99)");
+    }
+    let start = std::time::Instant::now();
+    let in_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "json", "--table", &b_spec, &nested_in])
+        .output()
+        .unwrap();
+    assert!(in_out.status.success(), "{}", String::from_utf8_lossy(&in_out.stderr));
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "nested IN subquery parsed too slowly: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&in_out.stdout).unwrap(),
+        serde_json::json!([{"id": 1}])
+    );
+}
+
+#[test]
+fn audit_group4_functions_aggregates_casts_regressions() {
+    // 2.5: MIN/MAX on Host and HttpRequest match ORDER BY ordering (including ELB logs).
+    let dir = tempfile::tempdir().unwrap();
+    let elb_path = dir.path().join("elb.log");
+    std::fs::write(
+        &elb_path,
+        "2015-05-13T23:39:43.945958Z my-lb 192.168.131.39:2817 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 29 \"POST http://www.example.com:80/z HTTP/1.1\" \"ua\" - -\n\
+         2015-05-13T23:39:44.945958Z my-lb 10.0.0.2:1000 10.0.0.1:80 0.000073 0.001048 0.000057 200 200 0 29 \"GET https://www.example.com:443/a HTTP/1.1\" \"ua\" - -\n",
+    )
+    .unwrap();
+    let elb_spec = format!("elb:elb={}", elb_path.display());
+    let elb_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &elb_spec,
+            "select cast(min(client_and_port) as varchar) as minh, \
+             cast(max(client_and_port) as varchar) as maxh, \
+             cast(min(request) as varchar) as minr, \
+             cast(max(request) as varchar) as maxr, \
+             cast(min(timestamp) as varchar) as mints, \
+             try_cast(min(client_and_port), 'varchar') as tminh, \
+             url_port(min(request)) as p443, \
+             url_port(max(request)) as p80 from elb",
+        ])
+        .output()
+        .unwrap();
+    assert!(elb_out.status.success(), "{}", String::from_utf8_lossy(&elb_out.stderr));
+    let elb_json: serde_json::Value = serde_json::from_slice(&elb_out.stdout).unwrap();
+    assert_eq!(
+        elb_json,
+        serde_json::json!([{
+            "minh": "10.0.0.2:1000",
+            "maxh": "192.168.131.39:2817",
+            "minr": "GET https://www.example.com:443/a HTTP/1.1",
+            "maxr": "POST http://www.example.com:80/z HTTP/1.1",
+            "mints": "2015-05-13 23:39:43.945958 +00:00",
+            "tminh": "10.0.0.2:1000",
+            "p443": 443,
+            "p80": 80,
+        }])
+    );
+
+    // 2.10: Exact decimal nearest-rank percentile_disc (25 * 0.28 = 7, not 8; 100 * 0.14 = 14).
+    let rows_25: Vec<String> = (1..=25).map(|i| format!("{{\"v\":{i}}}")).collect();
+    let row_refs_25: Vec<&str> = rows_25.iter().map(String::as_str).collect();
+    assert_jsonl_pipelines_match_expected(
+        &row_refs_25,
+        "select percentile_disc(0.28) within group (order by v) as p28, \
+         percentile_disc(0.0) within group (order by v) as p0, \
+         percentile_disc(1.0) within group (order by v) as p1 from it",
+        serde_json::json!([{"p28": 7, "p0": 1, "p1": 25}]),
+    );
+
+    // 2.11: round negative decimals and large integers without binary64 precision loss.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"n\":123456,\"big\":9007199254740993,\"f\":123456.0,\"neg\":-150}"],
+        "select round(n, -5) as rn, round(big, 0) as rbig, round(f, -5) as rf, round(neg, -2) as rneg, \
+         round(n, -25) as rzero from it",
+        serde_json::json!([{
+            "rn": 100000,
+            "rbig": 9007199254740993_i64,
+            "rf": 100000.0,
+            "rneg": -200,
+            "rzero": 0,
+        }]),
+    );
+    let ovf = query_tables(
+        &[("it", &format!("{{\"n\":{}}}\n", i64::MAX), false)],
+        "select round(n, -1) from it",
+        1,
+        "query",
+    );
+    assert!(!ovf.status.success(), "expected overflow on round(i64::MAX, -1)");
+
+    // 2.12, 2.13, 3.13: explicit default ports, verbatim paths, unbracketed IPv6 host.
+    assert_jsonl_pipelines_match_expected(
+        &[
+            "{\"u1\":\"http://h:80/\",\"u2\":\"https://[::1]:443/x\",\"u3\":\"http://user:99@h/a\",\
+           \"r1\":\"//wp-login.php?x=1\",\"r2\":\"///etc/passwd\",\"r3\":\"/static/../../etc/passwd\",\
+           \"a1\":\"http://h/static/../../etc/passwd?q=1\",\"ipv6\":\"http://[::1]:8080/x\"}",
+        ],
+        "select url_port(u1) as p1, url_port(u2) as p2, url_port(u3) as p3, \
+         url_path(r1) as rp1, url_query(r1) as rq1, url_host(r1) as rh1, \
+         url_path(r2) as rp2, url_path(r3) as rp3, url_path(a1) as ap1, \
+         url_host(ipv6) as h6, is_private_ip(url_host(ipv6)) as priv6, is_private_ip('[::1]') as priv_b from it",
+        serde_json::json!([{
+            "p1": 80,
+            "p2": 443,
+            "p3": null,
+            "rp1": "//wp-login.php",
+            "rq1": "x=1",
+            "rh1": null,
+            "rp2": "///etc/passwd",
+            "rp3": "/static/../../etc/passwd",
+            "ap1": "/static/../../etc/passwd",
+            "h6": "::1",
+            "priv6": true,
+            "priv_b": true,
+        }]),
+    );
+
+    // 2.14 & 2.16: json_extract(_scalar) preserves >64-bit integers and supports quoted keys.
+    assert_jsonl_pipelines_match_expected(
+        &[
+            "{\"j\":\"{\\\"id\\\": 12345678901234567890123, \\\"x-id\\\": 7, \\\"a.b\\\": \\\"ok\\\", \\\"dup\\\": 1, \\\"dup\\\": 2}\"}",
+        ],
+        "select json_extract(j, '$.id') as je, json_extract_scalar(j, '$.id') as js, \
+         json_extract_scalar(j, '$[\"x-id\"]') as q1, json_extract_scalar(j, '$[''x-id'']') as q2, \
+         json_extract_scalar(j, '$.\"a.b\"') as q3, json_extract_scalar(j, '$.dup') as dup, \
+         json_extract(j, '$.missing') as miss, json_size(j, '$.\"a.b\"') as sz from it",
+        serde_json::json!([{
+            "je": "12345678901234567890123",
+            "js": "12345678901234567890123",
+            "q1": "7",
+            "q2": "7",
+            "q3": "ok",
+            "dup": "2",
+            "miss": null,
+            "sz": 0,
+        }]),
+    );
+    for bad_path in ["", "a", "$.", "$..id", "$[*]", "$.a[-1]", "$.a[foo]", "$[\"unclosed"] {
+        let out = query_tables(
+            &[("it", "{\"j\":\"{\\\"id\\\":1}\"}\n", false)],
+            &format!("select json_extract(j, '{bad_path}') from it"),
+            1,
+            "query",
+        );
+        assert!(!out.status.success(), "expected error for JSONPath `{bad_path}`");
+    }
+
+    // 2.15: array_join formats nested arrays and objects as JSON.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"xs\":[[1,2],{\"k\":1},3]}"],
+        "select array_join(xs, ',') as j from it",
+        serde_json::json!([{"j": "[1,2],{\"k\":1},3"}]),
+    );
+
+    // 3.9: time_bucket accepts singular and plural units for any count.
+    assert_jsonl_pipelines_match_expected(
+        &["{\"ts\":\"2026-04-07T10:13:47Z\"}"],
+        "select cast(time_bucket('5 minute', ts) as varchar) as a, \
+         cast(time_bucket('1 minutes', ts) as varchar) as b from it",
+        serde_json::json!([{
+            "a": "2026-04-07 10:10:00 +00:00",
+            "b": "2026-04-07 10:13:00 +00:00",
+        }]),
+    );
+
+    // 4.1: now() is pinned to a single instant across all rows and subqueries of one query.
+    let rows_2000: Vec<String> = (0..2000).map(|i| format!("{{\"i\":{i}}}")).collect();
+    let row_refs_2000: Vec<&str> = rows_2000.iter().map(String::as_str).collect();
+    assert_jsonl_pipelines_match_expected(
+        &row_refs_2000,
+        "select count(distinct now()) as n from it",
+        serde_json::json!([{"n": 1}]),
+    );
+}
+
+#[test]
+fn audit_group5_and_6_io_formats_diagnostics_regressions() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+
+    // 2.8: Chunked CSV with `--on-error skip` matches single-threaded after a malformed quote.
+    let csv_path = dir.path().join("bad.csv");
+    std::fs::write(&csv_path, "id,a,b\n0,\"bad\"x,\"abc\n1,\"hello\nworld\",ok\n2,x,y\n").unwrap();
+    let csv_spec = format!("c:csv={}", csv_path.display());
+    let csv_1 = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--on-error",
+            "skip",
+            "--threads",
+            "1",
+            "--output",
+            "json",
+            "--table",
+            &csv_spec,
+            "select * from c",
+        ])
+        .output()
+        .unwrap();
+    assert!(csv_1.status.success(), "{}", String::from_utf8_lossy(&csv_1.stderr));
+    let csv_4 = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env("LOGQ_CHUNKED_STREAM_MIN_BYTES", "1")
+        .args([
+            "query",
+            "--on-error",
+            "skip",
+            "--threads",
+            "4",
+            "--output",
+            "json",
+            "--table",
+            &csv_spec,
+            "select * from c",
+        ])
+        .output()
+        .unwrap();
+    assert!(csv_4.status.success(), "{}", String::from_utf8_lossy(&csv_4.stderr));
+    assert_eq!(csv_4.stdout, csv_1.stdout);
+    assert_eq!(csv_4.stderr, csv_1.stderr);
+
+    // 2.9 & 3.2: ELB with IPv6 `[::1]:443`, TCP listener `"- - - "`, extension method, and spaces in URL.
+    let elb_path = dir.path().join("elb_edge.log");
+    std::fs::write(
+        &elb_path,
+        "2015-05-13T23:39:43.945958Z lb [::1]:443 10.0.0.1:80 0.1 0.2 0.3 200 200 0 29 \"- - - \" \"-\" - -\n\
+         2015-05-13T23:39:44.945958Z lb 10.0.0.2:1234 10.0.0.1:80 0.1 0.2 0.3 207 207 0 29 \"PROPFIND https://example.com:443/a b HTTP/1.1\" \"ua\" - -\n\
+         2015-05-13T23:39:45.945958Z lb 10.0.0.2:1234 10.0.0.1:80 0.1 0.2 0.3 200 200 0 29 \"PRI * HTTP/2.0\" \"ua\" - -\n",
+    )
+    .unwrap();
+    let elb_spec = format!("elb:elb={}", elb_path.display());
+    for threads in ["1", "4"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args([
+                "query",
+                "--threads",
+                threads,
+                "--output",
+                "json",
+                "--table",
+                &elb_spec,
+                "select cast(client_and_port as varchar) as cli, host_name(client_and_port) as hn, \
+                 is_private_ip(client_and_port) as priv, elb_status_code as st, \
+                 cast(request as varchar) as req from elb",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap(),
+            serde_json::json!([
+                {"cli": "[::1]:443", "hn": "::1", "priv": true, "st": "200", "req": null},
+                {"cli": "10.0.0.2:1234", "hn": "10.0.0.2", "priv": true, "st": "207", "req": "PROPFIND https://example.com:443/a b HTTP/1.1"},
+                {"cli": "10.0.0.2:1234", "hn": "10.0.0.2", "priv": true, "st": "200", "req": "PRI * HTTP/2.0"},
+            ]),
+            "threads={threads}"
+        );
+    }
+
+    // 3.1: combined & clf accept TLS probes, single-word requests, dashes, empty, and trailing-space requests.
+    let clf_path = dir.path().join("access.log");
+    std::fs::write(
+        &clf_path,
+        "1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"\\x16\\x03\\x01\" 400 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"GET\" 400 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"GET \" 400 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"-\" 408 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"\" 400 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"- / HTTP/1.1\" 400 0\n\
+         1.2.3.4 - - [10/Oct/2000:13:55:36 -0700] \"GET /ok\" 200 12\n",
+    )
+    .unwrap();
+    let clf_spec = format!("c:clf={}", clf_path.display());
+    let clf_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--table",
+            &clf_spec,
+            "select method, path, protocol, status from c",
+        ])
+        .output()
+        .unwrap();
+    assert!(clf_out.status.success(), "{}", String::from_utf8_lossy(&clf_out.stderr));
+    let clf_json: serde_json::Value = serde_json::from_slice(&clf_out.stdout).unwrap();
+    assert_eq!(clf_json.as_array().unwrap().len(), 7);
+    assert_eq!(
+        clf_json[1],
+        serde_json::json!({"method": "GET", "path": null, "protocol": null, "status": 400})
+    );
+    assert_eq!(
+        clf_json[2],
+        serde_json::json!({"method": null, "path": null, "protocol": null, "status": 400})
+    );
+    assert_eq!(
+        clf_json[3],
+        serde_json::json!({"method": null, "path": null, "protocol": null, "status": 408})
+    );
+    assert_eq!(
+        clf_json[4],
+        serde_json::json!({"method": null, "path": null, "protocol": null, "status": 400})
+    );
+    assert_eq!(
+        clf_json[5],
+        serde_json::json!({"method": "-", "path": "/", "protocol": "HTTP/1.1", "status": 400})
+    );
+    assert_eq!(
+        clf_json[6],
+        serde_json::json!({"method": "GET", "path": "/ok", "protocol": null, "status": 200})
+    );
+
+    // 3.10: Naive `datetime:` format in `--format-file` defaults to UTC; bad datetime reports exact cause.
+    let fmt_path = dir.path().join("naive.toml");
+    std::fs::write(
+        &fmt_path,
+        "pattern = '^(?P<ts>\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}) (?P<msg>.*)$'\n[types]\nts = 'datetime:%Y-%m-%d %H:%M:%S'\n",
+    )
+    .unwrap();
+    let naive_log = dir.path().join("naive.log");
+    std::fs::write(&naive_log, "2026-04-07 10:13:47 hello\n").unwrap();
+    let naive_spec = format!("r:regex={}", naive_log.display());
+    let naive_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--output",
+            "json",
+            "--format-file",
+            fmt_path.to_str().unwrap(),
+            "--table",
+            &naive_spec,
+            "select cast(ts as varchar) as ts, msg from r",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        naive_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&naive_out.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&naive_out.stdout).unwrap(),
+        serde_json::json!([{"ts": "2026-04-07 10:13:47 +00:00", "msg": "hello"}])
+    );
+
+    let bad_naive = dir.path().join("bad_naive.log");
+    std::fs::write(&bad_naive, "2026-99-99 10:13:47 boom\n").unwrap();
+    let bad_spec = format!("r:regex={}", bad_naive.display());
+    let bad_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--format-file",
+            fmt_path.to_str().unwrap(),
+            "--table",
+            &bad_spec,
+            "select ts from r",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let bad_err = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_err.contains("not a valid datetime"),
+        "expected specific datetime error, got: {bad_err}"
+    );
+
+    // 4.5b: Mid-file BOM after skipped invalid UTF-8 line is not stripped in row reader.
+    let bom_path = dir.path().join("bom.jsonl");
+    std::fs::write(&bom_path, b"\xff\n\xef\xbb\xbf{\"a\":1}\n{\"a\":2}\n").unwrap();
+    let bom_spec = format!("b:jsonl={}", bom_path.display());
+    let bom_batch = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--on-error",
+            "skip",
+            "--output",
+            "json",
+            "--table",
+            &bom_spec,
+            "select * from b",
+        ])
+        .output()
+        .unwrap();
+    let mut bom_child = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args([
+            "query",
+            "--on-error",
+            "skip",
+            "--output",
+            "json",
+            "--table",
+            "b:jsonl=stdin",
+            "select * from b",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    bom_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"\xff\n\xef\xbb\xbf{\"a\":1}\n{\"a\":2}\n")
+        .unwrap();
+    let bom_row = bom_child.wait_with_output().unwrap();
+    assert!(
+        bom_batch.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bom_batch.stderr)
+    );
+    assert!(bom_row.status.success(), "{}", String::from_utf8_lossy(&bom_row.stderr));
+    assert_eq!(bom_row.stdout, bom_batch.stdout);
+    assert_eq!(bom_row.stderr, bom_batch.stderr);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bom_row.stdout).unwrap(),
+        serde_json::json!([{"a": 2}])
+    );
+
+    // 3.4: Non-ASCII text in query with failing scalar subquery does not panic.
+    let diag_out = query_tables(
+        &[("it", "{\"a\":1}\n{\"a\":2}\n", false)],
+        "select a from it where upper('日本語') <> 'x' and a = (select a from it)",
+        1,
+        "query",
+    );
+    assert!(!diag_out.status.success());
+    let diag_err = String::from_utf8_lossy(&diag_out.stderr);
+    assert!(!diag_err.contains("panicked"), "unexpected panic: {diag_err}");
+
+    // 4.3: `--threads usize::MAX` on batch stdin clamps without panicking or overflowing.
+    let mut thr_child = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .env_remove("LOGQ_STDIN_ROW_READER")
+        .args([
+            "query",
+            "--threads",
+            &usize::MAX.to_string(),
+            "--output",
+            "json",
+            "--table",
+            "it:jsonl=stdin",
+            "select count(*) as n from it",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    thr_child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"a\":1}\n{\"a\":2}\n")
+        .unwrap();
+    let thr_out = thr_child.wait_with_output().unwrap();
+    assert!(thr_out.status.success(), "{}", String::from_utf8_lossy(&thr_out.stderr));
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&thr_out.stdout).unwrap(),
+        serde_json::json!([{"n": 2}])
+    );
+
+    // 4.8: Column-less rows under `--output table` render `(empty)` header and `{}` rows.
+    let empty_path = dir.path().join("empty_objs.jsonl");
+    std::fs::write(&empty_path, "{}\n{}\n").unwrap();
+    let empty_spec = format!("e:jsonl={}", empty_path.display());
+    let tbl_out = Command::new(env!("CARGO_BIN_EXE_logq"))
+        .args(["query", "--output", "table", "--table", &empty_spec, "select * from e"])
+        .output()
+        .unwrap();
+    assert!(tbl_out.status.success(), "{}", String::from_utf8_lossy(&tbl_out.stderr));
+    let tbl_text = String::from_utf8_lossy(&tbl_out.stdout);
+    assert!(tbl_text.contains("(empty)"), "got:\n{tbl_text}");
+    assert_eq!(tbl_text.matches("{}").count(), 2, "got:\n{tbl_text}");
 }

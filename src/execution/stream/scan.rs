@@ -233,6 +233,10 @@ impl MapStream {
 }
 
 impl RecordStream for MapStream {
+    fn has_buffered_input(&self) -> bool {
+        self.source.has_buffered_input()
+    }
+
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
     }
@@ -436,6 +440,10 @@ impl LimitStream {
 }
 
 impl RecordStream for LimitStream {
+    fn has_buffered_input(&self) -> bool {
+        self.curr < self.row_count && self.source.has_buffered_input()
+    }
+
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
     }
@@ -601,6 +609,11 @@ impl ProjectionStream {
 }
 
 impl RecordStream for ProjectionStream {
+    fn has_buffered_input(&self) -> bool {
+        self.produced_records.as_ref().is_some_and(|v| !v.is_empty())
+            || (self.bindings.iter().any(|b| b.preserve_source) && self.source.has_buffered_input())
+    }
+
     fn plan_children(&self) -> Vec<crate::execution::plan_trace::PlanChild<'_>> {
         vec![crate::execution::plan_trace::PlanChild::Row(self.source.as_ref())]
     }

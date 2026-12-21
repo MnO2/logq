@@ -205,6 +205,22 @@ impl RecordDecoder {
     }
 }
 
+/// Non-mutating check whether `line` decodes cleanly as a JSON object record (matching
+/// [`RecordDecoder::decode`]), used by `Reader::has_buffered_input` under `--on-error skip`.
+pub(crate) fn is_valid_record_line(line: &str) -> bool {
+    match crate::execution::json_tokenizer::decode_fast(line, None) {
+        Ok(_) => true,
+        Err(crate::execution::json_tokenizer::FastError::NumberOutOfRange) => false,
+        Err(crate::execution::json_tokenizer::FastError::Bail) => {
+            let mut deserializer = serde_json::Deserializer::from_str(line);
+            (&mut deserializer)
+                .deserialize_map(RecordVisitor(RecordFields::All))
+                .is_ok()
+                && deserializer.end().is_ok()
+        }
+    }
+}
+
 /// Decode one row without a previous row's key order.
 #[cfg(test)]
 pub(crate) fn parse_record(

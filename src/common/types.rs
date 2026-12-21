@@ -253,14 +253,14 @@ pub enum ParseHttpRequestError {
     MissingField,
 }
 
-pub(crate) type HttpMethod = &'static str;
-pub(crate) type HttpVersion = &'static str;
+pub(crate) type HttpMethod = std::borrow::Cow<'static, str>;
+pub(crate) type HttpVersion = std::borrow::Cow<'static, str>;
 
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub struct HttpRequest {
-    pub http_method: &'static str,
+    pub http_method: std::borrow::Cow<'static, str>,
     pub url_raw: String,
-    pub http_version: &'static str,
+    pub http_version: std::borrow::Cow<'static, str>,
 }
 
 impl HttpRequest {
@@ -272,48 +272,76 @@ impl HttpRequest {
 
 impl fmt::Display for HttpRequest {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
-        fmt.write_str(self.http_method)?;
+        fmt.write_str(&self.http_method)?;
         fmt.write_str(" ")?;
         fmt.write_str(&self.url_raw)?;
         fmt.write_str(" ")?;
-        fmt.write_str(self.http_version)?;
+        fmt.write_str(&self.http_version)?;
         Ok(())
     }
 }
 
+#[inline]
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
+}
+
 pub(crate) fn parse_http_method(s: &str) -> ParseHttpRequestResult<HttpMethod> {
+    use std::borrow::Cow;
     match s {
-        "GET" => Ok("GET"),
-        "POST" => Ok("POST"),
-        "DELETE" => Ok("DELETE"),
-        "HEAD" => Ok("HEAD"),
-        "PUT" => Ok("PUT"),
-        "PATCH" => Ok("PATCH"),
-        "OPTIONS" => Ok("OPTIONS"),
-        "CONNECT" => Ok("CONNECT"),
-        "TRACE" => Ok("TRACE"),
+        "GET" => Ok(Cow::Borrowed("GET")),
+        "POST" => Ok(Cow::Borrowed("POST")),
+        "DELETE" => Ok(Cow::Borrowed("DELETE")),
+        "HEAD" => Ok(Cow::Borrowed("HEAD")),
+        "PUT" => Ok(Cow::Borrowed("PUT")),
+        "PATCH" => Ok(Cow::Borrowed("PATCH")),
+        "OPTIONS" => Ok(Cow::Borrowed("OPTIONS")),
+        "CONNECT" => Ok(Cow::Borrowed("CONNECT")),
+        "TRACE" => Ok(Cow::Borrowed("TRACE")),
+        _ if !s.is_empty() && s.bytes().all(is_http_tchar) => Ok(Cow::Owned(s.to_string())),
         _ => Err(ParseHttpRequestError::ParseHttpMethod),
     }
 }
 
 pub(crate) fn parse_http_version(s: &str) -> ParseHttpRequestResult<HttpVersion> {
+    use std::borrow::Cow;
     match s {
-        "HTTP/1.1" => Ok("HTTP/1.1"),
-        "HTTP/1.0" => Ok("HTTP/1.0"),
-        "HTTP/2" => Ok("HTTP/2"),
-        "HTTP/2.0" => Ok("HTTP/2.0"),
-        "HTTP/3" => Ok("HTTP/3"),
-        _ => Err(ParseHttpRequestError::ParseHttpVersion),
+        "HTTP/1.1" => Ok(Cow::Borrowed("HTTP/1.1")),
+        "HTTP/1.0" => Ok(Cow::Borrowed("HTTP/1.0")),
+        "HTTP/2" => Ok(Cow::Borrowed("HTTP/2")),
+        "HTTP/2.0" => Ok(Cow::Borrowed("HTTP/2.0")),
+        "HTTP/3" => Ok(Cow::Borrowed("HTTP/3")),
+        "HTTP/0.9" => Ok(Cow::Borrowed("HTTP/0.9")),
+        "HTTP/3.0" => Ok(Cow::Borrowed("HTTP/3.0")),
+        _ => {
+            if let Some(ver) = s.strip_prefix("HTTP/") {
+                let valid = match ver.split_once('.') {
+                    Some((maj, min)) => {
+                        !maj.is_empty()
+                            && !min.is_empty()
+                            && maj.bytes().all(|b| b.is_ascii_digit())
+                            && min.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    None => !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()),
+                };
+                if valid {
+                    return Ok(Cow::Owned(s.to_string()));
+                }
+            }
+            Err(ParseHttpRequestError::ParseHttpVersion)
+        }
     }
 }
 
 /// The method, raw URL and version of a `METHOD URL VERSION` field; the URL is borrowed.
+/// Uses `rsplit_once` for the version so URLs containing spaces still parse cleanly.
 fn http_request_parts(s: &str) -> ParseHttpRequestResult<(HttpMethod, &str, HttpVersion)> {
-    let mut parts = s.splitn(3, ' ');
-
-    let method_str = parts.next().ok_or(ParseHttpRequestError::MissingField)?;
-    let url_raw = parts.next().ok_or(ParseHttpRequestError::MissingField)?;
-    let version_str = parts.next().ok_or(ParseHttpRequestError::MissingField)?;
+    let (method_str, rest) = s.split_once(' ').ok_or(ParseHttpRequestError::MissingField)?;
+    let (url_raw, version_str) = rest.rsplit_once(' ').ok_or(ParseHttpRequestError::MissingField)?;
 
     let http_method = parse_http_method(method_str)?;
     let http_version = parse_http_version(version_str)?;
@@ -327,6 +355,17 @@ pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest>
         url_raw: url_raw.to_string(),
         http_version,
     })
+}
+
+/// Parse a fixed-format `request` field, treating ELB/ALB sentinel values `"-"` and `"- - -"`
+/// (emitted for TCP/SSL listeners) as SQL `NULL`.
+pub(crate) fn parse_nullable_http_request(s: &str) -> ParseHttpRequestResult<Option<HttpRequest>> {
+    let inner = s.trim_matches('"');
+    let trimmed = inner.trim();
+    if trimmed == "-" || trimmed == "- - -" {
+        return Ok(None);
+    }
+    parse_http_request(inner).map(Some)
 }
 
 pub(crate) type ParseTimeIntervalResult<T> = result::Result<T, ParseTimeIntervalError>;
@@ -484,12 +523,8 @@ pub(crate) fn parse_time_interval(s: &str) -> ParseTimeIntervalResult<TimeInterv
         None
     };
 
-    let time_unit_opt = if let (Some(token), Some(integral)) = (iter.next(), integral_opt) {
-        let time_unit = if integral == 0 {
-            parse_time_interval_unit(token, true).or_else(|_| parse_time_interval_unit(token, false))?
-        } else {
-            parse_time_interval_unit(token, integral > 1)?
-        };
+    let time_unit_opt = if let (Some(token), Some(_)) = (iter.next(), integral_opt) {
+        let time_unit = parse_time_interval_unit(token, true).or_else(|_| parse_time_interval_unit(token, false))?;
         Some(time_unit)
     } else {
         None
@@ -814,11 +849,50 @@ impl std::fmt::Debug for ParsingContext {
     }
 }
 
+/// Handle to an anonymous (unlinked on Unix, `FILE_FLAG_DELETE_ON_CLOSE` on Windows) temporary
+/// file backing a spooled `stdin` input so multiple scans read independent cursors via positional
+/// I/O without leaving files behind in `TMPDIR` on signal termination or crash.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct StdinSpool {
+    file: std::sync::Arc<std::fs::File>,
+    len: u64,
+    compressed: bool,
+}
+
+impl PartialEq for StdinSpool {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.file, &other.file)
+    }
+}
+
+impl Eq for StdinSpool {}
+
+impl StdinSpool {
+    pub(crate) fn new(file: std::sync::Arc<std::fs::File>, len: u64, compressed: bool) -> Self {
+        Self { file, len, compressed }
+    }
+
+    pub(crate) fn file(&self) -> &std::sync::Arc<std::fs::File> {
+        &self.file
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.len
+    }
+
+    pub(crate) fn is_compressed(&self) -> bool {
+        self.compressed
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DataSource {
     File(PathBuf, String, String),
     Files(Vec<PathBuf>, String, String),
     Stdin(String, String),
+    #[doc(hidden)]
+    SpooledStdin(StdinSpool, String, String),
 }
 
 pub type DataSourceRegistry = HashMap<String, DataSource>;

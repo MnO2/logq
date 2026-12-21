@@ -1,49 +1,58 @@
-//! Post-SELECT clauses (`DISTINCT`, `ORDER BY`, `OFFSET`, `LIMIT`) and output-column tracking.
+//! Post-SELECT clauses: `DISTINCT`, `ORDER BY`, `OFFSET` and `LIMIT`.
+//!
+//! The sort keys of a grouped block arrive bound (`logical/binding/grouping.rs`). This module binds
+//! the others, which can read input rows beside projected ones, and projects every key that is no
+//! column of the projected rows into a hidden one that the block drops at the end.
 
 use super::PlanCtx;
 use super::binder::{
-    check_not_correlated, derive_plan_ctx, fixed_schema_for_ctx, input_first_path_fallback, map_order_expr_columns,
-    parsing_with_aliases, push_hidden_expr, rewrite_scan_order_expr_for_post, scan_order_expr_needs_post,
-    validate_input_column,
+    NameScope, SortSource, check_not_correlated, fixed_schema_for_ctx, input_first, map_columns, validate_input_column,
 };
 use super::error::{ParseError, ParseResult};
 use super::expr::{parse_ordering, parse_value_expression_ctx};
-use super::group_by::SelectPlanState;
+use super::setop::PendingCollapseRewriter;
 use crate::common::types::SlotCollapseRule;
-use crate::common::unnamed_column;
 use crate::execution::log_schema::LogSchema;
-use crate::logical::{order_by, types};
+use crate::logical::binding::projection::pass_through;
+use crate::logical::binding::{
+    Bound, PrivateColumn, PrivateNames, Projection, SelectList, SortKey, StarList, column, display, grouping::SortTerm,
+    name_path, single_name,
+};
+use crate::logical::expr_match::{TableScope, expr_is_deterministic, with_root};
+use crate::logical::types::{self, Named};
 use crate::syntax::ast::{self, PathExpr, PathSegment};
-use hashbrown::HashSet;
+
+/// The rows that `ORDER BY` can read, which decide what a name in it means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SortScope {
+    /// Those of a `SELECT` without a grouping: input rows, and what is projected from them.
+    Input,
+    /// Those that `SELECT DISTINCT` returns.
+    Distinct,
+    /// The output of a set operation or parenthesized query.
+    Output,
+}
+
+pub(super) enum OrderBy {
+    /// The keys of a grouped block, with the columns that its projection carries for them.
+    Bound {
+        terms: Vec<SortTerm>,
+        carried: Vec<String>,
+    },
+    Unbound(ast::OrderByExpression, SortScope),
+}
 
 pub(super) struct PostSelectClauses<'a> {
-    pub(super) order_by: Option<ast::OrderByExpression>,
+    pub(super) order_by: Option<OrderBy>,
     pub(super) offset: Option<ast::OffsetExpression>,
     pub(super) limit: Option<ast::LimitExpression>,
     pub(super) distinct: bool,
-    pub(super) aggregate: bool,
-    /// True for `Query::Ordered` (set operations / parenthesized queries) where `ORDER BY`
-    /// evaluates strictly on the child query's output rows rather than raw table inputs.
-    pub(super) post_only_scope: bool,
     /// Pending internal slot-group collapse rules for an enclosing set operation's dynamic
     /// `Query::Ordered` child, rewritten using `Formula::SlotGroupIs` so sorting resolves tagged
     /// rows by provenance without touching untagged user columns.
     pub(super) pending_collapse_rules: &'a [SlotCollapseRule],
-    /// Hidden aggregate or unselected `GROUP BY` columns kept alive through `HAVING` for
-    /// `ORDER BY` expressions.
-    pub(super) order_agg_hidden: Vec<String>,
-    /// Output column names in `SELECT` clause order for aggregate queries, so positional
-    /// `ORDER BY 1, 2` follows `SELECT` order even when aggregates precede `GROUP BY` keys.
-    pub(super) positional_names: Option<Vec<String>>,
-    /// Distinct internal slot names 1-to-1 with `output_columns` when a set-operation branch has
-    /// duplicate aliases and must preserve every positional column through `DISTINCT` / `ORDER BY`
-    /// / `LIMIT` before outer alignment.
-    pub(super) slot_names: Option<&'a [String]>,
-    /// Local `FROM` table aliases of this query block (disambiguates `table_alias.col` vs
-    /// `computed_alias.sub` in `ORDER BY`).
-    pub(super) table_aliases: &'a HashSet<String>,
-    /// Sole table alias when `FROM` is a single simple table, allowing `t.col` == `col`.
-    pub(super) bare_table: Option<&'a str>,
+    /// The `FROM` clause of this block.
+    pub(super) tables: &'a TableScope,
 }
 
 /// The number of columns a plan returns when its SELECT list fixes it (no `*`), as
@@ -51,7 +60,7 @@ pub(super) struct PostSelectClauses<'a> {
 pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     match node {
         types::Node::Map(named_list, _) => {
-            (!named_list.iter().any(types::Named::is_non_expression)).then_some(named_list.len())
+            (!named_list.iter().any(Named::is_non_expression)).then_some(named_list.len())
         }
         types::Node::GroupBy(keys, aggregates, _) => Some(keys.len() + aggregates.len()),
         types::Node::Filter(_, child)
@@ -67,798 +76,437 @@ pub(super) fn output_arity(node: &types::Node) -> Option<usize> {
     }
 }
 
-pub(super) fn build_output_columns(
-    select_columns: bool,
-    aggregate: bool,
-    state: &SelectPlanState,
-    having_hidden: &[String],
-    order_agg_hidden: &[String],
-) -> Option<Vec<order_by::OutputColumn>> {
-    select_columns.then(|| {
-        if aggregate {
-            let keys = state
-                .resolved_group_by
-                .iter()
-                .map(|key| order_by::OutputColumn::new(key.name.clone(), &key.expr));
-            let aggregates =
-                state
-                    .named_aggregates
-                    .iter()
-                    .enumerate()
-                    .map(|(index, aggregate)| order_by::OutputColumn {
-                        name: aggregate
-                            .name_opt
-                            .clone()
-                            .unwrap_or_else(|| unnamed_column(state.resolved_group_by.len() + index)),
-                        path: None,
-                        expr: None,
-                    });
-            keys.chain(aggregates)
-                .filter(|column| !having_hidden.contains(&column.name) && !order_agg_hidden.contains(&column.name))
-                .collect()
-        } else {
-            state
-                .named_list
-                .iter()
-                .enumerate()
-                .map(|(position, named)| match named {
-                    types::Named::Expression(expression, name) => order_by::OutputColumn::new(
-                        name.clone().unwrap_or_else(|| unnamed_column(position)),
-                        expression,
-                    ),
-                    types::Named::Star
-                    | types::Named::Hidden(_, _)
-                    | types::Named::DropHidden(_)
-                    | types::Named::QualifiedStar(_)
-                    | types::Named::TagSlotGroup(_)
-                    | types::Named::CollapseSlots(_) => {
-                        unreachable!("a SELECT list without `*`")
-                    }
-                })
-                .collect()
+/// Columns that a projection computes beside the `SELECT` list.
+#[derive(Default)]
+struct HiddenColumns(Vec<(types::Expression, String)>);
+
+impl HiddenColumns {
+    /// The column of `expr`, which is computed once unless it is volatile.
+    fn column_of(&mut self, expr: types::Expression, plan_ctx: &PlanCtx<'_>, names: &mut PrivateNames) -> String {
+        if expr.is_deterministic(&plan_ctx.parsing.registry) {
+            if let Some((_, name)) = self.0.iter().find(|(existing, _)| *existing == expr) {
+                return name.clone();
+            }
         }
-    })
-}
-
-/// Classification of dynamic (`output_columns.is_none()`) `SELECT` `Map` shapes for `ORDER BY`
-/// scoping, replacing multiple interacting booleans.
-enum DynamicStarScope {
-    /// Static `output_columns` or non-`Map` input (e.g. heterogeneous set operation).
-    None,
-    /// Single `SELECT *` with no extra projections.
-    PureStar,
-    /// `SELECT *, <extra>` (contains `*` plus additional expressions or `QualifiedStar`).
-    StarWithExtras,
-    /// `SELECT x.* [, <extra>]` without bare `*`: tracks which table aliases were expanded
-    /// plus any explicit `SELECT` expressions so unexpanded table aliases are rejected under
-    /// `DISTINCT` and projected from input before `Map` strips table scopes.
-    QualifiedStarOnly {
-        expanded_aliases: HashSet<String>,
-        explicit_outputs: Vec<order_by::OutputColumn>,
-    },
-}
-
-impl DynamicStarScope {
-    fn from_root(root: &types::Node, table_aliases: &HashSet<String>) -> Self {
-        let map_node = match root {
-            types::Node::Distinct(inner) => inner.as_ref(),
-            other => other,
-        };
-        let types::Node::Map(items, _) = map_node else {
-            return Self::None;
-        };
-        let has_star = items.iter().any(|n| matches!(n, types::Named::Star));
-        let has_qstar = items.iter().any(|n| matches!(n, types::Named::QualifiedStar(_)));
-        if has_star {
-            if items.len() == 1 {
-                Self::PureStar
-            } else {
-                Self::StarWithExtras
-            }
-        } else if has_qstar {
-            let mut expanded_aliases = HashSet::new();
-            let mut explicit_outputs = Vec::new();
-            for (pos, item) in items.iter().enumerate() {
-                match item {
-                    types::Named::QualifiedStar(prefix) => {
-                        if let [PathSegment::AttrName(alias)] = prefix.path_segments.as_slice() {
-                            if table_aliases.contains(alias) {
-                                expanded_aliases.insert(alias.clone());
-                            }
-                        }
-                    }
-                    types::Named::Expression(expr, name_opt) => {
-                        let name = name_opt.clone().unwrap_or_else(|| unnamed_column(pos));
-                        explicit_outputs.push(order_by::OutputColumn::new(name, expr));
-                    }
-                    types::Named::Star
-                    | types::Named::Hidden(_, _)
-                    | types::Named::DropHidden(_)
-                    | types::Named::TagSlotGroup(_)
-                    | types::Named::CollapseSlots(_) => {}
-                }
-            }
-            Self::QualifiedStarOnly {
-                expanded_aliases,
-                explicit_outputs,
-            }
-        } else {
-            Self::None
-        }
-    }
-
-    fn is_pure_star(&self) -> bool {
-        matches!(self, Self::PureStar)
-    }
-
-    fn is_qualified_star_only(&self) -> bool {
-        matches!(self, Self::QualifiedStarOnly { .. })
+        let name = names.fresh(PrivateColumn::Sort);
+        self.0.push((expr, name.clone()));
+        name
     }
 }
 
-/// Mutable state used while binding `ORDER BY` terms and injecting hidden sort columns.
-struct OrderByBinder<'a> {
+/// Where a hidden column is computed.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// In the `SELECT` list, on input rows.
+    Select,
+    /// Above it, on projected rows.
+    Projected,
+}
+
+/// Binds sort keys, and collects the hidden columns that they need.
+struct SortBinder<'a> {
     plan_ctx: &'a PlanCtx<'a>,
-    output_columns: Option<&'a [order_by::OutputColumn]>,
-    column_index: Option<order_by::ColumnIndex<'a>>,
-    positional_names: &'a Option<Vec<String>>,
-    slot_names: Option<&'a [String]>,
-    order_agg_hidden: &'a [String],
-    table_aliases: &'a HashSet<String>,
-    bare_table: Option<&'a str>,
+    list: &'a SelectList,
+    tables: &'a TableScope,
     fixed_schema: Option<LogSchema>,
-    distinct: bool,
-    aggregate: bool,
-    post_scope_only: bool,
-    pending_collapse_rewriter: super::setop::PendingCollapseRewriter,
-    star_scope: DynamicStarScope,
-    /// Input expressions projected as hidden columns inside the SELECT `Map`.
-    select_hidden: Vec<(types::Expression, String)>,
-    /// Post-output expressions projected as hidden columns in a `Map` above `GroupBy`/`Distinct`/`Map`.
-    post_hidden: Vec<(types::Expression, String)>,
-    /// Augmented aliases visible when parsing post-output expressions.
-    post_aliases: std::collections::HashSet<String>,
-    /// Out-of-band hidden key names to remove via `Named::DropHidden` when output schema is dynamic.
-    dynamic_hidden_names: Vec<String>,
+    names: &'a mut PrivateNames,
+    pending_collapses: PendingCollapseRewriter,
+    select_hidden: HiddenColumns,
+    projected_hidden: HiddenColumns,
 }
 
-impl<'a> OrderByBinder<'a> {
-    fn map_output_path(&self, path: PathExpr) -> PathExpr {
-        let (Some(slots), Some(columns)) = (self.slot_names, self.output_columns) else {
-            return path;
+impl<'a> SortBinder<'a> {
+    /// The sort column of an expression that a hidden column computes. Where only the rows know
+    /// the projected columns, the hidden one is kept out of band (`Record::hidden`), so that no
+    /// field of a row can be taken for it.
+    fn hide(&mut self, stage: Stage, expr: types::Expression) -> PathExpr {
+        let hidden = match stage {
+            Stage::Select => &mut self.select_hidden,
+            Stage::Projected => &mut self.projected_hidden,
         };
-        let first = match path.path_segments.first() {
-            Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) => name.as_str(),
-            _ => return path,
-        };
-        let idx = self
-            .column_index
-            .as_ref()
-            .and_then(|ci| ci.last(first))
-            .or_else(|| columns.iter().rposition(|c| c.name == first));
-        match idx {
-            Some(idx) => super::super::expr_match::with_root(&path, &slots[idx]),
-            None => path,
+        let name = hidden.column_of(expr, self.plan_ctx, self.names);
+        match self.list {
+            SelectList::Static(_) => name_path(&name),
+            SelectList::Dynamic(_) | SelectList::Unknown => PathExpr::new(vec![PathSegment::Hidden(name)]),
         }
     }
 
-    /// Under `DISTINCT` / `GROUP BY` / `Query::Ordered`, raw input columns are no longer in scope.
-    /// An array-indexed alias path (`SELECT v AS z ... ORDER BY z[0]`) cannot name a table
-    /// qualifier, so resolve it against the matching output column (matching DuckDB and computed
-    /// aliases like `split(s, ',') AS z`), while keeping dotted `m AS n ... ORDER BY n.x` rejected.
-    fn resolve_post_scope_array_alias(&self, key: &PathExpr) -> Option<PathExpr> {
-        let PathSegment::ArrayIndex(first, _) = key.path_segments.first()? else {
-            return None;
-        };
-        let columns = self.output_columns?;
-        let idx = self.column_index.as_ref()?.last(first)?;
-        let target = self
-            .slot_names
-            .filter(|s| s.len() == columns.len())
-            .map_or(columns[idx].name.as_str(), |s| s[idx].as_str());
-        Some(super::super::expr_match::with_root(key, target))
+    fn hide_input(&mut self, path: &PathExpr) -> PathExpr {
+        self.hide(Stage::Select, types::Expression::Variable(path.clone()))
     }
 
-    fn resolve_positional_term(&mut self, pos: i64) -> ParseResult<PathExpr> {
-        if let Some(slots) = self.slot_names {
-            if pos < 1 || (pos as usize) > slots.len() {
-                return Err(ParseError::InvalidOrderBy(format!(
-                    "ORDER BY position {pos} is out of range (1..={})",
-                    slots.len()
-                )));
-            }
-            return Ok(PathExpr::new(vec![PathSegment::AttrName(
-                slots[(pos as usize) - 1].clone(),
-            )]));
-        }
-        if let Some(names) = self.positional_names {
-            if pos < 1 || (pos as usize) > names.len() {
-                return Err(ParseError::InvalidOrderBy(format!(
-                    "ORDER BY position {pos} is out of range (1..={})",
-                    names.len()
-                )));
-            }
-            return Ok(PathExpr::new(vec![PathSegment::AttrName(
-                names[(pos as usize) - 1].clone(),
-            )]));
-        }
-        let Some(columns) = self.output_columns.filter(|cols| !cols.is_empty()) else {
-            return Err(ParseError::InvalidOrderBy(
-                "ORDER BY position cannot be used with SELECT * or heterogeneous set operations".into(),
-            ));
-        };
-        if pos < 1 || (pos as usize) > columns.len() {
-            return Err(ParseError::InvalidOrderBy(format!(
-                "ORDER BY position {pos} is out of range (1..={})",
-                columns.len()
-            )));
-        }
-        let idx = (pos as usize) - 1;
-        let target = &columns[idx];
-        let is_effective = columns.iter().rposition(|c| c.name == target.name) == Some(idx);
-        if is_effective || self.post_scope_only {
-            Ok(PathExpr::new(vec![PathSegment::AttrName(target.name.clone())]))
-        } else if let Some(ref expr) = target.expr {
-            let deduplicate = expr.is_deterministic(&self.plan_ctx.parsing.registry);
-            Ok(push_hidden_expr(
-                &mut self.select_hidden,
-                expr.clone(),
-                columns,
-                self.order_agg_hidden,
-                "__order_",
-                deduplicate,
-            ))
-        } else {
-            Ok(PathExpr::new(vec![PathSegment::AttrName(target.name.clone())]))
+    /// The sort column of an expression over projected rows.
+    fn hide_bound(&mut self, expr: &ast::Expression) -> ParseResult<PathExpr> {
+        let expr = *parse_value_expression_ctx(&self.plan_ctx.over(NameScope::Bound), expr)?;
+        let expr = self.pending_collapses.rewrite_expr(expr);
+        Ok(self.hide(Stage::Projected, expr))
+    }
+
+    /// The sort column of a bound key.
+    fn sort_column(&mut self, key: SortKey) -> ParseResult<PathExpr> {
+        match key {
+            SortKey::Column(path) => Ok(self.flatten(path)),
+            SortKey::Expression(Bound(expr)) => self.hide_bound(&expr),
         }
     }
 
-    /// Store a hidden sort expression in `Record::hidden` (out-of-band from user `variables`) and
-    /// return a [`PathSegment::Hidden`] path targeting it so arbitrary JSON keys (including
-    /// `\u0000`) are never overwritten or deleted.
-    fn push_dynamic_hidden(&mut self, in_select: bool, expr: types::Expression, prefix: &str) -> PathExpr {
-        let target = if in_select {
-            &mut self.select_hidden
-        } else {
-            &mut self.post_hidden
-        };
-        let deduplicate = expr.is_deterministic(&self.plan_ctx.parsing.registry);
-        let path = push_hidden_expr(target, expr, &[], &self.dynamic_hidden_names, prefix, deduplicate);
-        let name = path.unwrap_last();
-        if !self.dynamic_hidden_names.contains(&name) {
-            self.dynamic_hidden_names.push(name.clone());
-        }
-        PathExpr::new(vec![PathSegment::Hidden(name)])
-    }
-
-    fn project_star_input(&mut self, path: &PathExpr) -> PathExpr {
-        self.push_dynamic_hidden(true, types::Expression::Variable(path.clone()), "__order_in_")
-    }
-
-    fn rewrite_qualified_star_order_expr(
-        &mut self,
-        expr: &ast::Expression,
-        output_first_bare: bool,
-    ) -> ParseResult<ast::Expression> {
-        match expr {
-            ast::Expression::Column(path) => {
-                check_not_correlated(self.plan_ctx, path)?;
-                let is_table_qualified = path.path_segments.len() >= 2
-                    && matches!(
-                        path.path_segments.first(),
-                        Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
-                    );
-                if is_table_qualified {
-                    let hidden = self.project_star_input(path);
-                    return Ok(ast::Expression::Column(hidden));
-                }
-                validate_input_column(self.plan_ctx, path)?;
-                let is_bare = matches!(path.path_segments.as_slice(), [PathSegment::AttrName(_)]);
-                if output_first_bare && is_bare {
-                    let hidden = self.project_star_input(path);
-                    Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
-                        operand: None,
-                        branches: vec![(
-                            ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
-                            ast::Expression::Column(path.clone()),
-                        )],
-                        else_expr: Some(Box::new(ast::Expression::Column(hidden))),
-                    }))
-                } else {
-                    Ok(input_first_path_fallback(path, &mut |p| self.project_star_input(p)))
-                }
-            }
-            other => other
-                .clone()
-                .try_map_children(|child| self.rewrite_qualified_star_order_expr(&child, false)),
-        }
-    }
-
-    fn push_star_post_expr(&mut self, rewritten: &ast::Expression) -> ParseResult<PathExpr> {
-        let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
-        let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
-        let logical_expr = self
-            .pending_collapse_rewriter
-            .rewrite_expr(*parse_value_expression_ctx(&post_ctx, rewritten)?);
-        Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"))
-    }
-
-    fn resolve_distinct_star_path(&self, path: &PathExpr) -> ParseResult<PathExpr> {
-        check_not_correlated(self.plan_ctx, path)?;
-        if path.path_segments.len() >= 2 {
-            if let Some(PathSegment::AttrName(alias)) = path.path_segments.first() {
-                if self.table_aliases.contains(alias) {
-                    return match &self.star_scope {
-                        DynamicStarScope::PureStar | DynamicStarScope::StarWithExtras => {
-                            Ok(PathExpr::new(path.path_segments[1..].to_vec()))
-                        }
-                        DynamicStarScope::QualifiedStarOnly {
-                            expanded_aliases,
-                            explicit_outputs,
-                        } => {
-                            if expanded_aliases.contains(alias) {
-                                Ok(PathExpr::new(path.path_segments[1..].to_vec()))
-                            } else if let order_by::OrderKey::Output(resolved) = order_by::resolve_with_aliases(
-                                explicit_outputs,
-                                path,
-                                self.table_aliases,
-                                self.bare_table,
-                            ) {
-                                Ok(resolved)
-                            } else {
-                                Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
-                            }
-                        }
-                        DynamicStarScope::None => Err(ParseError::OrderByNotInDistinct(order_by::display(path))),
-                    };
-                }
-            }
-        }
-        validate_input_column(self.plan_ctx, path)?;
-        Ok(path.clone())
-    }
-
-    fn is_hidden_order_path(&self, path: &PathExpr) -> bool {
-        let Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) = path.path_segments.first() else {
-            return false;
-        };
-        if self.order_agg_hidden.iter().any(|h| h == name) {
-            return true;
-        }
-        if let (Some(slots), Some(columns)) = (self.slot_names, self.output_columns) {
-            return slots
-                .iter()
-                .zip(columns.iter())
-                .any(|(slot, col)| slot != &col.name && slot == name);
-        }
-        false
-    }
-
-    fn resolve_column_term(&mut self, key: PathExpr) -> ParseResult<PathExpr> {
-        if self.is_hidden_order_path(&key) {
-            return Ok(key);
-        }
-        let Some(columns) = self.output_columns else {
-            if self.distinct {
-                return self.resolve_distinct_star_path(&key);
-            }
-            if self.star_scope.is_qualified_star_only()
-                || (matches!(self.star_scope, DynamicStarScope::StarWithExtras)
-                    && !matches!(key.path_segments.as_slice(), [PathSegment::AttrName(_)]))
-            {
-                let is_table_qualified = key.path_segments.len() >= 2
-                    && matches!(
-                        key.path_segments.first(),
-                        Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
-                    );
-                if self.star_scope.is_qualified_star_only() {
-                    check_not_correlated(self.plan_ctx, &key)?;
-                    if is_table_qualified {
-                        return Ok(self.project_star_input(&key));
-                    }
-                    let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
-                    return self.push_star_post_expr(&rewritten);
-                }
-                if !is_table_qualified {
-                    let rewritten = self.rewrite_qualified_star_order_expr(&ast::Expression::Column(key), true)?;
-                    return self.push_star_post_expr(&rewritten);
-                }
-            }
-            validate_input_column(self.plan_ctx, &key)?;
-            if self.pending_collapse_rewriter.matches_path(&key) {
-                let logical_expr = self
-                    .pending_collapse_rewriter
-                    .rewrite_expr(types::Expression::Variable(key));
-                return Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"));
-            }
-            return Ok(key);
-        };
-        let index = self
-            .column_index
-            .as_ref()
-            .expect("column_index built whenever output_columns is Some");
-        match order_by::resolve_with_index(
-            columns,
-            index,
-            &key,
-            self.table_aliases,
-            self.bare_table,
-            self.slot_names,
-        ) {
-            order_by::OrderKey::Output(path) => Ok(path),
-            order_by::OrderKey::Input if self.post_scope_only => {
-                if let Some(resolved) = self.resolve_post_scope_array_alias(&key) {
-                    return Ok(resolved);
-                }
-                if self.aggregate {
-                    Err(ParseError::OrderByNotGrouped(order_by::display(&key)))
-                } else if self.distinct {
-                    Err(ParseError::OrderByNotInDistinct(order_by::display(&key)))
-                } else {
-                    check_not_correlated(self.plan_ctx, &key)?;
-                    Err(ParseError::OrderByNotInOutput(order_by::display(&key)))
-                }
-            }
-            order_by::OrderKey::Input => self.resolve_scan_expr(ast::Expression::Column(key)),
-        }
-    }
-
-    fn resolve_post_scope_expr(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
-        let rewritten = map_order_expr_columns(&expr, &mut |path| {
-            if self.is_hidden_order_path(path) {
-                return Ok(path.clone());
-            }
-            match self.output_columns {
-                Some(columns) => {
-                    let index = self
-                        .column_index
-                        .as_ref()
-                        .expect("column_index built whenever output_columns is Some");
-                    match order_by::resolve_with_index(
-                        columns,
-                        index,
-                        path,
-                        self.table_aliases,
-                        self.bare_table,
-                        self.slot_names,
-                    ) {
-                        order_by::OrderKey::Output(resolved) => Ok(resolved),
-                        order_by::OrderKey::Input => {
-                            if let Some(resolved) = self.resolve_post_scope_array_alias(path) {
-                                return Ok(resolved);
-                            }
-                            if self.aggregate {
-                                Err(ParseError::OrderByNotGrouped(order_by::display(path)))
-                            } else if self.distinct {
-                                Err(ParseError::OrderByNotInDistinct(order_by::display(path)))
-                            } else {
-                                check_not_correlated(self.plan_ctx, path)?;
-                                Err(ParseError::OrderByNotInOutput(order_by::display(path)))
-                            }
-                        }
-                    }
-                }
-                None => {
-                    if self.distinct {
-                        self.resolve_distinct_star_path(path)
-                    } else {
-                        check_not_correlated(self.plan_ctx, path)?;
-                        Ok(path.clone())
-                    }
-                }
-            }
-        })?;
-        let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
-        let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
-        let logical_expr = self
-            .pending_collapse_rewriter
-            .rewrite_expr(*parse_value_expression_ctx(&post_ctx, &rewritten)?);
-        if let Some(cols) = self.output_columns {
-            let deduplicate = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
-            Ok(push_hidden_expr(
-                &mut self.post_hidden,
-                logical_expr,
-                cols,
-                self.order_agg_hidden,
-                "__order_post_",
-                deduplicate,
-            ))
-        } else {
-            Ok(self.push_dynamic_hidden(false, logical_expr, "__order_post_"))
-        }
-    }
-
-    fn resolve_scan_expr(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
-        // DuckDB/SQL scoping for non-aggregate, non-DISTINCT ORDER BY expressions:
-        // resolve identifiers against FROM input columns first, then fall back to
-        // SELECT aliases, rejecting unknown bare columns on fixed schemas.
-        let Some(columns) = self.output_columns else {
-            if matches!(
-                self.star_scope,
-                DynamicStarScope::StarWithExtras | DynamicStarScope::QualifiedStarOnly { .. }
-            ) {
-                let rewritten = self.rewrite_qualified_star_order_expr(&expr, false)?;
-                return self.push_star_post_expr(&rewritten);
-            }
-            let input_parsing = parsing_with_aliases(self.plan_ctx, std::collections::HashSet::new());
-            let input_ctx = derive_plan_ctx(self.plan_ctx, &input_parsing);
-            let logical_expr = self
-                .pending_collapse_rewriter
-                .rewrite_expr(*parse_value_expression_ctx(&input_ctx, &expr)?);
-            return Ok(self.push_dynamic_hidden(self.star_scope.is_pure_star(), logical_expr, "__order_post_"));
-        };
-
-        let mut needs_post = false;
-        scan_order_expr_needs_post(
-            &expr,
-            self.plan_ctx,
-            self.fixed_schema.as_ref(),
-            columns,
-            self.table_aliases,
-            &mut needs_post,
-        )?;
-        if needs_post {
-            let rewritten = rewrite_scan_order_expr_for_post(
-                &expr,
-                self.fixed_schema.as_ref(),
-                columns,
-                self.table_aliases,
-                self.order_agg_hidden,
-                &mut self.select_hidden,
-                &mut self.post_aliases,
-            )?;
-            let rewritten = if self.slot_names.is_some() {
-                map_order_expr_columns(&rewritten, &mut |path| Ok(self.map_output_path(path.clone())))?
-            } else {
-                rewritten
-            };
-            let post_parsing = parsing_with_aliases(self.plan_ctx, self.post_aliases.clone());
-            let post_ctx = derive_plan_ctx(self.plan_ctx, &post_parsing);
-            let logical_expr = *parse_value_expression_ctx(&post_ctx, &rewritten)?;
-            let deduplicate = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
-            Ok(push_hidden_expr(
-                &mut self.post_hidden,
-                logical_expr,
-                columns,
-                self.order_agg_hidden,
-                "__order_post_",
-                deduplicate,
-            ))
-        } else {
-            let input_parsing = parsing_with_aliases(self.plan_ctx, std::collections::HashSet::new());
-            let input_ctx = derive_plan_ctx(self.plan_ctx, &input_parsing);
-            let logical_expr = *parse_value_expression_ctx(&input_ctx, &expr)?;
-            let index = self
-                .column_index
-                .as_ref()
-                .expect("column_index built whenever output_columns is Some");
-            let deterministic = logical_expr.is_deterministic(&self.plan_ctx.parsing.registry);
-            if deterministic {
-                if let Some(existing) =
-                    order_by::resolve_expression_with_index(columns, index, &logical_expr, self.slot_names)
-                {
-                    return Ok(existing);
-                }
-            }
-            Ok(push_hidden_expr(
-                &mut self.select_hidden,
-                logical_expr,
-                columns,
-                self.order_agg_hidden,
-                "__order_",
-                deterministic,
-            ))
-        }
-    }
-
-    /// Flatten multi-segment / indexed sort keys (`obj.b`, `arr[0]`) into a hidden single-segment
-    /// column so `BatchOrderByOperator`, `MorselTopNStream`, and external sort spill handle them
-    /// natively.
-    fn flatten_sort_path(&mut self, sort_path: PathExpr) -> PathExpr {
+    /// Paths and array elements (`obj.b`, `arr[0]`) become a hidden column, because the columnar
+    /// sort, the parallel top-N and the sort spill read whole columns.
+    fn flatten(&mut self, path: PathExpr) -> PathExpr {
         if matches!(
-            sort_path.path_segments.as_slice(),
+            path.path_segments.as_slice(),
             [PathSegment::AttrName(_) | PathSegment::Hidden(_)]
         ) {
-            return sort_path;
+            return path;
         }
-        let is_table_qualified = matches!(
-            sort_path.path_segments.first(),
-            Some(PathSegment::AttrName(alias)) if self.table_aliases.contains(alias)
-        );
-        let in_select = (!self.post_scope_only && self.star_scope.is_pure_star())
-            || (!self.post_scope_only && self.output_columns.is_none() && is_table_qualified);
-        if let Some(cols) = self.output_columns {
-            let target = if in_select {
-                &mut self.select_hidden
-            } else {
-                &mut self.post_hidden
-            };
-            push_hidden_expr(
-                target,
-                types::Expression::Variable(sort_path),
-                cols,
-                self.order_agg_hidden,
-                "__order_path_",
-                true,
-            )
-        } else {
-            self.push_dynamic_hidden(in_select, types::Expression::Variable(sort_path), "__order_path_")
+        self.hide(Stage::Projected, types::Expression::Variable(path))
+    }
+
+    fn bind(&mut self, expr: ast::Expression, scope: SortScope) -> ParseResult<PathExpr> {
+        match expr {
+            ast::Expression::Value(ast::Value::Integral(position)) => self.bind_position(position, scope),
+            ast::Expression::Value(ast::Value::Float(position)) => Err(ParseError::float_order_position(position)),
+            expr => match scope {
+                SortScope::Input => self.bind_beside_input(expr),
+                SortScope::Distinct | SortScope::Output => {
+                    let key = match self.bind_projected(expr, scope, true)? {
+                        ast::Expression::Column(path) => SortKey::Column(path),
+                        expr => SortKey::Expression(Bound(expr)),
+                    };
+                    self.sort_column(key)
+                }
+            },
         }
     }
 
-    fn resolve_term(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
-        let sort_path = match expr {
-            ast::Expression::Value(ast::Value::Integral(pos)) => self.resolve_positional_term(pos)?,
-            ast::Expression::Value(ast::Value::Float(f)) => {
-                return Err(ParseError::InvalidOrderBy(format!(
-                    "ORDER BY position must be an integer, got {f}"
-                )));
+    fn bind_position(&mut self, position: i64, scope: SortScope) -> ParseResult<PathExpr> {
+        let projection = match self.list {
+            SelectList::Static(projection) if !projection.columns().is_empty() => projection,
+            _ => {
+                return Err(ParseError::InvalidOrderBy(
+                    "ORDER BY position cannot be used with SELECT * or heterogeneous set operations".into(),
+                ));
             }
-            ast::Expression::Column(key) => self.resolve_column_term(key)?,
-            other if self.post_scope_only => self.resolve_post_scope_expr(other)?,
-            other => self.resolve_scan_expr(other)?,
         };
-        Ok(self.flatten_sort_path(sort_path))
+        let id = projection.at(position)?;
+        if projection.is_held(id) || scope != SortScope::Input {
+            return Ok(name_path(projection.slot(id)));
+        }
+        // A later column of the same name has taken its place in the rows.
+        let source = parse_value_expression_ctx(self.plan_ctx, &projection.column(id).source)?;
+        Ok(self.hide(Stage::Select, *source))
     }
 
-    fn attach_hidden_projections(
-        self,
-        mut root: types::Node,
-        column_names: &[PathExpr],
-        need_strip_visible: &mut bool,
-    ) -> (types::Node, Vec<String>) {
-        let is_dynamic_output = self.output_columns.is_none();
-        let select_hidden_names: Vec<String> = self.select_hidden.iter().map(|(_, n)| n.clone()).collect();
-        if !self.select_hidden.is_empty() {
-            let types::Node::Map(named_list, _) = &mut root else {
-                unreachable!("a SELECT list without aggregates or DISTINCT is the plan's top Map");
-            };
-            named_list.extend(self.select_hidden.into_iter().map(|(expr, name)| {
-                if is_dynamic_output {
-                    types::Named::Hidden(expr, name)
-                } else {
-                    types::Named::Expression(expr, Some(name))
-                }
-            }));
-            *need_strip_visible = true;
+    /// `expr` over projected rows, where they are all that is left. `is_whole` says that `expr` is
+    /// the whole sort key: such a name is an output column before it is anything else.
+    fn bind_projected(
+        &mut self,
+        expr: ast::Expression,
+        scope: SortScope,
+        is_whole: bool,
+    ) -> ParseResult<ast::Expression> {
+        if matches!(expr, ast::Expression::Value(_)) {
+            return Ok(expr);
         }
-        if !self.post_hidden.is_empty() {
-            let mut map_items = match visible_projection(self.slot_names, self.output_columns) {
-                Some(mut items) => {
-                    for name in self.order_agg_hidden.iter().chain(select_hidden_names.iter()) {
-                        let path = PathExpr::new(vec![PathSegment::AttrName(name.clone())]);
-                        if column_names.contains(&path) {
-                            items.push(types::Named::Expression(
-                                types::Expression::Variable(path),
-                                Some(name.clone()),
-                            ));
-                        }
-                    }
-                    items
-                }
-                None => vec![types::Named::Star],
+        if scope == SortScope::Distinct && !(is_whole && self.is_output_name(&expr)) {
+            // An item can be sorted by even if its columns are not returned.
+            let returned = match self.list {
+                SelectList::Static(projection) => Some(projection),
+                SelectList::Dynamic(stars) => Some(&stars.after_star),
+                SelectList::Unknown => None,
             };
-            map_items.extend(self.post_hidden.into_iter().map(|(expr, name)| {
-                if is_dynamic_output {
-                    types::Named::Hidden(expr, name)
-                } else {
-                    types::Named::Expression(expr, Some(name))
+            if let Some(returned) = returned.filter(|_| expr_is_deterministic(&expr, &self.plan_ctx.parsing.registry)) {
+                if let Some(id) = returned.holding(&expr, self.tables) {
+                    return Ok(column(returned.slot(id)));
                 }
-            }));
-            root = types::Node::Map(map_items, Box::new(root));
-            *need_strip_visible = true;
+            }
         }
-        (root, self.dynamic_hidden_names)
+        let path = match expr {
+            ast::Expression::Column(path) => path,
+            expr => return expr.try_map_children(|child| self.bind_projected(child, scope, false)),
+        };
+        let bound = match self.list {
+            SelectList::Static(projection) => match projection.read_projected(&path, self.tables) {
+                Some(bound) => bound,
+                None if scope == SortScope::Distinct => return Err(ParseError::OrderByNotInDistinct(display(&path))),
+                None => {
+                    check_not_correlated(self.plan_ctx, &path)?;
+                    return Err(ParseError::OrderByNotInOutput(display(&path)));
+                }
+            },
+            SelectList::Dynamic(stars) => self.read_distinct_star(stars, path)?,
+            SelectList::Unknown => {
+                check_not_correlated(self.plan_ctx, &path)?;
+                if is_whole && self.pending_collapses.matches_path(&path) {
+                    let expr = self.pending_collapses.rewrite_expr(types::Expression::Variable(path));
+                    self.hide(Stage::Projected, expr)
+                } else {
+                    path
+                }
+            }
+        };
+        Ok(ast::Expression::Column(bound))
     }
-}
 
-/// Build the projection preserving visible output columns (either distinct set-op physical slots
-/// or deduplicated `order_by::visible` columns), returning `None` for dynamic (`*`) schemas.
-fn visible_projection(
-    slot_names: Option<&[String]>,
-    output_columns: Option<&[order_by::OutputColumn]>,
-) -> Option<Vec<types::Named>> {
-    if let Some(slots) = slot_names {
-        Some(
-            slots
-                .iter()
-                .map(|name| {
-                    types::Named::Expression(
-                        types::Expression::Variable(PathExpr::new(vec![PathSegment::AttrName(name.clone())])),
-                        Some(name.clone()),
-                    )
-                })
-                .collect(),
-        )
-    } else {
-        output_columns.map(order_by::visible)
+    fn is_output_name(&self, expr: &ast::Expression) -> bool {
+        let projection = match self.list {
+            SelectList::Static(projection) => projection,
+            SelectList::Dynamic(stars) => &stars.after_star,
+            SelectList::Unknown => return false,
+        };
+        matches!(expr, ast::Expression::Column(path)
+            if single_name(path).is_some_and(|name| projection.named(name).is_some()))
+    }
+
+    /// `path` on the rows that `SELECT DISTINCT *` or `SELECT DISTINCT t.*` returns.
+    fn read_distinct_star(&self, stars: &StarList, path: PathExpr) -> ParseResult<PathExpr> {
+        check_not_correlated(self.plan_ctx, &path)?;
+        if !self.tables.is_qualified(&path) {
+            validate_input_column(self.plan_ctx, &path)?;
+            return Ok(path);
+        }
+        let is_expanded =
+            matches!(path.path_segments.first(), Some(PathSegment::AttrName(table)) if stars.expanded.contains(table));
+        if stars.star || is_expanded {
+            return Ok(PathExpr::new(path.path_segments[1..].to_vec()));
+        }
+        let written = stars.written.read(&path, self.tables);
+        written.ok_or_else(|| ParseError::OrderByNotInDistinct(display(&path)))
+    }
+
+    /// `expr` where both input rows and projected rows are in scope.
+    fn bind_beside_input(&mut self, expr: ast::Expression) -> ParseResult<PathExpr> {
+        match self.list {
+            SelectList::Static(projection) => self.bind_beside_projection(projection, expr),
+            SelectList::Dynamic(stars) => self.bind_beside_stars(stars, expr),
+            SelectList::Unknown => unreachable!("a SELECT list is written"),
+        }
+    }
+
+    fn bind_beside_projection(&mut self, projection: &Projection, expr: ast::Expression) -> ParseResult<PathExpr> {
+        if let ast::Expression::Column(path) = &expr {
+            if let Some(path) = projection.read(path, self.tables) {
+                return Ok(self.flatten(path));
+            }
+        }
+        let mut sources = Vec::new();
+        map_columns(expr.clone(), &mut |path| {
+            let schema = self.fixed_schema.as_ref();
+            sources.push(SortSource::of(&path, self.plan_ctx, schema, projection, self.tables)?);
+            Ok(ast::Expression::Column(path))
+        })?;
+        let needs_output = |source: &SortSource| matches!(source, SortSource::Output | SortSource::InputIfPresent);
+        if !sources.iter().any(needs_output) {
+            // The key can be computed beside the SELECT list, unless it is an item already.
+            let lowered = *parse_value_expression_ctx(&self.plan_ctx.over(NameScope::Input), &expr)?;
+            if expr_is_deterministic(&expr, &self.plan_ctx.parsing.registry) {
+                if let Some(id) = projection.holding(&expr, self.tables) {
+                    return Ok(name_path(projection.slot(id)));
+                }
+            }
+            return Ok(self.hide(Stage::Select, lowered));
+        }
+        let mut sources = sources.into_iter();
+        let bound = map_columns(expr, &mut |path| {
+            let output = |path: &PathExpr| {
+                let root = self
+                    .tables
+                    .unqualified_root(path)
+                    .and_then(|root| projection.named(root));
+                with_root(path, projection.slot(root.expect("an output column")))
+            };
+            Ok(match sources.next().expect("one source per column") {
+                SortSource::Input => ast::Expression::Column(self.hide_input(&path)),
+                SortSource::Unchanged | SortSource::Output => ast::Expression::Column(output(&path)),
+                SortSource::InputIfPresent => {
+                    let output = output(&path);
+                    input_first(&path, output, &mut |path| self.hide_input(path))
+                }
+            })
+        })?;
+        self.hide_bound(&bound)
+    }
+
+    fn bind_beside_stars(&mut self, stars: &StarList, expr: ast::Expression) -> ParseResult<PathExpr> {
+        let path = match expr {
+            ast::Expression::Column(path) => path,
+            expr if stars.pure => {
+                // Every column of the rows is one of the input.
+                let expr = *parse_value_expression_ctx(&self.plan_ctx.over(NameScope::Input), &expr)?;
+                return Ok(self.hide(Stage::Select, expr));
+            }
+            expr => {
+                let expr = self.bind_star_columns(stars, expr, false)?;
+                return self.hide_bound(&expr);
+            }
+        };
+        let is_qualified = self.tables.is_qualified(&path);
+        if !stars.star {
+            check_not_correlated(self.plan_ctx, &path)?;
+            if is_qualified {
+                return Ok(self.hide_input(&path));
+            }
+        }
+        let reads_rows = if stars.star {
+            stars.pure || is_qualified || single_name(&path).is_some()
+        } else {
+            false
+        };
+        if !reads_rows {
+            let expr = self.bind_star_columns(stars, ast::Expression::Column(path), true)?;
+            return self.hide_bound(&expr);
+        }
+        validate_input_column(self.plan_ctx, &path)?;
+        if single_name(&path).is_some() {
+            return Ok(path);
+        }
+        // `*` returns the input's fields, so the path means the same on either row. A table's
+        // name is gone above the projection.
+        let stage = if stars.pure || is_qualified {
+            Stage::Select
+        } else {
+            Stage::Projected
+        };
+        Ok(self.hide(stage, types::Expression::Variable(path)))
+    }
+
+    /// Bind the columns of `expr` above a `SELECT` list with a star: input first, output second.
+    /// `is_whole` says that `expr` is the whole sort key, whose name is an output column first.
+    fn bind_star_columns(
+        &mut self,
+        stars: &StarList,
+        expr: ast::Expression,
+        is_whole: bool,
+    ) -> ParseResult<ast::Expression> {
+        map_columns(expr, &mut |path| {
+            check_not_correlated(self.plan_ctx, &path)?;
+            if self.tables.is_qualified(&path) {
+                return Ok(ast::Expression::Column(self.hide_input(&path)));
+            }
+            validate_input_column(self.plan_ctx, &path)?;
+            let Some(name) = single_name(&path).filter(|_| is_whole) else {
+                return Ok(input_first(&path, path.clone(), &mut |path| self.hide_input(path)));
+            };
+            // Some tables are returned and others are not, so a name that no output column has
+            // can only be ambiguous. Or the list writes the column itself.
+            let is_output =
+                (!stars.star && !stars.expanded.is_empty() && stars.expanded.len() < self.tables.tables.len())
+                    || stars.written.named(name).is_some();
+            if is_output {
+                return Ok(ast::Expression::Column(path));
+            }
+            let input = self.hide_input(&path);
+            Ok(ast::Expression::CaseWhenExpression(ast::CaseWhenExpression {
+                operand: None,
+                branches: vec![(
+                    ast::Expression::IsNotMissing(Box::new(ast::Expression::Column(path.clone()))),
+                    ast::Expression::Column(path),
+                )],
+                else_expr: Some(Box::new(ast::Expression::Column(input))),
+            }))
+        })
     }
 }
 
 pub(super) fn apply_order_offset_limit(
     plan_ctx: &PlanCtx<'_>,
     mut root: types::Node,
-    output_columns: Option<&[order_by::OutputColumn]>,
+    list: &SelectList,
     clauses: PostSelectClauses<'_>,
+    names: &mut PrivateNames,
 ) -> ParseResult<types::Node> {
     if clauses.distinct {
         root = types::Node::Distinct(Box::new(root));
     }
 
-    let mut need_strip_visible = !clauses.order_agg_hidden.is_empty();
-    let mut dynamic_hidden_names: Vec<String> = Vec::new();
-
-    if let Some(order_by_expr) = clauses.order_by {
-        let mut post_aliases = plan_ctx.parsing.query_aliases.clone();
-        for col in output_columns.unwrap_or(&[]) {
-            post_aliases.insert(col.name.clone());
-        }
-        for name in clauses.slot_names.unwrap_or(&[]) {
-            post_aliases.insert(name.clone());
-        }
-        for name in &clauses.order_agg_hidden {
-            post_aliases.insert(name.clone());
-        }
-        let post_scope_only = clauses.aggregate || clauses.distinct || clauses.post_only_scope;
-        let star_scope = if output_columns.is_none() && !clauses.aggregate && !clauses.post_only_scope {
-            DynamicStarScope::from_root(&root, clauses.table_aliases)
-        } else {
-            DynamicStarScope::None
-        };
-
-        let mut binder = OrderByBinder {
+    // The columns to drop at the end.
+    let mut hidden: Vec<String> = Vec::new();
+    if let Some(order_by) = clauses.order_by {
+        let mut binder = SortBinder {
             plan_ctx,
-            output_columns,
-            column_index: output_columns.map(order_by::ColumnIndex::new),
-            positional_names: &clauses.positional_names,
-            slot_names: clauses.slot_names,
-            order_agg_hidden: &clauses.order_agg_hidden,
-            table_aliases: clauses.table_aliases,
-            bare_table: clauses.bare_table,
+            list,
+            tables: clauses.tables,
             fixed_schema: fixed_schema_for_ctx(plan_ctx),
-            distinct: clauses.distinct,
-            aggregate: clauses.aggregate,
-            post_scope_only,
-            pending_collapse_rewriter: super::setop::PendingCollapseRewriter::from_rules(
-                clauses.pending_collapse_rules,
-            ),
-            star_scope,
-            select_hidden: Vec::new(),
-            post_hidden: Vec::new(),
-            post_aliases,
-            dynamic_hidden_names,
+            names,
+            pending_collapses: PendingCollapseRewriter::from_rules(clauses.pending_collapse_rules),
+            select_hidden: HiddenColumns::default(),
+            projected_hidden: HiddenColumns::default(),
         };
-
-        let mut column_names = Vec::with_capacity(order_by_expr.ordering_terms.len());
-        let mut orderings = Vec::with_capacity(order_by_expr.ordering_terms.len());
-        for ordering_term in order_by_expr.ordering_terms {
-            orderings.push(parse_ordering(ordering_term.ordering)?);
-            column_names.push(binder.resolve_term(ordering_term.expr)?);
+        let mut columns = Vec::new();
+        let mut orderings = Vec::new();
+        match order_by {
+            OrderBy::Bound { terms, carried } => {
+                hidden = carried;
+                for (key, ordering) in terms {
+                    orderings.push(parse_ordering(ordering)?);
+                    columns.push(binder.sort_column(key?)?);
+                }
+            }
+            OrderBy::Unbound(order_by, scope) => {
+                for term in order_by.ordering_terms {
+                    orderings.push(parse_ordering(term.ordering)?);
+                    columns.push(binder.bind(term.expr, scope)?);
+                }
+            }
         }
-
-        let (next_root, updated_hidden) =
-            binder.attach_hidden_projections(root, &column_names, &mut need_strip_visible);
-        dynamic_hidden_names = updated_hidden;
-        root = types::Node::OrderBy(column_names, orderings, Box::new(next_root));
+        let (select_hidden, projected_hidden) = (binder.select_hidden.0, binder.projected_hidden.0);
+        root = add_hidden_columns(root, list, &columns, &mut hidden, select_hidden, projected_hidden);
+        root = types::Node::OrderBy(columns, orderings, Box::new(root));
     }
 
-    if let Some(offset_expr) = clauses.offset {
-        if offset_expr.row_count > 0 {
-            root = types::Node::Offset(offset_expr.row_count, Box::new(root));
-        }
+    if let Some(offset) = clauses.offset.filter(|offset| offset.row_count > 0) {
+        root = types::Node::Offset(offset.row_count, Box::new(root));
     }
-
-    if let Some(limit_expr) = clauses.limit {
-        root = types::Node::Limit(limit_expr.row_count, Box::new(root));
+    if let Some(limit) = clauses.limit {
+        root = types::Node::Limit(limit.row_count, Box::new(root));
     }
 
     // Above LIMIT, so `LIMIT` over `ORDER BY` stays one top-N operator.
-    if need_strip_visible {
-        if let Some(visible_items) = visible_projection(clauses.slot_names, output_columns) {
-            root = types::Node::Map(visible_items, Box::new(root));
-        } else if !dynamic_hidden_names.is_empty() {
-            root = types::Node::Map(vec![types::Named::DropHidden(dynamic_hidden_names)], Box::new(root));
-        }
+    if !hidden.is_empty() {
+        let visible = match list {
+            SelectList::Static(projection) => projection.visible(),
+            SelectList::Dynamic(_) | SelectList::Unknown => vec![Named::DropHidden(hidden)],
+        };
+        root = types::Node::Map(visible, Box::new(root));
     }
     Ok(root)
+}
+
+/// Compute the hidden columns: those over input rows in the `SELECT` list, and the others in a
+/// projection above it. Adds their names to `hidden`, which has those that `root` carries already.
+fn add_hidden_columns(
+    mut root: types::Node,
+    list: &SelectList,
+    sort_columns: &[PathExpr],
+    hidden: &mut Vec<String>,
+    in_select: Vec<(types::Expression, String)>,
+    above: Vec<(types::Expression, String)>,
+) -> types::Node {
+    let named = |(expr, name): (types::Expression, String)| match list {
+        SelectList::Static(_) => Named::Expression(expr, Some(name)),
+        SelectList::Dynamic(_) | SelectList::Unknown => Named::Hidden(expr, name),
+    };
+    if !in_select.is_empty() {
+        hidden.extend(in_select.iter().map(|(_, name)| name.clone()));
+        let types::Node::Map(items, _) = &mut root else {
+            unreachable!("a SELECT list without a grouping or DISTINCT is the plan's top Map");
+        };
+        items.extend(in_select.into_iter().map(named));
+    }
+    if !above.is_empty() {
+        let mut items = match list {
+            SelectList::Static(projection) => {
+                // What `above` alone reads ends here.
+                let is_sorted = |name: &&String| sort_columns.contains(&name_path(name));
+                let mut items = projection.visible();
+                items.extend(hidden.iter().filter(is_sorted).map(|name| pass_through(name)));
+                items
+            }
+            SelectList::Dynamic(_) | SelectList::Unknown => vec![Named::Star],
+        };
+        hidden.extend(above.iter().map(|(_, name)| name.clone()));
+        items.extend(above.into_iter().map(named));
+        root = types::Node::Map(items, Box::new(root));
+    }
+    root
 }

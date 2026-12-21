@@ -200,7 +200,7 @@ impl DistinctNumState {
             return Some(Ok(SumState::Empty));
         }
         let workers = threads.max(1);
-        let partitions = (workers * 4).max(8);
+        let partitions = workers.saturating_mul(4).max(8);
         let non_empty_ref = &non_empty;
         let scattered: Vec<Vec<Vec<i64>>> = std::thread::scope(|scope| {
             let n = non_empty_ref.len();

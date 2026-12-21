@@ -229,6 +229,10 @@ pub(crate) struct BatchHashJoinOperator {
     check_absent_key_errors: bool,
     right_key_fields: Vec<PathExpr>,
     resolved_right_keys: Vec<Option<ResolvedColumn>>,
+    /// Lazily cached non-absent value summaries (type masks + integer bounds) for
+    /// `self.table.columns`, populated only when `check_absent_key_errors` actually encounters a
+    /// `NULL`/`MISSING` equi-key.
+    right_value_summaries: Option<Vec<crate::execution::batch::value_type_mask::ValueSummary>>,
     /// Captured execution plan of the drained build-side stream for `EXPLAIN --analyze`.
     right_plan: Option<CapturedPlan>,
 }
@@ -306,6 +310,7 @@ impl BatchHashJoinOperator {
             check_absent_key_errors: false,
             right_key_fields: Vec::new(),
             resolved_right_keys: Vec::new(),
+            right_value_summaries: None,
             right_plan: None,
         }
     }
@@ -480,7 +485,7 @@ impl BatchHashJoinOperator {
     }
 
     #[inline]
-    fn right_row_seq(&self, right_row: u32) -> Option<u32> {
+    pub(super) fn right_row_seq(&self, right_row: u32) -> Option<u32> {
         let col = self.grace_right_table_col?;
         match self.table.columns[col].extract_value(right_row as usize) {
             Value::Int(v) => Some(v as u32),
@@ -803,12 +808,43 @@ impl BatchHashJoinOperator {
         first
     }
 
+    /// Returns `true` when `self.residual` is guaranteed not to raise a runtime error on any
+    /// `(left_batch, self.table)` row pair, given the actual non-absent value domains present
+    /// in both inputs. Allows keeping the fast `O(|L|)` hash-probe path even when join keys
+    /// contain `NULL`/`MISSING` values, without weakening `UNKNOWN AND err` when incompatible
+    /// types, integer overflows, or fallible expressions are actually present.
+    pub(super) fn residual_error_free_for_batch(&mut self, left_batch: &ColumnBatch) -> bool {
+        let Some(residual) = self.residual.as_ref() else {
+            return true;
+        };
+        let table = &self.table;
+        let right_summaries = self
+            .right_value_summaries
+            .get_or_insert_with(|| table.columns.iter().map(|c| c.present_value_summary()).collect());
+        let left_summaries: Vec<_> = left_batch
+            .columns
+            .iter()
+            .map(|c| c.present_value_summary(left_batch.len))
+            .collect();
+        let col_summaries =
+            build_residual_value_summaries(&left_summaries, right_summaries, &self.plan.residual_right_specs);
+        formula_error_free_for_columns(
+            residual,
+            &self.plan.residual_names,
+            &self.plan.residual_scopes,
+            &col_summaries,
+            &self.variables,
+            &self.registry,
+        )
+    }
+
     /// Probe one input batch with a residual predicate, preserving exact row-by-row error
     /// order and LEFT JOIN unmatched fallback when all candidates fail the residual.
     fn probe_batch_with_residual(&mut self, mut left_batch: ColumnBatch) -> StreamResult<Option<ColumnBatch>> {
         if self.check_absent_key_errors
             && self.table.rows > 0
             && (self.table.has_absent_keys() || self.batch_has_any_absent_key(&left_batch))
+            && !self.residual_error_free_for_batch(&left_batch)
         {
             return self.probe_batch_with_residual_absent(left_batch);
         }
@@ -1187,15 +1223,16 @@ impl BatchHashJoinOperator {
     /// bounded chunks for Grace Hash Join, recording the earliest failing `(left_seq, right_seq)`
     /// into `error_state` without emitting any rows.
     pub(super) fn check_grace_absent_batch_errors(
-        &self,
+        &mut self,
         left_batch: &ColumnBatch,
         left_seq_col: usize,
         error_state: &mut GraceErrorState,
     ) {
         const CHUNK: usize = 256;
-        let Some(residual) = self.residual.as_ref() else {
+        if self.residual.is_none() || self.residual_error_free_for_batch(left_batch) {
             return;
-        };
+        }
+        let residual = self.residual.as_ref().expect("checked above");
         let TypedColumn::Int64 { data: lseq_data, .. } = &left_batch.columns[left_seq_col] else {
             unreachable!("grace left sequence column is always Int64");
         };
@@ -1218,7 +1255,7 @@ impl BatchHashJoinOperator {
             for r in 0..self.table.rows as u32 {
                 let rseq = self.right_row_seq(r).unwrap_or(r);
                 if error_state.exceeds_cutoff_at(left_seq, rseq) {
-                    continue;
+                    break;
                 }
                 if !self.equi_keys_not_false(left_batch, row, r as usize) {
                     continue;
@@ -1258,6 +1295,63 @@ impl BatchHashJoinOperator {
             }
         }
     }
+}
+
+/// Combine left-batch column summaries and right-table column summaries into the residual
+/// evaluation schema order (`left` columns followed by `residual_right_specs`, unioning any
+/// `left_bare_fallback`).
+pub(super) fn build_residual_value_summaries(
+    left_summaries: &[crate::execution::batch::value_type_mask::ValueSummary],
+    right_summaries: &[crate::execution::batch::value_type_mask::ValueSummary],
+    residual_right_specs: &[RightOutputCol],
+) -> Vec<crate::execution::batch::value_type_mask::ValueSummary> {
+    let mut out = Vec::with_capacity(left_summaries.len() + residual_right_specs.len());
+    out.extend_from_slice(left_summaries);
+    for spec in residual_right_specs {
+        let mut summary = right_summaries[spec.right_col];
+        if let Some(lcol) = spec.left_bare_fallback {
+            summary = summary.union(left_summaries[lcol]);
+        }
+        out.push(summary);
+    }
+    out
+}
+
+/// Sound check that `formula` cannot raise a runtime evaluation error on any row whose column
+/// values fall within the non-absent domains listed in `col_summaries`.
+pub(super) fn formula_error_free_for_columns(
+    formula: &Formula,
+    names: &[String],
+    scopes: &[ColumnScope],
+    col_summaries: &[crate::execution::batch::value_type_mask::ValueSummary],
+    variables: &Variables,
+    registry: &FunctionRegistry,
+) -> bool {
+    use crate::execution::batch::value_type_mask::ValueSummary;
+    use crate::execution::types::formula_error_free_with_summaries;
+    use crate::syntax::ast::PathSegment;
+
+    formula_error_free_with_summaries(
+        formula,
+        registry,
+        &|path| match resolve_column_path_detail(names, scopes, path) {
+            Some(rc) if rc.is_direct(path) => Some(col_summaries[rc.index]),
+            Some(_) => None,
+            None => match path.path_segments.first() {
+                Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) => {
+                    if variables.contains_key(name) {
+                        let val = crate::common::types::get_value_by_path_expr_full(
+                            path, 0, variables, None, None, None, None,
+                        );
+                        Some(ValueSummary::of_value(&val))
+                    } else {
+                        Some(ValueSummary::EMPTY)
+                    }
+                }
+                _ => None,
+            },
+        },
+    )
 }
 
 impl BatchStream for BatchHashJoinOperator {

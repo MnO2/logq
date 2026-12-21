@@ -118,7 +118,7 @@ logq explain 'select count(*) from it' --table it:jsonl=data.jsonl.zst --threads
 
 ## User-Defined Regex Formats
 
-Use `regex` for custom line-oriented logs. Supply a TOML file with a Rust regex containing named capture groups (`types` accepts `int`, `float`, and `datetime:<chrono format>`; untyped captures are strings). See [examples/formats/nginx-combined.toml](examples/formats/nginx-combined.toml):
+Use `regex` for custom line-oriented logs. Supply a TOML file with a Rust regex containing named capture groups (`types` accepts `int`, `float`, and `datetime:<chrono format>`, where offset-less formats default to UTC; untyped captures are strings). See [examples/formats/nginx-combined.toml](examples/formats/nginx-combined.toml):
 
 ```bash
 logq query 'select path, status, body_bytes_sent from it where status >= 500' \

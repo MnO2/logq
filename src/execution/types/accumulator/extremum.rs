@@ -6,6 +6,8 @@ use ordered_float::OrderedFloat;
 
 /// Comparable value families of `value_less_than` (matching `ValueFamily` in
 /// `lean/Logq/Value.lean`, extended with `DateTime` and non-comparable `Other`).
+const FAMILY_COUNT: usize = 7;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValueFamily {
     Number = 0,
@@ -13,6 +15,8 @@ pub(crate) enum ValueFamily {
     Boolean = 2,
     DateTime = 3,
     Other = 4,
+    Host = 5,
+    HttpRequest = 6,
 }
 
 impl ValueFamily {
@@ -23,6 +27,8 @@ impl ValueFamily {
             Value::String(_) => Self::String,
             Value::Boolean(_) => Self::Boolean,
             Value::DateTime(_) => Self::DateTime,
+            Value::Host(_) => Self::Host,
+            Value::HttpRequest(_) => Self::HttpRequest,
             _ => Self::Other,
         }
     }
@@ -40,6 +46,8 @@ impl ValueFamily {
             2 => Ok(Self::Boolean),
             3 => Ok(Self::DateTime),
             4 => Ok(Self::Other),
+            5 => Ok(Self::Host),
+            6 => Ok(Self::HttpRequest),
             _ => Err(crate::execution::spill::corrupt("ValueFamily tag")),
         }
     }
@@ -48,7 +56,7 @@ impl ValueFamily {
 #[derive(Debug, Clone)]
 pub(crate) struct FamilyExtremum {
     first: ValueFamily,
-    slots: [Option<Value>; 5],
+    slots: [Option<Value>; FAMILY_COUNT],
 }
 
 /// Family-partitioned partial state for parallel `MIN` / `MAX`
@@ -112,7 +120,7 @@ impl ExtremumState {
                     }
                 } else {
                     let prev = std::mem::replace(cur, Value::Missing);
-                    let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                    let mut slots: [Option<Value>; FAMILY_COUNT] = std::array::from_fn(|_| None);
                     slots[cur_fam.idx()] = Some(prev);
                     slots[val_fam.idx()] = Some(val.clone());
                     *self = Self::Multi(Box::new(FamilyExtremum { first: cur_fam, slots }));
@@ -169,7 +177,7 @@ impl ExtremumState {
                         }
                     } else {
                         let prev = std::mem::replace(a, Value::Missing);
-                        let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                        let mut slots: [Option<Value>; FAMILY_COUNT] = std::array::from_fn(|_| None);
                         slots[fa.idx()] = Some(prev);
                         slots[fb.idx()] = Some(b);
                         *self = Self::Multi(Box::new(FamilyExtremum { first: fa, slots }));
@@ -263,7 +271,7 @@ impl ExtremumState {
             1 => Ok(Self::Single(reader.value()?)),
             2 => {
                 let first = ValueFamily::from_u8(reader.byte()?)?;
-                let mut slots: [Option<Value>; 5] = std::array::from_fn(|_| None);
+                let mut slots: [Option<Value>; FAMILY_COUNT] = std::array::from_fn(|_| None);
                 for slot in &mut slots {
                     match reader.byte()? {
                         0 => *slot = None,

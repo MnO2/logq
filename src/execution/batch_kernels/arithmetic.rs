@@ -357,7 +357,7 @@ pub(super) fn math_unary(
     }
 }
 
-/// 2-arg `round(value_col, scalar_decimals)` over `Int64` or `Float64` columns -> `Float64`.
+/// 2-arg `round(value_col, scalar_decimals)` over `Int64` -> `Int64` or `Float64` -> `Float64`.
 pub(super) fn round_2arg(
     operand: &Operand<'_>,
     decimals_op: &Operand<'_>,
@@ -368,8 +368,9 @@ pub(super) fn round_2arg(
     let (Operand::Column(column), Operand::Scalar(Value::Int(decimals_i64))) = (operand, decimals_op) else {
         return None;
     };
-    let (null, missing) = match column.as_ref() {
-        TypedColumn::Int64 { null, missing, .. } | TypedColumn::Float64 { null, missing, .. } => (null, missing),
+    let (is_int, null, missing) = match column.as_ref() {
+        TypedColumn::Int64 { null, missing, .. } => (true, null, missing),
+        TypedColumn::Float64 { null, missing, .. } => (false, null, missing),
         _ => return None,
     };
     let Ok(decimals) = i32::try_from(*decimals_i64) else {
@@ -379,33 +380,61 @@ pub(super) fn round_2arg(
         if let Some(row) = set_rows(&rows).next() {
             frontier.fail(row, ExpressionError::InvalidArguments);
         }
-        return Some(TypedColumn::Float64 {
-            data: PaddedVec::from_vec(vec![0.0; len]),
-            null: null.clone(),
-            missing: missing.clone(),
+        return Some(if is_int {
+            TypedColumn::Int64 {
+                data: PaddedVec::from_vec(vec![0; len]),
+                null: null.clone(),
+                missing: missing.clone(),
+            }
+        } else {
+            TypedColumn::Float64 {
+                data: PaddedVec::from_vec(vec![0.0; len]),
+                null: null.clone(),
+                missing: missing.clone(),
+            }
         });
     };
-    let mut out = Vec::with_capacity(len + 32);
     match column.as_ref() {
         TypedColumn::Int64 { data, .. } => {
-            out.extend(
-                data[..len]
-                    .iter()
-                    .map(|&v| crate::functions::arithmetic::round_f64_decimals(v as f64, decimals)),
-            );
+            if decimals >= 0 {
+                return Some(TypedColumn::Int64 {
+                    data: data.clone(),
+                    null: null.clone(),
+                    missing: missing.clone(),
+                });
+            }
+            let mut out = vec![0i64; len];
+            let mut rows = null.and(missing);
+            rows.and_inplace(active);
+            let rows = rows_before(&rows, frontier.limit());
+            for row in set_rows(&rows) {
+                match crate::functions::arithmetic::round_i64_decimals(data[row], decimals) {
+                    Ok(v) => out[row] = v,
+                    Err(err) => {
+                        frontier.fail(row, err);
+                        break;
+                    }
+                }
+            }
+            Some(TypedColumn::Int64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
         }
         TypedColumn::Float64 { data, .. } => {
+            let mut out = Vec::with_capacity(len + 32);
             out.extend(
                 data[..len]
                     .iter()
                     .map(|&v| crate::functions::arithmetic::round_f64_decimals(v, decimals)),
             );
+            Some(TypedColumn::Float64 {
+                data: PaddedVec::from_vec(out),
+                null: null.clone(),
+                missing: missing.clone(),
+            })
         }
         _ => unreachable!(),
     }
-    Some(TypedColumn::Float64 {
-        data: PaddedVec::from_vec(out),
-        null: null.clone(),
-        missing: missing.clone(),
-    })
 }

@@ -5,12 +5,8 @@
 //! demand-driven `LIMIT` / early-stop behavior intact.
 
 use super::*;
-use crate::common::types::DataSource;
-use crate::execution::batch::{BatchSchema, BatchStream, ColumnBatch, ColumnScope};
-use crate::execution::plan_trace::PlanChild;
-use crate::execution::stream::{Record, RecordStream};
-use std::io::Write;
-use std::path::Path;
+use crate::common::types::{DataSource, StdinSpool};
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 impl Node {
@@ -41,6 +37,18 @@ impl Node {
                 Expression::Subquery(sub) => sub.stdin_reads(),
                 Expression::Coalesce(exprs) => exprs.iter().map(expression).sum(),
                 Expression::NullIf(l, r) => expression(l) + expression(r),
+                Expression::SimpleCase {
+                    operand,
+                    branches,
+                    else_expr,
+                } => {
+                    expression(operand)
+                        + branches
+                            .iter()
+                            .map(|(w, t)| expression(w) + expression(t))
+                            .sum::<usize>()
+                        + else_expr.as_deref().map_or(0, expression)
+                }
             }
         }
         fn formula(f: &Formula) -> usize {
@@ -111,8 +119,8 @@ impl Node {
 
     /// Return a clone of this physical plan with every `DataSource::Stdin(format, table)` leaf
     /// rewritten to `DataSource::File(path, format, table)`.
-    pub(super) fn with_stdin_rewritten_to_file(&self, path: &Path) -> Node {
-        fn rewrite_named(n: &Named, path: &Path) -> Named {
+    pub(super) fn with_stdin_rewritten_to_spool(&self, path: &StdinSpool) -> Node {
+        fn rewrite_named(n: &Named, path: &StdinSpool) -> Named {
             match n {
                 Named::Expression(e, name) => Named::Expression(rewrite_expr(e, path), name.clone()),
                 Named::Hidden(e, name) => Named::Hidden(rewrite_expr(e, path), name.clone()),
@@ -123,7 +131,7 @@ impl Node {
                 | Named::CollapseSlots(_) => n.clone(),
             }
         }
-        fn rewrite_expr(e: &Expression, path: &Path) -> Expression {
+        fn rewrite_expr(e: &Expression, path: &StdinSpool) -> Expression {
             match e {
                 Expression::Constant(_) | Expression::Variable(_) => e.clone(),
                 Expression::Logic(f) => Expression::Logic(Box::new(rewrite_formula(f, path))),
@@ -138,16 +146,28 @@ impl Node {
                     otherwise.as_deref().map(|o| Box::new(rewrite_expr(o, path))),
                 ),
                 Expression::Cast(inner, ty) => Expression::Cast(Box::new(rewrite_expr(inner, path)), ty.clone()),
-                Expression::Subquery(sub) => Expression::Subquery(Box::new(sub.with_stdin_rewritten_to_file(path))),
+                Expression::Subquery(sub) => Expression::Subquery(Box::new(sub.with_stdin_rewritten_to_spool(path))),
                 Expression::Coalesce(exprs) => {
                     Expression::Coalesce(exprs.iter().map(|x| rewrite_expr(x, path)).collect())
                 }
                 Expression::NullIf(l, r) => {
                     Expression::NullIf(Box::new(rewrite_expr(l, path)), Box::new(rewrite_expr(r, path)))
                 }
+                Expression::SimpleCase {
+                    operand,
+                    branches,
+                    else_expr,
+                } => Expression::SimpleCase {
+                    operand: Box::new(rewrite_expr(operand, path)),
+                    branches: branches
+                        .iter()
+                        .map(|(w, t)| (rewrite_expr(w, path), rewrite_expr(t, path)))
+                        .collect(),
+                    else_expr: else_expr.as_deref().map(|o| Box::new(rewrite_expr(o, path))),
+                },
             }
         }
-        fn rewrite_formula(f: &Formula, path: &Path) -> Formula {
+        fn rewrite_formula(f: &Formula, path: &StdinSpool) -> Formula {
             match f {
                 Formula::Constant(b) => Formula::Constant(*b),
                 Formula::SlotGroupIs(gid) => Formula::SlotGroupIs(*gid),
@@ -188,13 +208,13 @@ impl Node {
                 ),
                 Formula::InSubquery(e, sub) => Formula::InSubquery(
                     Box::new(rewrite_expr(e, path)),
-                    Box::new(sub.with_stdin_rewritten_to_file(path)),
+                    Box::new(sub.with_stdin_rewritten_to_spool(path)),
                 ),
                 Formula::NotInSubquery(e, sub) => Formula::NotInSubquery(
                     Box::new(rewrite_expr(e, path)),
-                    Box::new(sub.with_stdin_rewritten_to_file(path)),
+                    Box::new(sub.with_stdin_rewritten_to_spool(path)),
                 ),
-                Formula::Exists(sub) => Formula::Exists(Box::new(sub.with_stdin_rewritten_to_file(path))),
+                Formula::Exists(sub) => Formula::Exists(Box::new(sub.with_stdin_rewritten_to_spool(path))),
                 Formula::InSet { expr, set, negated } => Formula::InSet {
                     expr: Box::new(rewrite_expr(expr, path)),
                     set: set.clone(),
@@ -213,7 +233,7 @@ impl Node {
                 },
             }
         }
-        fn rewrite_agg(a: &NamedAggregate, path: &Path) -> NamedAggregate {
+        fn rewrite_agg(a: &NamedAggregate, path: &StdinSpool) -> NamedAggregate {
             let aggregate = match &a.aggregate {
                 Aggregate::Avg(st, n) => Aggregate::Avg(st.clone(), rewrite_named(n, path)),
                 Aggregate::Count(st, n) => Aggregate::Count(st.clone(), rewrite_named(n, path)),
@@ -240,36 +260,36 @@ impl Node {
 
         match self {
             Node::DataSource(DataSource::Stdin(format, table), bindings) => Node::DataSource(
-                DataSource::File(path.to_path_buf(), format.clone(), table.clone()),
+                DataSource::SpooledStdin(path.clone(), format.clone(), table.clone()),
                 bindings.clone(),
             ),
             Node::DataSource(ds, bindings) => Node::DataSource(ds.clone(), bindings.clone()),
             Node::Filter(child, f) => Node::Filter(
-                Box::new(child.with_stdin_rewritten_to_file(path)),
+                Box::new(child.with_stdin_rewritten_to_spool(path)),
                 Box::new(rewrite_formula(f, path)),
             ),
             Node::Map(list, child) => Node::Map(
                 list.iter().map(|n| rewrite_named(n, path)).collect(),
-                Box::new(child.with_stdin_rewritten_to_file(path)),
+                Box::new(child.with_stdin_rewritten_to_spool(path)),
             ),
             Node::GroupBy(fields, aggs, child) => Node::GroupBy(
                 fields.clone(),
                 aggs.iter().map(|a| rewrite_agg(a, path)).collect(),
-                Box::new(child.with_stdin_rewritten_to_file(path)),
+                Box::new(child.with_stdin_rewritten_to_spool(path)),
             ),
-            Node::Limit(n, child) => Node::Limit(*n, Box::new(child.with_stdin_rewritten_to_file(path))),
-            Node::Offset(n, child) => Node::Offset(*n, Box::new(child.with_stdin_rewritten_to_file(path))),
+            Node::Limit(n, child) => Node::Limit(*n, Box::new(child.with_stdin_rewritten_to_spool(path))),
+            Node::Offset(n, child) => Node::Offset(*n, Box::new(child.with_stdin_rewritten_to_spool(path))),
             Node::OrderBy(cols, ords, child) => Node::OrderBy(
                 cols.clone(),
                 ords.clone(),
-                Box::new(child.with_stdin_rewritten_to_file(path)),
+                Box::new(child.with_stdin_rewritten_to_spool(path)),
             ),
-            Node::Distinct(child) => Node::Distinct(Box::new(child.with_stdin_rewritten_to_file(path))),
+            Node::Distinct(child) => Node::Distinct(Box::new(child.with_stdin_rewritten_to_spool(path))),
             Node::Alias(alias, preserve, allow_bare, child) => Node::Alias(
                 alias.clone(),
                 *preserve,
                 *allow_bare,
-                Box::new(child.with_stdin_rewritten_to_file(path)),
+                Box::new(child.with_stdin_rewritten_to_spool(path)),
             ),
             Node::Unnest {
                 path: unnest_path,
@@ -284,25 +304,25 @@ impl Node {
                 idx_name: idx_name.clone(),
                 left_outer: *left_outer,
                 condition: condition.as_deref().map(|c| Box::new(rewrite_formula(c, path))),
-                source: Box::new(source.with_stdin_rewritten_to_file(path)),
+                source: Box::new(source.with_stdin_rewritten_to_spool(path)),
             },
             Node::CrossJoin(l, r) => Node::CrossJoin(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
             ),
             Node::LeftJoin(l, r, on) => Node::LeftJoin(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 Box::new(rewrite_formula(on, path)),
             ),
             Node::RightJoin(l, r, on) => Node::RightJoin(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 Box::new(rewrite_formula(on, path)),
             ),
             Node::FullJoin(l, r, on) => Node::FullJoin(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 Box::new(rewrite_formula(on, path)),
             ),
             Node::HashJoin {
@@ -312,26 +332,26 @@ impl Node {
                 residual,
                 join_type,
             } => Node::HashJoin {
-                left: Box::new(left.with_stdin_rewritten_to_file(path)),
-                right: Box::new(right.with_stdin_rewritten_to_file(path)),
+                left: Box::new(left.with_stdin_rewritten_to_spool(path)),
+                right: Box::new(right.with_stdin_rewritten_to_spool(path)),
                 equi_keys: equi_keys.clone(),
                 residual: residual.as_deref().map(|f| Box::new(rewrite_formula(f, path))),
                 join_type: *join_type,
             },
             Node::Union(l, r, align) => Node::Union(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 align.clone(),
             ),
             Node::Intersect(l, r, all, align) => Node::Intersect(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 *all,
                 align.clone(),
             ),
             Node::Except(l, r, all, align) => Node::Except(
-                Box::new(l.with_stdin_rewritten_to_file(path)),
-                Box::new(r.with_stdin_rewritten_to_file(path)),
+                Box::new(l.with_stdin_rewritten_to_spool(path)),
+                Box::new(r.with_stdin_rewritten_to_spool(path)),
                 *all,
                 align.clone(),
             ),
@@ -340,120 +360,36 @@ impl Node {
 }
 
 /// Drain standard input verbatim (preserving gzip/zstd bytes so readers auto-decompress by magic
-/// bytes) into a `NamedTempFile` in `TMPDIR`. The file is unlinked automatically when the returned
-/// handle is dropped.
-pub(super) fn spool_stdin_to_tempfile() -> CreateStreamResult<tempfile::NamedTempFile> {
+/// bytes) into an anonymous temporary file (unlinked on Unix, `FILE_FLAG_DELETE_ON_CLOSE` on
+/// Windows). The OS reclaims the file automatically even if the process is terminated by a signal.
+pub(super) fn spool_stdin_to_tempfile() -> CreateStreamResult<StdinSpool> {
     let io_err = |e: std::io::Error| CreateStreamError::Io(format!("failed to spool stdin: {e}"));
-    let mut temp = tempfile::Builder::new()
-        .prefix("logq-stdin-")
-        .tempfile()
-        .map_err(io_err)?;
+    let temp = tempfile::tempfile().map_err(io_err)?;
+    let mut prefix = [0u8; 4];
+    let mut prefix_len = 0usize;
+    let mut total_len = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
     {
         let stdin = std::io::stdin();
         let mut reader = stdin.lock();
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, temp.as_file_mut());
-        std::io::copy(&mut reader, &mut writer).map_err(io_err)?;
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &temp);
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(io_err(e)),
+            };
+            if prefix_len < prefix.len() {
+                let take = (prefix.len() - prefix_len).min(n);
+                prefix[prefix_len..prefix_len + take].copy_from_slice(&buf[..take]);
+                prefix_len += take;
+            }
+            writer.write_all(&buf[..n]).map_err(io_err)?;
+            total_len = total_len.saturating_add(n as u64);
+        }
         writer.flush().map_err(io_err)?;
     }
-    Ok(temp)
-}
-
-/// Replace the internal temporary spool path with `"stdin"` in reader/IO errors so user-facing
-/// diagnostics still attribute errors to `stdin:<line>`.
-pub(super) fn sanitize_create_error(err: CreateStreamError, spool_path: &Path) -> CreateStreamError {
-    let needle = spool_path.display().to_string();
-    match err {
-        CreateStreamError::Io(msg) => CreateStreamError::Io(msg.replace(&needle, "stdin")),
-        CreateStreamError::Reader(msg) => CreateStreamError::Reader(msg.replace(&needle, "stdin")),
-        CreateStreamError::Stream(inner) => {
-            CreateStreamError::Stream(Box::new(sanitize_stream_error(*inner, spool_path)))
-        }
-        CreateStreamError::MemoryBudgetExceeded => CreateStreamError::MemoryBudgetExceeded,
-    }
-}
-
-pub(super) fn sanitize_stream_error(err: StreamError, spool_path: &Path) -> StreamError {
-    let needle = spool_path.display().to_string();
-    match err {
-        StreamError::Reader(msg) => StreamError::Reader(msg.replace(&needle, "stdin")),
-        StreamError::Get(inner) => StreamError::Get(sanitize_create_error(inner, spool_path)),
-        StreamError::General(msg) => StreamError::General(msg.replace(&needle, "stdin")),
-        other => other,
-    }
-}
-
-/// Transparent guard keeping the spooled `stdin` temp file alive until the inner `RecordStream`
-/// is dropped (`inner` is declared first so readers close before the file is unlinked).
-struct TempStdinRecordStream {
-    inner: Box<dyn RecordStream>,
-    spool: Arc<tempfile::NamedTempFile>,
-}
-
-impl RecordStream for TempStdinRecordStream {
-    fn next(&mut self) -> StreamResult<Option<Record>> {
-        self.inner
-            .next()
-            .map_err(|e| sanitize_stream_error(e, self.spool.path()))
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    fn describe(&self) -> String {
-        self.inner.describe()
-    }
-
-    fn plan_children(&self) -> Vec<PlanChild<'_>> {
-        self.inner.plan_children()
-    }
-}
-
-/// Transparent guard keeping the spooled `stdin` temp file alive until the inner `BatchStream`
-/// is dropped (`inner` is declared first so readers/workers close before the file is unlinked).
-struct TempStdinBatchStream {
-    inner: Box<dyn BatchStream>,
-    spool: Arc<tempfile::NamedTempFile>,
-}
-
-impl BatchStream for TempStdinBatchStream {
-    fn next_batch(&mut self) -> StreamResult<Option<ColumnBatch>> {
-        self.inner
-            .next_batch()
-            .map_err(|e| sanitize_stream_error(e, self.spool.path()))
-    }
-
-    fn schema(&self) -> &BatchSchema {
-        self.inner.schema()
-    }
-
-    fn scopes(&self) -> &[ColumnScope] {
-        self.inner.scopes()
-    }
-
-    fn close(&self) {
-        self.inner.close();
-    }
-
-    fn describe(&self) -> String {
-        self.inner.describe()
-    }
-
-    fn plan_children(&self) -> Vec<PlanChild<'_>> {
-        self.inner.plan_children()
-    }
-}
-
-impl ExecutionStream {
-    pub(super) fn with_stdin_spool(self, spool: Arc<tempfile::NamedTempFile>) -> Self {
-        match self {
-            ExecutionStream::Rows(inner) => ExecutionStream::Rows(Box::new(TempStdinRecordStream { inner, spool })),
-            ExecutionStream::Batches(inner) => {
-                ExecutionStream::Batches(Box::new(TempStdinBatchStream { inner, spool }))
-            }
-            ExecutionStream::StarLines(inner) => {
-                ExecutionStream::StarLines(Box::new(TempStdinBatchStream { inner, spool }))
-            }
-        }
-    }
+    let compressed = crate::execution::datasource::is_compressed_magic(&prefix[..prefix_len]);
+    Ok(StdinSpool::new(Arc::new(temp), total_len, compressed))
 }

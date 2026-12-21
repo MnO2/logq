@@ -7,6 +7,12 @@
 //! Consumers preserve exact chunk order, first-failing-row error precedence, demand-driven
 //! cancellation, and `--max-memory` accounting across streaming, aggregation, distinct, and
 //! top-N pipelines.
+//!
+//! **Stopping.** A pipe can stay open and silent for ever, so a scan that is over (an error, a
+//! `LIMIT`) must not wait for the framer's read to return. Around every read the framer leaves what
+//! it holds in its [`FramerLink`]: the sending end of the channel and the memory charge of the chunk
+//! it is cutting. Whoever stops the scan takes both, which ends the workers that wait for a chunk
+//! and gives the memory back, and leaves the thread to a read that nobody waits for.
 
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
@@ -17,15 +23,15 @@ use crate::execution::field_analysis::JsonProjection;
 use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
+use crate::execution::pipeline::progress::{Refused, Turn};
 use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
 /// Minimum memory budget required to enable parallel chunked streaming; tighter budgets
 /// fall back to single-thread streaming so the entire budget remains available to stateful
@@ -186,13 +192,24 @@ pub(crate) enum ChunkInput {
     /// planner lets a query read stdin only once (`StdinReadMoreThanOnce`), so nothing else
     /// consumes it.
     Stdin,
+    /// Anonymous spooled `stdin` handle shared across multiple scans.
+    SpooledStdin(crate::common::types::StdinSpool),
 }
 
 impl ChunkInput {
+    /// Whether a read can wait for another program: on a pipe or a terminal, not on a file.
+    fn waits_for_writer(&self) -> bool {
+        match self {
+            ChunkInput::Path(path) => std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()),
+            ChunkInput::Stdin => true,
+            ChunkInput::SpooledStdin(_) => false,
+        }
+    }
+
     pub(crate) fn label(&self) -> String {
         match self {
             ChunkInput::Path(path) => path.display().to_string(),
-            ChunkInput::Stdin => "stdin".to_string(),
+            ChunkInput::Stdin | ChunkInput::SpooledStdin(_) => "stdin".to_string(),
         }
     }
 }
@@ -216,8 +233,200 @@ pub(crate) struct StreamChunk {
     pub(crate) start_line: usize,
 }
 
-/// Shared worker receiver handle returned by [`spawn_chunked_feeder`].
-pub(crate) type ChunkReceiver = Arc<Mutex<mpsc::Receiver<(usize, StreamResult<StreamChunk>)>>>;
+type FramedItem = (usize, StreamResult<StreamChunk>);
+
+/// The workers' end of a framer: chunks in input order.
+#[derive(Clone)]
+pub(crate) struct ChunkFeed {
+    format: ChunkFormat,
+    receiver: Arc<Mutex<mpsc::Receiver<FramedItem>>>,
+    link: Arc<FramerLink>,
+}
+
+impl ChunkFeed {
+    /// The next chunk with its number, once `admit` lets that number in; `None` if there is none,
+    /// or none that is needed.
+    ///
+    /// The receiver stays locked until then. Chunks arrive in order, so one worker waits in `admit`
+    /// at most, and it is the one that is due next: the consumer wakes a single worker per morsel
+    /// that it takes, and no other can take that wake-up while the one that is due sleeps on.
+    pub(crate) fn next(&self, admit: impl FnOnce(usize) -> bool) -> Option<FramedItem> {
+        let receiver = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
+        let (id, chunk) = receiver.recv().ok()?;
+        admit(id).then_some((id, chunk))
+    }
+
+    pub(crate) fn open(&self, chunk: StreamChunk, cancelled: Arc<AtomicBool>) -> Box<dyn BatchStream> {
+        self.format.open_chunk(chunk, cancelled)
+    }
+
+    /// Cut no more chunks. The workers have received every chunk before one that failed, so nothing
+    /// that is still needed comes after it.
+    pub(crate) fn end_input(&self) {
+        self.link.stop();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn of_chunks(format: ChunkFormat, chunks: Vec<StreamChunk>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel(chunks.len());
+        for (id, chunk) in chunks.into_iter().enumerate() {
+            sender.send((id, Ok(chunk))).unwrap();
+        }
+        ChunkFeed {
+            format,
+            receiver: Arc::new(Mutex::new(receiver)),
+            link: Arc::new(FramerLink::new(sender, MemoryTracker::default())),
+        }
+    }
+}
+
+/// What the framer is doing, as far as somebody who stops it has to know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FramerPhase {
+    /// Cutting or sending a chunk. It looks at the phase again before it reads.
+    Framing,
+    /// Waiting for its input. What it holds is in the link.
+    Reading,
+    /// Told to stop, while it was reading or not. It ends as soon as it looks.
+    Stopped { in_read: bool },
+}
+
+/// Shared by the framer and the scan that it feeds, so that either can end first.
+pub(crate) struct FramerLink {
+    state: Mutex<FramerState>,
+    memory: MemoryTracker,
+}
+
+struct FramerState {
+    phase: FramerPhase,
+    /// Dropped when the framer ends or is stopped: the workers see the end of the channel.
+    sender: Option<mpsc::SyncSender<FramedItem>>,
+    /// The charge of the chunk that is being cut.
+    charge: Option<ChunkCharge>,
+}
+
+impl FramerLink {
+    fn new(sender: mpsc::SyncSender<FramedItem>, memory: MemoryTracker) -> Self {
+        FramerLink {
+            state: Mutex::new(FramerState {
+                phase: FramerPhase::Framing,
+                sender: Some(sender),
+                charge: None,
+            }),
+            memory,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FramerState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_stopped(&self) -> bool {
+        matches!(self.lock().phase, FramerPhase::Stopped { .. })
+    }
+
+    /// Run `read`, which may wait for the input for as long as it likes. `None` if the scan was
+    /// stopped before or meanwhile.
+    fn read<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
+        {
+            let mut state = self.lock();
+            if state.phase != FramerPhase::Framing {
+                return None;
+            }
+            state.phase = FramerPhase::Reading;
+        }
+        let result = read();
+        let mut state = self.lock();
+        if state.phase != FramerPhase::Reading {
+            return None;
+        }
+        state.phase = FramerPhase::Framing;
+        Some(result)
+    }
+
+    /// Begin a chunk that is charged as it grows.
+    fn begin_chunk(&self, charge: ChunkCharge) {
+        self.lock().charge = Some(charge);
+    }
+
+    /// Charge the chunk `bytes` in all, waiting for room if it has to; `false` if the scan was
+    /// stopped.
+    fn grow_chunk(&self, bytes: usize) -> bool {
+        // Not in the link while it waits: nobody else needs it, and `stop` ends the wait.
+        let Some(mut charge) = self.lock().charge.take() else {
+            return false;
+        };
+        let goes_on = charge.grow(bytes, || self.is_stopped());
+        if goes_on {
+            self.lock().charge = Some(charge);
+        }
+        goes_on
+    }
+
+    /// The charge of the finished chunk, which now goes with it.
+    fn finish_chunk(&self) -> Option<ChunkCharge> {
+        self.lock().charge.take()
+    }
+
+    /// Send an item, waiting for a place in the channel; `false` if nobody will receive it.
+    fn send(&self, id: usize, item: StreamResult<StreamChunk>) -> bool {
+        let sender = self.lock().sender.clone();
+        sender.is_some_and(|sender| sender.send((id, item)).is_ok())
+    }
+
+    /// The framer is at its end.
+    fn close(&self) {
+        let sender = self.lock().sender.take();
+        drop(sender);
+    }
+
+    /// Stop the framer without waiting for it. Returns whether it was waiting for its input, which
+    /// may never come. Workers that wait for a chunk see the end of the channel: at once in that
+    /// case, and when the framer has looked at the phase otherwise.
+    fn stop(&self) -> bool {
+        let (in_read, held) = {
+            let mut state = self.lock();
+            let in_read = match state.phase {
+                FramerPhase::Framing => false,
+                FramerPhase::Reading => true,
+                FramerPhase::Stopped { in_read } => return in_read,
+            };
+            state.phase = FramerPhase::Stopped { in_read };
+            let held = in_read.then(|| (state.sender.take(), state.charge.take()));
+            (in_read, held)
+        };
+        // Without the lock: a charge that is dropped wakes others.
+        drop(held);
+        self.memory.notify_waiters();
+        in_read
+    }
+}
+
+/// The framer thread, for whoever started the scan.
+pub(crate) struct Framer {
+    link: Arc<FramerLink>,
+    thread: JoinHandle<()>,
+    waits_for_writer: bool,
+}
+
+impl Framer {
+    pub(crate) fn stop(&self) {
+        self.link.stop();
+    }
+
+    /// End the framer. Call after the workers have ended: they are what a full channel waits for.
+    ///
+    /// Everything that it holds is back when this returns. The thread is over too, unless it waits
+    /// for another program to write: then it ends with the next byte, the end of the pipe or the
+    /// process, and touches nothing but its own buffer until then.
+    pub(crate) fn end(self) {
+        let in_read = self.link.stop();
+        if in_read && self.waits_for_writer {
+            return;
+        }
+        let _ = self.thread.join();
+    }
+}
 
 struct ChunkReader {
     cursor: io::Cursor<Vec<u8>>,
@@ -315,65 +524,84 @@ pub(crate) struct ChunkCharge {
 
 impl ChunkCharge {
     pub(crate) fn new(memory: &MemoryTracker, live: &Arc<AtomicUsize>) -> Self {
-        live.fetch_add(1, AtomicOrdering::Relaxed);
+        live.fetch_add(1, AtomicOrdering::SeqCst);
         Self {
             reservation: MemoryReservation::new(memory.clone()),
             live: live.clone(),
         }
     }
 
-    /// Charge `bytes` in all for the chunk being framed. While an earlier chunk is still queued
-    /// or scanned, reading ahead waits for room: what that chunk holds comes back. With none left
-    /// the workers wait for this very chunk, and the operators above them keep their state
-    /// meanwhile, so it passes with what it has been charged so far. It is in flight, not
-    /// retained, and a single thread charges nothing for the line or block it reads.
-    /// Returns `false` if the stream was cancelled.
-    fn grow(&mut self, bytes: usize, cancelled: &AtomicBool) -> bool {
-        while self.reservation.resize(bytes).is_err() {
-            if cancelled.load(AtomicOrdering::Relaxed) {
-                return false;
-            }
-            if self.live.load(AtomicOrdering::Acquire) == 1 {
-                break;
-            }
-            self.reservation.tracker().wait_for_release(Duration::from_millis(5));
+    /// Whether the chunk being framed is the next that a worker gets. While an earlier one is
+    /// queued or scanned, what that chunk holds comes back. With none left the workers wait for
+    /// this very chunk, and the operators above them keep their state meanwhile.
+    fn turn(&self) -> Turn {
+        if self.live.load(AtomicOrdering::SeqCst) == 1 {
+            Turn::Next
+        } else {
+            Turn::Queued
         }
-        true
+    }
+
+    /// Charge `bytes` in all for the chunk being framed, or pass it on with what it has been charged
+    /// so far if it is next and does not fit. Returns `false` if `is_stopped` says so.
+    fn grow(&mut self, bytes: usize, is_stopped: impl Fn() -> bool) -> bool {
+        if self.reservation.resize(bytes).is_ok() {
+            return true;
+        }
+        let memory = self.reservation.tracker();
+        let budget = memory.limit().unwrap_or(usize::MAX);
+        let mut goes_on = true;
+        memory.wait_until(|| {
+            if is_stopped() {
+                goes_on = false;
+                return true;
+            }
+            self.reservation.resize(bytes).is_ok()
+                || match self.turn().when_refused(budget) {
+                    Refused::Wait => false,
+                    // `MIN_CHUNKED_STREAM_BUDGET` is far above a budget that cannot be spilled under.
+                    Refused::PassUncharged | Refused::Fail => true,
+                }
+        });
+        goes_on
     }
 }
 
 impl Drop for ChunkCharge {
     fn drop(&mut self) {
         let _ = self.reservation.resize(0);
-        self.live.fetch_sub(1, AtomicOrdering::Release);
+        self.live.fetch_sub(1, AtomicOrdering::SeqCst);
         // A framer that waits may now go on, also when this chunk had passed uncharged.
         self.reservation.tracker().notify_waiters();
     }
 }
 
-type FramedChunk = (Vec<u8>, ChunkCharge, Option<String>);
+/// The bytes of a chunk, and the error that ended the input right after them.
+type FramedChunk = (Vec<u8>, Option<String>);
+
+/// The buffered input, read if there is none; empty at its end. `None` if the scan was stopped.
+fn fill<'r>(reader: &'r mut dyn BufRead, link: &FramerLink) -> Option<io::Result<&'r [u8]>> {
+    loop {
+        match link.read(|| reader.fill_buf().map(<[u8]>::is_empty))? {
+            Ok(true) => return Some(Ok(&[])),
+            // Not read again: there is something in the buffer.
+            Ok(false) => return Some(reader.fill_buf()),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(err) => return Some(Err(err)),
+        }
+    }
+}
 
 /// Read complete `\n`-terminated lines into a chunk of at least `target_bytes`.
-fn read_line_chunk(
-    reader: &mut dyn BufRead,
-    target_bytes: usize,
-    mut charge: ChunkCharge,
-    cancelled: &AtomicBool,
-) -> Option<FramedChunk> {
+fn read_line_chunk(reader: &mut dyn BufRead, target_bytes: usize, link: &FramerLink) -> Option<FramedChunk> {
     let mut data = Vec::new();
 
     loop {
-        if cancelled.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
-        let buf = match reader.fill_buf() {
+        let buf = match fill(reader, link)? {
+            Ok([]) => return (!data.is_empty()).then_some((data, None)),
             Ok(buf) => buf,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Some((data, charge, Some(err.to_string()))),
+            Err(err) => return Some((data, Some(err.to_string()))),
         };
-        if buf.is_empty() {
-            return (!data.is_empty()).then_some((data, charge, None));
-        }
 
         let (take, finished) = if data.len() >= target_bytes {
             match memchr::memchr(b'\n', buf) {
@@ -394,14 +622,14 @@ fn read_line_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(take);
-        if !charge.grow(next_len, cancelled) {
+        if !link.grow_chunk(next_len) {
             return None;
         }
         data.extend_from_slice(&buf[..take]);
         reader.consume(take);
 
         if finished {
-            return Some((data, charge, None));
+            return Some((data, None));
         }
     }
 }
@@ -411,6 +639,8 @@ enum QuoteState {
     Unquoted { field_start: bool },
     InQuotes,
     AfterClosingQuote,
+    AfterClosingQuoteCr,
+    SkipToNewline,
 }
 
 /// Read quote-aware RFC 4180 CSV/TSV records into a chunk of at least `target_bytes`.
@@ -420,24 +650,17 @@ fn read_csv_chunk(
     reader: &mut dyn BufRead,
     delimiter: u8,
     target_bytes: usize,
-    mut charge: ChunkCharge,
-    cancelled: &AtomicBool,
+    link: &FramerLink,
 ) -> Option<FramedChunk> {
     let mut data = Vec::new();
     let mut state = QuoteState::Unquoted { field_start: true };
 
     loop {
-        if cancelled.load(AtomicOrdering::Relaxed) {
-            return None;
-        }
-        let buf = match reader.fill_buf() {
+        let buf = match fill(reader, link)? {
+            Ok([]) => return (!data.is_empty()).then_some((data, None)),
             Ok(buf) => buf,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Some((data, charge, Some(err.to_string()))),
+            Err(err) => return Some((data, Some(err.to_string()))),
         };
-        if buf.is_empty() {
-            return (!data.is_empty()).then_some((data, charge, None));
-        }
 
         let mut cursor = 0usize;
         let mut finished = false;
@@ -470,7 +693,7 @@ fn read_csv_chunk(
                             state = if is_field_start {
                                 QuoteState::InQuotes
                             } else {
-                                QuoteState::Unquoted { field_start: false }
+                                QuoteState::SkipToNewline
                             };
                         }
                     }
@@ -491,6 +714,8 @@ fn read_csv_chunk(
                         state = QuoteState::InQuotes;
                     } else if b == delimiter {
                         state = QuoteState::Unquoted { field_start: true };
+                    } else if b == b'\r' {
+                        state = QuoteState::AfterClosingQuoteCr;
                     } else if b == b'\n' {
                         state = QuoteState::Unquoted { field_start: true };
                         if data.len().saturating_add(cursor) >= target_bytes {
@@ -498,9 +723,35 @@ fn read_csv_chunk(
                             break;
                         }
                     } else {
-                        state = QuoteState::Unquoted { field_start: false };
+                        state = QuoteState::SkipToNewline;
                     }
                 }
+                QuoteState::AfterClosingQuoteCr => {
+                    let b = buf[cursor];
+                    cursor += 1;
+                    if b == b'\n' {
+                        state = QuoteState::Unquoted { field_start: true };
+                        if data.len().saturating_add(cursor) >= target_bytes {
+                            finished = true;
+                            break;
+                        }
+                    } else {
+                        state = QuoteState::SkipToNewline;
+                    }
+                }
+                QuoteState::SkipToNewline => match memchr::memchr(b'\n', &buf[cursor..]) {
+                    None => {
+                        cursor = buf.len();
+                    }
+                    Some(rel) => {
+                        cursor = cursor + rel + 1;
+                        state = QuoteState::Unquoted { field_start: true };
+                        if data.len().saturating_add(cursor) >= target_bytes {
+                            finished = true;
+                            break;
+                        }
+                    }
+                },
             }
         }
 
@@ -508,151 +759,146 @@ fn read_csv_chunk(
             data.reserve(target_bytes.min(64 * 1024));
         }
         let next_len = data.len().saturating_add(cursor);
-        if !charge.grow(next_len, cancelled) {
+        if !link.grow_chunk(next_len) {
             return None;
         }
         data.extend_from_slice(&buf[..cursor]);
         reader.consume(cursor);
 
         if finished {
-            return Some((data, charge, None));
+            return Some((data, None));
         }
     }
 }
 
+/// Reports the end of the input once, whatever way the framer ends: first the number of chunks,
+/// then the end of the channel, so that nobody sees a closed channel without knowing the number.
 struct EofGuard {
     produced: usize,
     on_eof: Option<Box<dyn FnOnce(usize) + Send>>,
+    link: Arc<FramerLink>,
 }
 
 impl EofGuard {
-    fn finish(&mut self) {
-        if let Some(f) = self.on_eof.take() {
-            f(self.produced);
-        }
+    fn send(&mut self, item: StreamResult<StreamChunk>) -> bool {
+        let is_sent = self.link.send(self.produced, item);
+        self.produced += usize::from(is_sent);
+        is_sent
     }
 }
 
 impl Drop for EofGuard {
     fn drop(&mut self) {
-        self.finish();
+        if let Some(on_eof) = self.on_eof.take() {
+            on_eof(self.produced);
+        }
+        self.link.close();
     }
 }
 
-/// Spawn the background framer thread for `source`.
-///
-/// `on_eof` is invoked with the exact number of chunks sent BEFORE the channel sender is
-/// dropped, so consumers and workers never observe channel closure prior to `total_morsels`
-/// being finalized.
+/// Start the framer thread of `source`. `on_eof` gets the number of chunks that were sent.
 pub(crate) fn spawn_chunked_feeder(
     source: ChunkedStreamSource,
     target_chunk_bytes: usize,
     max_chunk_bytes: usize,
     channel_capacity: usize,
     memory: MemoryTracker,
-    cancelled: Arc<AtomicBool>,
     on_eof: Box<dyn FnOnce(usize) + Send>,
-) -> StreamResult<(ChunkReceiver, JoinHandle<()>)> {
-    let (tx, rx) = mpsc::sync_channel::<(usize, StreamResult<StreamChunk>)>(channel_capacity.max(1));
-    let handle = std::thread::Builder::new()
+) -> StreamResult<(ChunkFeed, Framer)> {
+    let (sender, receiver) = mpsc::sync_channel::<FramedItem>(channel_capacity.max(1));
+    let link = Arc::new(FramerLink::new(sender, memory));
+    let feed = ChunkFeed {
+        format: source.format.clone(),
+        receiver: Arc::new(Mutex::new(receiver)),
+        link: link.clone(),
+    };
+    let waits_for_writer = source.input.waits_for_writer();
+    let mut guard = EofGuard {
+        produced: 0,
+        on_eof: Some(on_eof),
+        link: link.clone(),
+    };
+    let thread = std::thread::Builder::new()
         .name("logq-stream-frame".to_string())
         .spawn(move || {
-            let mut guard = EofGuard {
-                produced: 0,
-                on_eof: Some(on_eof),
-            };
-            let run_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let opened = match &source.input {
-                    ChunkInput::Path(path) => crate::execution::datasource::open_path(path),
-                    ChunkInput::Stdin => crate::execution::datasource::open_stdin(),
-                };
-                let raw = match opened {
-                    Ok(reader) => reader,
-                    Err(err) => {
-                        if tx.send((0, Err(source.format.open_error(err)))).is_ok() {
-                            guard.produced = 1;
-                        }
-                        return;
-                    }
-                };
-                let source_label = source.input.label();
-                let mut reader = BufReader::with_capacity(64 * 1024, raw);
-                let mut current_line = 1usize;
-
-                let (csv_delim, csv_headers) = match &source.format {
-                    ChunkFormat::Delimited { delimiter, .. } => {
-                        match read_csv_header_with_lines(&mut reader, *delimiter) {
-                            Ok(Some((headers, header_newlines))) => {
-                                current_line += header_newlines;
-                                (Some(*delimiter), Some(Arc::new(headers)))
-                            }
-                            Ok(None) => return, // empty or BOM-only file -> 0 chunks
-                            Err(err) => {
-                                let line = (!matches!(err, ReaderError::Io(_))).then_some(1);
-                                let err = err.with_context(Some(&source_label), line);
-                                if tx.send((0, Err(StreamError::from(err)))).is_ok() {
-                                    guard.produced = 1;
-                                }
-                                return;
-                            }
-                        }
-                    }
-                    _ => (None, None),
-                };
-
-                let live = Arc::new(AtomicUsize::new(0));
-                loop {
-                    if cancelled.load(AtomicOrdering::Relaxed) {
-                        break;
-                    }
-                    let target = ramped_chunk_bytes(target_chunk_bytes, max_chunk_bytes, guard.produced);
-                    let charge = ChunkCharge::new(&memory, &live);
-                    let next = match csv_delim {
-                        Some(delim) => read_csv_chunk(&mut reader, delim, target, charge, &cancelled),
-                        None => read_line_chunk(&mut reader, target, charge, &cancelled),
-                    };
-                    let Some((data, charge, terminal_read_error)) = next else {
-                        break;
-                    };
-                    let id = guard.produced;
-                    let start_line = current_line;
-                    current_line += memchr::memchr_iter(b'\n', &data).count();
-                    let had_error = terminal_read_error.is_some();
-                    let terminal_read_error = terminal_read_error.map(|msg| format!("{source_label}: {msg}"));
-                    let chunk = StreamChunk {
-                        data,
-                        charge,
-                        terminal_read_error,
-                        csv_headers: csv_headers.clone(),
-                        source_label: source_label.clone(),
-                        start_line,
-                    };
-                    if tx.send((id, Ok(chunk))).is_err() {
-                        break;
-                    }
-                    guard.produced += 1;
-                    if had_error {
-                        break;
-                    }
-                }
+            let framed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frame_input(&source, target_chunk_bytes, max_chunk_bytes, &mut guard)
             }));
-            if run_result.is_err() {
-                let id = guard.produced;
-                if tx
-                    .send((id, Err(StreamError::General("stream framer panicked".into()))))
-                    .is_ok()
-                {
-                    guard.produced += 1;
-                }
+            if framed.is_err() {
+                guard.send(Err(StreamError::General("stream framer panicked".into())));
             }
-            // Finalize `total_morsels` BEFORE dropping `tx`, eliminating any race where
-            // workers observe channel closure and exit before EOF count is visible.
-            guard.finish();
-            drop(tx);
         })
         .map_err(|error| StreamError::General(format!("could not start stream framer: {error}")))?;
+    let framer = Framer {
+        link,
+        thread,
+        waits_for_writer,
+    };
+    Ok((feed, framer))
+}
 
-    Ok((Arc::new(Mutex::new(rx)), handle))
+/// Cut the input into chunks and send them; `None` if the scan was stopped before its end.
+fn frame_input(source: &ChunkedStreamSource, first_bytes: usize, max_bytes: usize, out: &mut EofGuard) -> Option<()> {
+    let link = out.link.clone();
+    // Opening a pipe waits for its writer too, and so does looking at its first bytes.
+    let opened = link.read(|| match &source.input {
+        ChunkInput::Path(path) => crate::execution::datasource::open_path(path),
+        ChunkInput::Stdin => crate::execution::datasource::open_stdin(),
+        ChunkInput::SpooledStdin(spool) => crate::execution::datasource::open_spooled_stdin(spool),
+    })?;
+    let raw = match opened {
+        Ok(reader) => reader,
+        Err(err) => {
+            out.send(Err(source.format.open_error(err)));
+            return None;
+        }
+    };
+    let source_label = source.input.label();
+    let mut reader = BufReader::with_capacity(64 * 1024, raw);
+    let mut current_line = 1usize;
+
+    let (csv_delim, csv_headers) = match &source.format {
+        ChunkFormat::Delimited { delimiter, .. } => {
+            match link.read(|| read_csv_header_with_lines(&mut reader, *delimiter))? {
+                Ok(Some((headers, header_newlines))) => {
+                    current_line += header_newlines;
+                    (Some(*delimiter), Some(Arc::new(headers)))
+                }
+                Ok(None) => return None, // empty or BOM-only file -> 0 chunks
+                Err(err) => {
+                    let line = (!matches!(err, ReaderError::Io(_))).then_some(1);
+                    let err = err.with_context(Some(&source_label), line);
+                    out.send(Err(StreamError::from(err)));
+                    return None;
+                }
+            }
+        }
+        _ => (None, None),
+    };
+
+    let live = Arc::new(AtomicUsize::new(0));
+    loop {
+        let target = ramped_chunk_bytes(first_bytes, max_bytes, out.produced);
+        link.begin_chunk(ChunkCharge::new(&link.memory, &live));
+        let (data, read_error) = match csv_delim {
+            Some(delim) => read_csv_chunk(&mut reader, delim, target, &link)?,
+            None => read_line_chunk(&mut reader, target, &link)?,
+        };
+        let start_line = current_line;
+        current_line += memchr::memchr_iter(b'\n', &data).count();
+        let had_error = read_error.is_some();
+        let chunk = StreamChunk {
+            data,
+            charge: link.finish_chunk()?,
+            terminal_read_error: read_error.map(|msg| format!("{source_label}: {msg}")),
+            csv_headers: csv_headers.clone(),
+            source_label: source_label.clone(),
+            start_line,
+        };
+        if !out.send(Ok(chunk)) || had_error {
+            return None;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -661,6 +907,12 @@ mod tests {
     use crate::execution::batch::BatchToRowAdapter;
     use crate::execution::csv_batch_scan::{CsvRowReader, read_csv_header};
     use crate::execution::pipeline::test_support::{PATIENCE, within_patience};
+    use std::time::Duration;
+
+    /// The link of a framer that the test plays itself.
+    fn test_link(memory: &MemoryTracker) -> FramerLink {
+        FramerLink::new(mpsc::sync_channel(1).0, memory.clone())
+    }
 
     struct TrickleReader<'a> {
         data: &'a [u8],
@@ -704,8 +956,8 @@ mod tests {
         }
         assert_eq!(oracle_rows.len(), 4);
 
-        let (memory, live) = (MemoryTracker::new(None), Arc::default());
-        let cancelled = AtomicBool::new(false);
+        let link = test_link(&MemoryTracker::new(None));
+        let live = Arc::default();
         let proj = JsonProjection::from_roots(vec!["id".into(), "a".into(), "b".into(), "c".into()]);
 
         for step in [1, 2, 3, 7, 19, 128] {
@@ -721,9 +973,12 @@ mod tests {
                 );
                 let headers = Arc::new(read_csv_header(&mut rdr, b',').unwrap().unwrap());
                 let mut decoded = Vec::new();
-                while let Some((chunk_bytes, charge, terminal)) =
-                    read_csv_chunk(&mut rdr, b',', target, ChunkCharge::new(&memory, &live), &cancelled)
-                {
+                loop {
+                    link.begin_chunk(ChunkCharge::new(&link.memory, &live));
+                    let Some((chunk_bytes, terminal)) = read_csv_chunk(&mut rdr, b',', target, &link) else {
+                        break;
+                    };
+                    let charge = link.finish_chunk().unwrap();
                     assert!(terminal.is_none());
                     let mut scan = CsvBatchScanOperator::new_projected_with_headers(
                         Box::new(ChunkReader {
@@ -762,8 +1017,8 @@ mod tests {
     #[test]
     fn line_and_csv_framers_preserve_valid_prefix_before_io_error() {
         let data = b"{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n";
-        let charge = ChunkCharge::new(&MemoryTracker::new(None), &Arc::default());
-        let cancelled = AtomicBool::new(false);
+        let link = test_link(&MemoryTracker::new(None));
+        link.begin_chunk(ChunkCharge::new(&link.memory, &Arc::default()));
         // Inject error mid-line 3: lines 1 and 2 must be decoded before error fires.
         let mut rdr = BufReader::with_capacity(
             4,
@@ -774,7 +1029,8 @@ mod tests {
                 fail_at: Some(20),
             },
         );
-        let (chunk_bytes, charge, terminal) = read_line_chunk(&mut rdr, 1024, charge, &cancelled).unwrap();
+        let (chunk_bytes, terminal) = read_line_chunk(&mut rdr, 1024, &link).unwrap();
+        let charge = link.finish_chunk().unwrap();
         assert!(terminal.is_some());
         let mut scan = JsonBatchScanOperator::new_projected(
             Box::new(ChunkReader {
@@ -811,9 +1067,8 @@ mod tests {
             let memory = MemoryTracker::new(Some(BUDGET));
             let mut state = MemoryReservation::new(memory.clone());
             state.resize(BUDGET).unwrap();
-            let cancelled = Arc::new(AtomicBool::new(false));
             let target = 32 * 1024;
-            let (receiver, framer) = spawn_chunked_feeder(
+            let (feed, framer) = spawn_chunked_feeder(
                 ChunkedStreamSource {
                     input: ChunkInput::Path(path),
                     format: ChunkFormat::Json {
@@ -825,11 +1080,10 @@ mod tests {
                 target,
                 4,
                 memory.clone(),
-                cancelled,
                 Box::new(|_| {}),
             )
             .unwrap();
-            let receiver = receiver.lock().unwrap();
+            let receiver = feed.receiver.lock().unwrap();
             let mut read = String::new();
             let mut chunks = 0;
             loop {
@@ -848,9 +1102,154 @@ mod tests {
                 chunks += 1;
             }
             assert!(read == text && chunks > 4, "{} of {} bytes", read.len(), text.len());
-            framer.join().unwrap();
+            framer.end();
             assert_eq!(memory.used(), state.bytes());
         });
+    }
+}
+
+/// A pipe that stays open: its reader cannot be woken, and nothing may wait for it.
+#[cfg(all(test, unix))]
+mod open_pipe_tests {
+    use super::*;
+    use crate::execution::pipeline::test_support::within_patience;
+    use std::io::Write;
+
+    struct OpenPipe {
+        writer: std::fs::File,
+        feed: ChunkFeed,
+        framer: Framer,
+        memory: MemoryTracker,
+        ended_with: mpsc::Receiver<usize>,
+        _directory: tempfile::TempDir,
+    }
+
+    /// A framer over a pipe that has `chunks` full chunks and the beginning of another.
+    fn open_pipe(chunks: usize) -> OpenPipe {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pipe");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let memory = MemoryTracker::new(Some(1024 * 1024));
+        let (total, ended_with) = mpsc::channel();
+        let line = format!("{{\"id\":1,\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let target = 8 * line.len();
+        let (feed, framer) = spawn_chunked_feeder(
+            ChunkedStreamSource {
+                input: ChunkInput::Path(path.clone()),
+                format: ChunkFormat::Json {
+                    projection: JsonProjection::from_roots(vec!["id".into()]),
+                    error_tracker: ErrorTracker::default(),
+                },
+            },
+            target,
+            target,
+            4,
+            memory.clone(),
+            Box::new(move |produced| total.send(produced).unwrap()),
+        )
+        .unwrap();
+        // Opening waits for the framer to open the other end.
+        let mut writer = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        writer.write_all(line.repeat(chunks * 8 + 2).as_bytes()).unwrap();
+        OpenPipe {
+            writer,
+            feed,
+            framer,
+            memory,
+            ended_with,
+            _directory: directory,
+        }
+    }
+
+    /// Waits until the framer has cut `line`s into its next chunk and reads on.
+    fn wait_until_reading(framer: &Framer) {
+        loop {
+            let state = framer.link.lock();
+            if state.phase == FramerPhase::Reading && state.charge.as_ref().is_some_and(|c| c.reservation.bytes() > 0) {
+                return;
+            }
+            drop(state);
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn stopping_takes_back_what_a_framer_holds_while_it_reads() {
+        within_patience(|| {
+            let mut pipe = open_pipe(1);
+            let (id, chunk) = pipe.feed.next(|_| true).unwrap();
+            assert_eq!(id, 0);
+            drop(chunk);
+            wait_until_reading(&pipe.framer);
+            assert!(pipe.memory.used() > 0, "the chunk that is cut is charged");
+            // A worker waits for a chunk that will not come.
+            let worker = {
+                let feed = pipe.feed.clone();
+                std::thread::spawn(move || feed.next(|_| true).is_none())
+            };
+            std::thread::yield_now();
+            pipe.framer.stop();
+            assert!(worker.join().unwrap(), "the worker sees the end of the channel");
+            assert_eq!(pipe.memory.used(), 0);
+            // Returns although the pipe is open.
+            pipe.framer.end();
+            // The thread ends with the next byte, and reports how many chunks there were.
+            pipe.writer.write_all(b"\n").unwrap();
+            assert_eq!(pipe.ended_with.recv().unwrap(), 1);
+            assert_eq!(pipe.memory.used(), 0);
+        });
+    }
+
+    #[test]
+    fn a_scan_that_is_stopped_before_its_pipe_has_a_writer_ends() {
+        within_patience(|| {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("pipe");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let (feed, framer) = spawn_chunked_feeder(
+                ChunkedStreamSource {
+                    input: ChunkInput::Path(path.clone()),
+                    format: ChunkFormat::Json {
+                        projection: JsonProjection::from_roots(vec!["id".into()]),
+                        error_tracker: ErrorTracker::default(),
+                    },
+                },
+                1024,
+                1024,
+                1,
+                MemoryTracker::default(),
+                Box::new(|_| {}),
+            )
+            .unwrap();
+            feed.end_input();
+            assert!(feed.next(|_| true).is_none());
+            framer.end();
+            // Lets the thread go, if it had begun to open the pipe.
+            let _ = std::fs::OpenOptions::new().read(true).write(true).open(path);
+        });
+    }
+
+    /// A regular file gives an answer, so its thread is waited for and leaves nothing behind.
+    #[test]
+    fn only_pipes_are_left_to_themselves() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("rows.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(!ChunkInput::Path(file).waits_for_writer());
+        assert!(!ChunkInput::Path(directory.path().join("missing")).waits_for_writer());
+        assert!(ChunkInput::Stdin.waits_for_writer());
     }
 }
 

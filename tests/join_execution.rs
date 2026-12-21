@@ -1549,6 +1549,659 @@ fn heterogeneous_union_in_join_and_qualified_aggregation_matches_row_oracle() {
     }
 }
 
+/// Regression 2.1: bare and mixed qualified/bare nested paths on joined right (and FULL left)
+/// tables must resolve across INNER, LEFT, RIGHT, FULL, and comma joins, plus WHERE/GROUP BY.
+#[test]
+fn join_bare_nested_paths_resolve_across_all_join_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let b = dir.path().join("b.jsonl");
+    let l = dir.path().join("l.jsonl");
+    let a_raw = "{\"id\":1,\"o\":{\"q\":\"x\",\"p\":1}}\n{\"id\":2,\"o\":{\"q\":\"y\",\"p\":2}}\n{\"id\":3,\"o\":{\"q\":\"z\",\"p\":3}}\n";
+    let b_raw = "{\"id\":1,\"v\":10}\n{\"id\":2,\"v\":20}\n{\"id\":4,\"v\":40}\n";
+    let l_raw = "{\"id\":1,\"o\":{\"q\":\"lx\",\"p\":10}}\n{\"id\":2,\"o\":{\"q\":\"ly\",\"p\":20}}\n";
+    std::fs::write(&a, a_raw).unwrap();
+    std::fs::write(&b, b_raw).unwrap();
+    std::fs::write(&l, l_raw).unwrap();
+    let a_arg = format!("a:jsonl={}", a.display());
+    let b_arg = format!("b:jsonl={}", b.display());
+    let l_arg = format!("l:jsonl={}", l.display());
+
+    let queries = [
+        (
+            "select b.id, o.q from b join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select b.id, a.o.q from b join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select b.id, a.o.p, o.q from b join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        ("select b.id from b join a on a.id = b.id where o.q = 'x'", b_raw, "b"),
+        (
+            "select b.id, o.q from b left join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select b.id, a.o.p, o.q from b left join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select o.q, count(*) as c from b left join a on a.id = b.id group by o.q order by o.q",
+            b_raw,
+            "b",
+        ),
+        (
+            "select a.id, o.q from b right join a on a.id = b.id order by a.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select coalesce(b.id, a.id) as id, o.q, a.o.p from b full join a on a.id = b.id order by id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select coalesce(a.id, b.id) as id, o.q, a.o.p from a full join b on a.id = b.id order by id",
+            a_raw,
+            "a",
+        ),
+        ("select b.id, o.q from b, a where a.id = b.id order by b.id", b_raw, "b"),
+        (
+            "select l.id, o.q, l.o.q as lq, a.o.q as aq from l join a on a.id = l.id order by l.id",
+            l_raw,
+            "l",
+        ),
+        (
+            "select b.id, a.o, o.q from b join a on a.id = b.id order by b.id",
+            b_raw,
+            "b",
+        ),
+        (
+            "select l.id, o.q, l.o.q as lq from l left join a on a.id = l.id order by l.id",
+            l_raw,
+            "l",
+        ),
+    ];
+    for &(sql, stdin_raw, stdin_tbl) in &queries {
+        let mut row_cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        row_cmd.env("LOGQ_STDIN_ROW_READER", "1");
+        let a_row = if stdin_tbl == "a" {
+            "a:jsonl=stdin".to_string()
+        } else {
+            a_arg.clone()
+        };
+        let b_row = if stdin_tbl == "b" {
+            "b:jsonl=stdin".to_string()
+        } else {
+            b_arg.clone()
+        };
+        let l_row = if stdin_tbl == "l" {
+            "l:jsonl=stdin".to_string()
+        } else {
+            l_arg.clone()
+        };
+        let row_out = run_cli_with_cmd(
+            row_cmd,
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &a_row,
+                "--table",
+                &b_row,
+                "--table",
+                &l_row,
+                sql,
+            ],
+            Some(stdin_raw.as_bytes()),
+        );
+        assert!(
+            row_out.status.success(),
+            "row failed `{sql}`: {}",
+            String::from_utf8_lossy(&row_out.stderr)
+        );
+        let exp: serde_json::Value = serde_json::from_slice(&row_out.stdout).unwrap();
+        for threads in ["1", "4"] {
+            for budget in [None, Some("256KiB")] {
+                let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+                cmd.env("LOGQ_PARALLEL_SCAN_MIN_BYTES", "1");
+                let mut args = vec!["query", "--output", "json", "--threads", threads];
+                if let Some(mem) = budget {
+                    args.extend(["--max-memory", mem]);
+                }
+                args.extend(["--table", &a_arg, "--table", &b_arg, "--table", &l_arg, sql]);
+                let out = run_cli_with_cmd(cmd, &args, None);
+                assert!(
+                    out.status.success(),
+                    "failed (t={threads}, b={budget:?}) `{sql}`: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let got: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(got, exp, "mismatch (t={threads}, b={budget:?}) `{sql}`");
+            }
+        }
+    }
+    // Sanity-check the core failing query actually yields "x" and "y" (not null).
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &a_arg,
+            "--table",
+            &b_arg,
+            "select o.q from b join a on a.id = b.id order by b.id",
+        ],
+        None,
+    );
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows, vec![serde_json::json!({"q":"x"}), serde_json::json!({"q":"y"})]);
+}
+
+/// Regression 2.2: `ORDER BY ... LIMIT` (and full `ORDER BY`) producing `Mixed` columns with
+/// `NULL`/`MISSING` keys must keep accurate bitmaps so `NULL` never matches `0` or `""` in joins
+/// and never hides probe-side `UNKNOWN AND err` residual errors.
+#[test]
+fn join_over_sorted_and_top_n_subquery_preserves_null_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let ev = dir.path().join("ev.jsonl");
+    let us = dir.path().join("us.jsonl");
+    let l = dir.path().join("l.jsonl");
+    let r = dir.path().join("r.jsonl");
+    std::fs::write(&ev, "{\"uid\":null}\n{\"uid\":null}\n{\"uid\":1}\n").unwrap();
+    std::fs::write(
+        &us,
+        "{\"uid\":0,\"name\":\"zero\"}\n{\"uid\":1,\"name\":\"one\"}\n{\"uid\":\"\",\"name\":\"empty\"}\n",
+    )
+    .unwrap();
+    std::fs::write(&l, "{\"i\":1}\n{\"i\":2}\n{\"i\":null}\n").unwrap();
+    std::fs::write(
+        &r,
+        "{\"id\":0,\"t\":\"oops\"}\n{\"id\":1,\"t\":\"7\"}\n{\"id\":2,\"t\":\"9\"}\n",
+    )
+    .unwrap();
+    let ev_arg = format!("ev:jsonl={}", ev.display());
+    let us_arg = format!("us:jsonl={}", us.display());
+    let l_arg = format!("l:jsonl={}", l.display());
+    let r_arg = format!("r:jsonl={}", r.display());
+
+    for join_kw in ["join", "left join", "right join", "full join"] {
+        for lim in ["limit 3", ""] {
+            let sql = format!(
+                "with top as (select uid, count(*) as n from ev group by uid order by n desc {lim}) \
+                 select us.name, top.uid, top.n from us {join_kw} top on us.uid = top.uid"
+            );
+            let out = run_cli_with_cmd(
+                Command::new(env!("CARGO_BIN_EXE_logq")),
+                &[
+                    "query",
+                    "--output",
+                    "json",
+                    "--threads",
+                    "1",
+                    "--table",
+                    &ev_arg,
+                    "--table",
+                    &us_arg,
+                    &sql,
+                ],
+                None,
+            );
+            assert!(
+                out.status.success(),
+                "failed `{sql}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+            // `zero` and `empty` must never acquire `n == 2` from the `null` uid group.
+            for row in &rows {
+                if row["name"] == "zero" || row["name"] == "empty" {
+                    assert!(
+                        row["n"].is_null(),
+                        "NULL key matched `{}` in `{sql}`: {rows:?}",
+                        row["name"]
+                    );
+                }
+            }
+            if join_kw == "join" {
+                assert_eq!(rows, vec![serde_json::json!({"name":"one","uid":1,"n":1})]);
+            }
+        }
+    }
+
+    // String NULL key from Top-N must not match empty string `""`.
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &ev_arg,
+            "--table",
+            &us_arg,
+            "with top as (select case when uid is null then null else 'x' end as s, count(*) as n from ev group by uid order by n desc limit 3) \
+             select us.name, top.n from us join top on us.uid = top.s",
+        ],
+        None,
+    );
+    assert!(out.status.success());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(rows.is_empty(), "NULL matched empty string: {rows:?}");
+
+    // Probe-side `ORDER BY ... LIMIT` with NULL key must still trigger `UNKNOWN AND err`.
+    for lim in [" limit 10", ""] {
+        let sql = format!(
+            "select d.v as v, r.id as id from (select i as v from l order by v{lim}) d join r on d.v = r.id and cast(r.t as int) > 0"
+        );
+        let out = run_cli_with_cmd(
+            Command::new(env!("CARGO_BIN_EXE_logq")),
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &l_arg,
+                "--table",
+                &r_arg,
+                &sql,
+            ],
+            None,
+        );
+        assert!(
+            !out.status.success(),
+            "expected `UNKNOWN AND err` for `{sql}`, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}
+
+/// Regression 1.1 & 4.2: `FALSE AND err` short-circuits, type-compatible ordered residuals with
+/// NULL keys stay fast (no quadratic blowup), type-incompatible residuals still fail, and
+/// left-built joins succeed across every `--max-memory` step in `128..=200 KiB`.
+#[test]
+fn join_null_key_residual_and_left_build_budget_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = dir.path().join("m.jsonl");
+    let mut buf = String::new();
+    for i in 0..8_000 {
+        let k = if i % 2 == 0 { "null".to_string() } else { i.to_string() };
+        buf.push_str(&format!("{{\"k\":{k},\"x\":{i}}}\n"));
+    }
+    std::fs::write(&m, &buf).unwrap();
+    let m_arg_a = format!("a:jsonl={}", m.display());
+    let m_arg_b = format!("b:jsonl={}", m.display());
+
+    // Homogeneous Int64 `a.x >= b.x` with 50% NULL keys: 8k x 8k = 64M pairs if quadratic,
+    // completes cleanly and matches row count (4000) in well under a few seconds even in debug.
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &m_arg_a,
+            "--table",
+            &m_arg_b,
+            "select count(*) as n from a join b on a.k = b.k and a.x >= b.x",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows, vec![serde_json::json!({"n": 4000})]);
+
+    // `FALSE AND err` short-circuits even with NULL keys.
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &m_arg_a,
+            "--table",
+            &m_arg_b,
+            "select count(*) as n from a join b on a.k = b.k and false and (1 / 0) = 1",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows, vec![serde_json::json!({"n": 0})]);
+
+    // Actual incompatible type (`x = "oops"`) on a non-matching row must still fail.
+    let bad = dir.path().join("bad.jsonl");
+    std::fs::write(&bad, "{\"k\":null,\"x\":\"oops\"}\n").unwrap();
+    let bad_arg = format!("b:jsonl={}", bad.display());
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "json",
+            "--threads",
+            "1",
+            "--table",
+            &m_arg_a,
+            "--table",
+            &bad_arg,
+            "select count(*) as n from a join b on a.k = b.k and a.x >= b.x",
+        ],
+        None,
+    );
+    assert!(!out.status.success(), "expected type mismatch error");
+
+    // 4.2: narrow budget sweep for left-built join + ORDER BY.
+    let t = dir.path().join("t.jsonl");
+    let v = dir.path().join("v.jsonl");
+    let mut tb = String::new();
+    for i in 0..2_000 {
+        tb.push_str(&format!(
+            "{{\"id\":{i},\"x\":{},\"s\":\"value-{i:05}\"}}\n",
+            (i * 7) % 2_000
+        ));
+    }
+    let mut vb = String::new();
+    for i in 0..700 {
+        vb.push_str(&format!("{{\"id\":{i},\"u\":{}}}\n", (i * 3) % 2_000));
+    }
+    std::fs::write(&t, &tb).unwrap();
+    std::fs::write(&v, &vb).unwrap();
+    let t_arg = format!("t:jsonl={}", t.display());
+    let v_arg = format!("v:jsonl={}", v.display());
+    let sql = "select v.id as i, t.s as s, t.x as x from v join t on t.id = v.u order by x";
+    let expected = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--table",
+            &t_arg,
+            "--table",
+            &v_arg,
+            sql,
+        ],
+        None,
+    );
+    assert!(expected.status.success());
+    for kib in (128..=200).step_by(8) {
+        let mem = format!("{kib}KiB");
+        let out = run_cli_with_cmd(
+            Command::new(env!("CARGO_BIN_EXE_logq")),
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--max-memory",
+                &mem,
+                "--table",
+                &t_arg,
+                "--table",
+                &v_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "budget {mem} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(out.stdout, expected.stdout, "budget {mem} output mismatch");
+    }
+}
+
+/// Regression 1.1 (row pipeline + arithmetic/cast residuals): `ValueSummary` interval & type
+/// analysis skips quadratic absent-key scans across batch arithmetic, casts, in-memory row joins
+/// (`LIMIT` / `SELECT *`), and spilled row Grace joins, while preserving exact `UNKNOWN AND err`
+/// overflow/type-mismatch errors and `LIMIT` error ordering.
+#[test]
+fn join_absent_keys_row_pipeline_and_arithmetic_skip_quadratic_scan_while_preserving_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = dir.path().join("m.jsonl");
+    let mut buf = String::new();
+    for i in 0..8_000 {
+        if i % 2 == 0 {
+            buf.push_str(&format!("{{\"k\":null,\"x\":{i}}}\n"));
+        } else {
+            buf.push_str(&format!("{{\"k\":{i},\"x\":{i}}}\n"));
+        }
+    }
+    std::fs::write(&m, &buf).unwrap();
+    let m_arg_a = format!("a:jsonl={}", m.display());
+    let m_arg_b = format!("b:jsonl={}", m.display());
+
+    // Batch arithmetic and cast residuals with 50% NULL keys (64M pairs if quadratic).
+    for sql in [
+        "select count(*) as n from a join b on a.k = b.k and a.x + 1 >= b.x",
+        "select count(*) as n from a join b on a.k = b.k and cast(a.x as varchar) >= cast(b.x as varchar)",
+    ] {
+        let out = run_cli_with_cmd(
+            Command::new(env!("CARGO_BIN_EXE_logq")),
+            &[
+                "query",
+                "--output",
+                "json",
+                "--threads",
+                "1",
+                "--table",
+                &m_arg_a,
+                "--table",
+                &m_arg_b,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "`{sql}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(rows, vec![serde_json::json!({"n": 4000})], "`{sql}`");
+    }
+
+    // Row pipeline (`LIMIT` and `SELECT *`) with 50% NULL keys and arithmetic/comparison residual.
+    for sql in [
+        "select a.k as k from a join b on a.k = b.k and a.x >= b.x limit 100000",
+        "select * from a join b on a.k = b.k and a.x + 1 >= b.x",
+    ] {
+        let out = run_cli_with_cmd(
+            Command::new(env!("CARGO_BIN_EXE_logq")),
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &m_arg_a,
+                "--table",
+                &m_arg_b,
+                sql,
+            ],
+            None,
+        );
+        assert!(
+            out.status.success(),
+            "`{sql}`: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).lines().count(),
+            4_000,
+            "`{sql}` row count"
+        );
+    }
+
+    // Spilled row Grace join (`SELECT *` + tight budget) with NULL keys and arithmetic residual.
+    let small = dir.path().join("small.jsonl");
+    let mut sbuf = String::new();
+    for i in 0..2_000 {
+        if i % 2 == 0 {
+            sbuf.push_str(&format!("{{\"k\":null,\"x\":{i},\"pad\":\"{}\"}}\n", "p".repeat(64)));
+        } else {
+            sbuf.push_str(&format!("{{\"k\":{i},\"x\":{i},\"pad\":\"{}\"}}\n", "p".repeat(64)));
+        }
+    }
+    std::fs::write(&small, &sbuf).unwrap();
+    let sa = format!("a:jsonl={}", small.display());
+    let sb = format!("b:jsonl={}", small.display());
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--max-memory",
+            "256KiB",
+            "--table",
+            &sa,
+            "--table",
+            &sb,
+            "select * from a join b on a.k = b.k and a.x + 1 >= b.x",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().count(), 1_000);
+
+    // Soundness: integer overflow (`i64::MAX + 1`) on an absent-key row MUST still error in both
+    // batch and row pipelines, and respect `LIMIT 1` row ordering.
+    let ovf_first = dir.path().join("ovf_first.jsonl");
+    let ovf_second = dir.path().join("ovf_second.jsonl");
+    let right_ok = dir.path().join("right_ok.jsonl");
+    std::fs::write(
+        &ovf_first,
+        "{\"k\":null,\"x\":9223372036854775807}\n{\"k\":1,\"x\":1}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &ovf_second,
+        "{\"k\":1,\"x\":1}\n{\"k\":null,\"x\":9223372036854775807}\n",
+    )
+    .unwrap();
+    std::fs::write(&right_ok, "{\"k\":1,\"x\":1}\n").unwrap();
+    let of_arg = format!("a:jsonl={}", ovf_first.display());
+    let os_arg = format!("a:jsonl={}", ovf_second.display());
+    let ro_arg = format!("b:jsonl={}", right_ok.display());
+
+    for sql in [
+        "select count(*) as n from a join b on a.k = b.k and a.x + 1 >= b.x",
+        "select * from a join b on a.k = b.k and a.x + 1 >= b.x",
+        "select a.k as k from a join b on a.k = b.k and a.x + 1 >= b.x limit 1",
+    ] {
+        let out = run_cli_with_cmd(
+            Command::new(env!("CARGO_BIN_EXE_logq")),
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &of_arg,
+                "--table",
+                &ro_arg,
+                sql,
+            ],
+            None,
+        );
+        assert!(!out.status.success(), "expected overflow error for `{sql}`");
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .to_ascii_lowercase()
+                .contains("overflow"),
+            "expected overflow diagnostic for `{sql}`, got: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Matching row precedes overflowing absent-key row: `LIMIT 1` succeeds cleanly.
+    let out = run_cli_with_cmd(
+        Command::new(env!("CARGO_BIN_EXE_logq")),
+        &[
+            "query",
+            "--output",
+            "ndjson",
+            "--threads",
+            "1",
+            "--table",
+            &os_arg,
+            "--table",
+            &ro_arg,
+            "select a.k as k from a join b on a.k = b.k and a.x + 1 >= b.x limit 1",
+        ],
+        None,
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "{\"k\":1}\n");
+
+    // Soundness: incompatible type on an absent-key build row in row pipeline (in-memory & spilled).
+    let right_bad = dir.path().join("right_bad.jsonl");
+    std::fs::write(&right_bad, "{\"k\":null,\"x\":\"oops\"}\n{\"k\":1,\"x\":1}\n").unwrap();
+    let rb_arg = format!("b:jsonl={}", right_bad.display());
+    for force_spill in [false, true] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        if force_spill {
+            cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+        }
+        let out = run_cli_with_cmd(
+            cmd,
+            &[
+                "query",
+                "--output",
+                "ndjson",
+                "--threads",
+                "1",
+                "--table",
+                &ro_arg.replace("b:", "a:"),
+                "--table",
+                &rb_arg,
+                "select * from a join b on a.k = b.k and a.x >= b.x",
+            ],
+            None,
+        );
+        assert!(
+            !out.status.success(),
+            "expected type mismatch (force_spill={force_spill})"
+        );
+    }
+}
+
 fn run_cli_with_cmd(mut cmd: Command, args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
     cmd.args(args);
     if stdin_bytes.is_some() {

@@ -72,6 +72,64 @@ impl BuildColumn {
         }
     }
 
+    /// Sound summary of non-absent runtime value categories and integer bounds stored in this column.
+    pub(super) fn present_value_summary(&self) -> crate::execution::batch::value_type_mask::ValueSummary {
+        use crate::execution::batch::value_type_mask::{self as vm, ValueSummary};
+        let any_present = |null: &[bool], missing: &[bool]| null.iter().zip(missing.iter()).any(|(&n, &m)| n && m);
+        match self {
+            Self::Absent { .. } => ValueSummary::EMPTY,
+            Self::Int64 { data, null, missing } => {
+                let mut s = ValueSummary::EMPTY;
+                for i in 0..data.len() {
+                    if null[i] && missing[i] {
+                        s.observe_i64(data[i]);
+                    }
+                }
+                s
+            }
+            Self::Float64 { null, missing, .. } => {
+                if any_present(null, missing) {
+                    ValueSummary::of_mask(vm::FLOAT)
+                } else {
+                    ValueSummary::EMPTY
+                }
+            }
+            Self::Utf8 { null, missing, .. } => {
+                if any_present(null, missing) {
+                    ValueSummary::of_mask(vm::STR)
+                } else {
+                    ValueSummary::EMPTY
+                }
+            }
+            Self::Boolean { null, missing, .. } => {
+                if any_present(null, missing) {
+                    ValueSummary::of_mask(vm::BOOL)
+                } else {
+                    ValueSummary::EMPTY
+                }
+            }
+            Self::DateTime { null, missing, .. } => {
+                if any_present(null, missing) {
+                    ValueSummary::of_mask(vm::DATETIME)
+                } else {
+                    ValueSummary::EMPTY
+                }
+            }
+            Self::Mixed { data, null, missing } => {
+                let mut s = ValueSummary::EMPTY;
+                for i in 0..data.len() {
+                    if null[i] && missing[i] {
+                        s.observe(&data[i]);
+                        if s.is_saturated() {
+                            break;
+                        }
+                    }
+                }
+                s
+            }
+        }
+    }
+
     fn promote_to_mixed(&mut self) {
         let prev = std::mem::replace(
             self,

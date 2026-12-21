@@ -56,7 +56,7 @@ fn record_ref_scope(
     table_ref: &TableReference,
     preceding_aliases: &mut HashSet<String>,
     aliased_away: &mut HashMap<String, String>,
-) {
+) -> ParseResult<()> {
     if let Some(alias) = get_alias_for_ref(table_ref) {
         if let ast::TableSource::Path(path_expr) = &table_ref.source {
             if path_expr.path_segments.len() == 1 {
@@ -67,11 +67,20 @@ fn record_ref_scope(
                 }
             }
         }
-        preceding_aliases.insert(alias);
+        if !preceding_aliases.insert(alias.clone()) {
+            return Err(ParseError::InvalidArguments(format!(
+                "table name or alias `{alias}` is specified more than once; assign distinct aliases to each table"
+            )));
+        }
     }
     if let Some(idx_name) = &table_ref.at_clause {
-        preceding_aliases.insert(idx_name.clone());
+        if !preceding_aliases.insert(idx_name.clone()) {
+            return Err(ParseError::InvalidArguments(format!(
+                "table name or alias `{idx_name}` is specified more than once; assign distinct aliases to each table"
+            )));
+        }
     }
+    Ok(())
 }
 
 fn check_env_ref(
@@ -140,7 +149,7 @@ fn check_env_clause(
         FromClause::Tables(refs) => {
             for table_reference in refs {
                 check_env_ref(data_sources, ctes, table_reference, preceding_aliases, aliased_away)?;
-                record_ref_scope(table_reference, preceding_aliases, aliased_away);
+                record_ref_scope(table_reference, preceding_aliases, aliased_away)?;
             }
             Ok(())
         }
@@ -165,7 +174,7 @@ fn check_env_clause(
                     ));
                 }
             }
-            record_ref_scope(right, preceding_aliases, aliased_away);
+            record_ref_scope(right, preceding_aliases, aliased_away)?;
             Ok(())
         }
     }
@@ -300,7 +309,7 @@ fn is_ast_error_free_operand(expr: &ast::Expression) -> bool {
 
 fn is_ast_error_free_conjunct(expr: &ast::Expression) -> bool {
     match expr {
-        ast::Expression::Value(ast::Value::Boolean(_)) => true,
+        ast::Expression::Value(ast::Value::Boolean(_) | ast::Value::Null | ast::Value::Missing) => true,
         ast::Expression::IsNull(e)
         | ast::Expression::IsNotNull(e)
         | ast::Expression::IsMissing(e)
@@ -524,6 +533,9 @@ fn build_table_ref_node(
                     if path_expr.path_segments.len() > 1 {
                         return Err(ParseError::FromClausePathInvalidTableReference);
                     }
+                    if cte.depth >= super::MAX_PLAN_DEPTH {
+                        return Err(ParseError::PlanSizeLimitExceeded);
+                    }
                     let derived_schema = if table_ref.at_clause.is_none() {
                         cte.derived_schema.clone()
                     } else {
@@ -568,12 +580,12 @@ pub(super) fn build_from_node(
                 let ref0 = iter.next().ok_or(ParseError::FromClausePathInvalidTableReference)?;
                 let mut preceding_aliases = HashSet::new();
                 let mut aliased_away = HashMap::new();
-                record_ref_scope(&ref0, &mut preceding_aliases, &mut aliased_away);
+                record_ref_scope(&ref0, &mut preceding_aliases, &mut aliased_away)?;
                 let (mut node, _) = build_table_ref_node(ctx, ref0, TableScopeMode::Full)?;
                 for table_ref in iter {
                     let is_lateral =
                         lateral_path_head(&table_ref).is_some_and(|(_, head)| preceding_aliases.contains(head));
-                    record_ref_scope(&table_ref, &mut preceding_aliases, &mut aliased_away);
+                    record_ref_scope(&table_ref, &mut preceding_aliases, &mut aliased_away)?;
                     if is_lateral {
                         let ast::TableSource::Path(path) = table_ref.source else {
                             unreachable!("lateral_path_head requires TableSource::Path");
@@ -808,7 +820,8 @@ pub(super) fn primary_file_format(
         Ok(match primary_ds {
             common::DataSource::File(_, fmt, _)
             | common::DataSource::Files(_, fmt, _)
-            | common::DataSource::Stdin(fmt, _) => fmt.clone(),
+            | common::DataSource::Stdin(fmt, _)
+            | common::DataSource::SpooledStdin(_, fmt, _) => fmt.clone(),
         })
     }
 }

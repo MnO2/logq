@@ -67,7 +67,7 @@ pub(crate) fn aligned_range(data: &[u8], start: usize, end: usize) -> Range<usiz
 
 /// One regular input file shared by the scan workers, read at explicit offsets.
 pub(crate) struct FileInput {
-    file: File,
+    file: Arc<File>,
     len: u64,
     path: Option<PathBuf>,
 }
@@ -77,10 +77,20 @@ impl FileInput {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
         Ok(Self {
-            file,
+            file: Arc::new(file),
             len,
             path: Some(path.to_path_buf()),
         })
+    }
+
+    /// Wrap an anonymous spooled `stdin` file so morsel workers read it at explicit offsets while
+    /// attributing any error to `"stdin"`.
+    pub(crate) fn from_spooled_stdin(spool: &crate::common::types::StdinSpool) -> Self {
+        Self {
+            file: Arc::clone(spool.file()),
+            len: spool.len(),
+            path: Some(PathBuf::from("stdin")),
+        }
     }
 
     /// An anonymous temporary file holding `data`.
@@ -90,7 +100,7 @@ impl FileInput {
         let mut file = tempfile::tempfile()?;
         file.write_all(data)?;
         Ok(Self {
-            file,
+            file: Arc::new(file),
             len: data.len() as u64,
             path: None,
         })
@@ -132,12 +142,12 @@ impl FileInput {
 
     #[cfg(unix)]
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-        std::os::unix::fs::FileExt::read_at(&self.file, buffer, offset)
+        std::os::unix::fs::FileExt::read_at(&*self.file, buffer, offset)
     }
 
     #[cfg(windows)]
     fn read_at(&self, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-        std::os::windows::fs::FileExt::seek_read(&self.file, buffer, offset)
+        std::os::windows::fs::FileExt::seek_read(&*self.file, buffer, offset)
     }
 
     /// Fills `buffer` from `offset`; fewer bytes only at the end of the file.
@@ -645,11 +655,7 @@ impl PipelineSource {
 
     /// Resolve the actual `(worker_count, total_morsels, morsel_bytes)` for a split mode.
     pub(crate) fn plan_morsels(&self, threads: usize, split: MorselSplit) -> (usize, usize, usize) {
-        let threads = if threads == 0 {
-            std::thread::available_parallelism().map_or(1, usize::from)
-        } else {
-            threads
-        };
+        let threads = crate::execution::types::resolve_threads(threads);
         match self {
             PipelineSource::FileJson { input, .. }
             | PipelineSource::FileFixed { input, .. }

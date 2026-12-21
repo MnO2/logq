@@ -176,7 +176,7 @@ enum ErrorOrigin<'a> {
 fn parse_reader_error(line: &str) -> Option<(&str, Option<usize>, &str)> {
     const PREFIX: &str = "error: Reader Error: ";
     let rest = line.strip_prefix(PREFIX)?;
-    let (prefix_part, detail) = rest.rsplit_once(": ")?;
+    let (prefix_part, detail) = rest.split_once(": ")?;
     if let Some((source, line_str)) = prefix_part.rsplit_once(':') {
         if !line_str.is_empty() && line_str.bytes().all(|b| b.is_ascii_digit()) {
             return Some((source, line_str.parse::<usize>().ok(), detail));

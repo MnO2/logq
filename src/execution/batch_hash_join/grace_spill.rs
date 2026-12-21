@@ -855,11 +855,11 @@ impl GraceBackend for GraceProbeConfig {
                             (u64::MAX, rseq_data[row] as u32)
                         };
                         let mut values = Vec::with_capacity(out_cols);
-                        for c in 0..total_cols {
+                        for (c, col) in batch.columns.iter().enumerate() {
                             if c == left_seq_col || right_seq_col == Some(c) {
                                 continue;
                             }
-                            values.push(BatchToRowAdapter::extract_value(&batch.columns[c], row));
+                            values.push(BatchToRowAdapter::extract_value(col, row));
                         }
                         (seq, row_match_idx, values).encode(run_writer.row());
                         run_writer.end_row()?;
@@ -1067,6 +1067,22 @@ impl BatchStream for EmptyScopedBatchStream {
 /// Evaluate `residual` across every spilled `(left, right)` pair where at least one side has an
 /// absent (`NULL`/`MISSING`) equi-key and no remaining equi-key is definitely `FALSE`, recording
 /// the earliest failing `(left_seq, right_seq)` into `error_state` in bounded memory.
+fn segment_value_summaries(
+    seg: &SpillSegment,
+    names: &[String],
+) -> StreamResult<Vec<crate::execution::batch::value_type_mask::ValueSummary>> {
+    use crate::execution::batch::value_type_mask::ValueSummary;
+    let mut summaries = vec![ValueSummary::EMPTY; names.len()];
+    let mut reader = SpillBlockReader::open(seg.clone());
+    while !reader.is_exhausted() {
+        let batch = decode_batch(&mut reader, names.to_vec()).map_err(spill_io_error)?;
+        for (c, col) in batch.columns.iter().enumerate() {
+            summaries[c] = summaries[c].union(col.present_value_summary(batch.len));
+        }
+    }
+    Ok(summaries)
+}
+
 fn check_batch_grace_absent_errors(
     cfg: &GraceProbeConfig,
     right_segs: &[Option<SpillSegment>],
@@ -1076,74 +1092,124 @@ fn check_batch_grace_absent_errors(
     error_state: &mut GraceErrorState,
 ) -> StreamResult<()> {
     const RIGHT_CHUNK: usize = 256;
-    if cfg.residual.is_none() {
+    let Some(residual) = cfg.residual.as_ref() else {
         return Ok(());
-    }
+    };
     let left_schema = BatchSchema {
         types: vec![ColumnType::Mixed; cfg.left_names_with_seq.len()],
         names: cfg.left_names_with_seq.clone(),
     };
-    let check_pair =
-        |lseg: &SpillSegment, rseg: &SpillSegment, error_state: &mut GraceErrorState| -> StreamResult<()> {
-            let mut r_reader = SpillBlockReader::open(rseg.clone());
-            let mut active_rows = Vec::with_capacity(RIGHT_CHUNK);
-            while !r_reader.is_exhausted() {
-                let r_batch = decode_batch(&mut r_reader, cfg.right_names_with_seq.clone()).map_err(spill_io_error)?;
-                let mut cursor = 0usize;
-                while cursor < r_batch.len {
-                    active_rows.clear();
-                    while cursor < r_batch.len && active_rows.len() < RIGHT_CHUNK {
-                        if r_batch.selection.is_active(cursor, r_batch.len) {
-                            active_rows.push(cursor);
+    let empty_right = HashJoinTable::empty_with_metadata(
+        cfg.right_names_with_seq.clone(),
+        cfg.right_scopes_with_seq.clone(),
+        cfg.first_row_present_with_seq.clone(),
+        cfg.saw_any_row,
+    );
+    let plan = empty_right.output_plan(
+        &left_schema,
+        &cfg.left_scopes_with_seq,
+        cfg.join_type,
+        cfg.projections.as_ref(),
+    );
+    let folded_residual = residual.clone().fold_constants();
+    let check_pair = |lseg: &SpillSegment,
+                      lsummaries: &[crate::execution::batch::value_type_mask::ValueSummary],
+                      rseg: &SpillSegment,
+                      rsummaries: &[crate::execution::batch::value_type_mask::ValueSummary],
+                      error_state: &mut GraceErrorState|
+     -> StreamResult<()> {
+        let col_summaries = build_residual_value_summaries(lsummaries, rsummaries, &plan.residual_right_specs);
+        if formula_error_free_for_columns(
+            &folded_residual,
+            &plan.residual_names,
+            &plan.residual_scopes,
+            &col_summaries,
+            &cfg.variables,
+            &cfg.registry,
+        ) {
+            return Ok(());
+        }
+        let mut r_reader = SpillBlockReader::open(rseg.clone());
+        let mut active_rows = Vec::with_capacity(RIGHT_CHUNK);
+        while !r_reader.is_exhausted() {
+            let r_batch = decode_batch(&mut r_reader, cfg.right_names_with_seq.clone()).map_err(spill_io_error)?;
+            let mut cursor = 0usize;
+            while cursor < r_batch.len {
+                active_rows.clear();
+                while cursor < r_batch.len && active_rows.len() < RIGHT_CHUNK {
+                    if r_batch.selection.is_active(cursor, r_batch.len) {
+                        active_rows.push(cursor);
+                    }
+                    cursor += 1;
+                }
+                if active_rows.is_empty() {
+                    break;
+                }
+                let table = HashJoinTable::from_batch_rows_unindexed(
+                    &r_batch,
+                    &active_rows,
+                    cfg.right_scopes_with_seq.clone(),
+                    cfg.first_row_present_with_seq.clone(),
+                    cfg.saw_any_row,
+                );
+                let dummy_left = Box::new(EmptyScopedBatchStream {
+                    schema: left_schema.clone(),
+                    scopes: cfg.left_scopes_with_seq.clone(),
+                });
+                let mut checker = BatchHashJoinOperator::new(
+                    dummy_left,
+                    table,
+                    JoinProbeSpec {
+                        left_key_fields: cfg.left_key_fields.clone(),
+                        residual: cfg.residual.clone(),
+                        join_type: cfg.join_type,
+                        projections: cfg.projections.as_ref(),
+                        variables: cfg.variables.clone(),
+                        registry: cfg.registry.clone(),
+                    },
+                )
+                .with_absent_key_check(cfg.right_key_fields.clone());
+                let min_rseq = checker.right_row_seq(0).unwrap_or(0);
+                if error_state.exceeds_cutoff_at(0, min_rseq) {
+                    return Ok(());
+                }
+                let mut l_reader = SpillBlockReader::open(lseg.clone());
+                while !l_reader.is_exhausted() {
+                    let l_batch =
+                        decode_batch(&mut l_reader, cfg.left_names_with_seq.clone()).map_err(spill_io_error)?;
+                    if let TypedColumn::Int64 { data: lseq_data, .. } = &l_batch.columns[cfg.left_num_cols] {
+                        if let Some(first_active) =
+                            (0..l_batch.len).find(|&row| l_batch.selection.is_active(row, l_batch.len))
+                        {
+                            if error_state.exceeds_cutoff_at(lseq_data[first_active] as u64, min_rseq) {
+                                break;
+                            }
                         }
-                        cursor += 1;
                     }
-                    if active_rows.is_empty() {
-                        break;
-                    }
-                    let table = HashJoinTable::from_batch_rows_unindexed(
-                        &r_batch,
-                        &active_rows,
-                        cfg.right_scopes_with_seq.clone(),
-                        cfg.first_row_present_with_seq.clone(),
-                        cfg.saw_any_row,
-                    );
-                    let dummy_left = Box::new(EmptyScopedBatchStream {
-                        schema: left_schema.clone(),
-                        scopes: cfg.left_scopes_with_seq.clone(),
-                    });
-                    let checker = BatchHashJoinOperator::new(
-                        dummy_left,
-                        table,
-                        JoinProbeSpec {
-                            left_key_fields: cfg.left_key_fields.clone(),
-                            residual: cfg.residual.clone(),
-                            join_type: cfg.join_type,
-                            projections: cfg.projections.as_ref(),
-                            variables: cfg.variables.clone(),
-                            registry: cfg.registry.clone(),
-                        },
-                    )
-                    .with_absent_key_check(cfg.right_key_fields.clone());
-                    let mut l_reader = SpillBlockReader::open(lseg.clone());
-                    while !l_reader.is_exhausted() {
-                        let l_batch =
-                            decode_batch(&mut l_reader, cfg.left_names_with_seq.clone()).map_err(spill_io_error)?;
-                        checker.check_grace_absent_batch_errors(&l_batch, cfg.left_num_cols, error_state);
-                    }
+                    checker.check_grace_absent_batch_errors(&l_batch, cfg.left_num_cols, error_state);
                 }
             }
-            Ok(())
-        };
+        }
+        Ok(())
+    };
 
-    if let Some(r_abs) = absent_right {
+    let absent_right_summaries = absent_right
+        .map(|seg| segment_value_summaries(seg, &cfg.right_names_with_seq))
+        .transpose()?;
+    if let (Some(r_abs), Some(r_abs_summaries)) = (absent_right, absent_right_summaries.as_deref()) {
         for lseg in left_segs.iter().flatten() {
-            check_pair(lseg, r_abs, error_state)?;
+            let lsummaries = segment_value_summaries(lseg, &cfg.left_names_with_seq)?;
+            check_pair(lseg, &lsummaries, r_abs, r_abs_summaries, error_state)?;
         }
     }
     if let Some(l_abs) = absent_left {
-        for rseg in right_segs.iter().flatten().chain(absent_right) {
-            check_pair(l_abs, rseg, error_state)?;
+        let l_abs_summaries = segment_value_summaries(l_abs, &cfg.left_names_with_seq)?;
+        for rseg in right_segs.iter().flatten() {
+            let rsummaries = segment_value_summaries(rseg, &cfg.right_names_with_seq)?;
+            check_pair(l_abs, &l_abs_summaries, rseg, &rsummaries, error_state)?;
+        }
+        if let (Some(r_abs), Some(r_abs_summaries)) = (absent_right, absent_right_summaries.as_deref()) {
+            check_pair(l_abs, &l_abs_summaries, r_abs, r_abs_summaries, error_state)?;
         }
     }
     Ok(())

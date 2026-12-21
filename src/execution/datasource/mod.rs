@@ -11,7 +11,7 @@ mod timestamp;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use compression::{open_path, open_stdin, path_is_compressed};
+pub(crate) use compression::{is_compressed_magic, open_path, open_spooled_stdin, open_stdin, path_is_compressed};
 pub use format::schema_fields_for_format;
 pub(crate) use format::{
     LogFormat, delimited_separator, is_delimited_format, is_dynamic_format, is_regex_format, is_time_ordered,

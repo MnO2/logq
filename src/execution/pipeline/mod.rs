@@ -6,8 +6,10 @@
 pub(crate) mod aggregate_sink;
 mod cardinality_tail;
 pub(crate) mod chunked;
+mod feed;
 pub(crate) mod operators;
 pub(crate) mod planner;
+pub(crate) mod progress;
 pub(crate) mod sinks;
 pub(crate) mod source;
 pub(crate) mod streaming_sink;

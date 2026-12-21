@@ -714,15 +714,12 @@ impl RowStore {
         let columns = (0..self.kinds.len())
             .map(|column| match self.gather_typed(column, positions) {
                 Some(typed) => typed,
-                // NULL and MISSING live in the values, as the row adapter reports them.
-                None => TypedColumn::Mixed {
-                    data: positions
+                None => TypedColumn::mixed_from_values(
+                    positions
                         .iter()
                         .map(|&position| self.take_value(column, position))
                         .collect(),
-                    null: Bitmap::all_set(len),
-                    missing: Bitmap::all_set(len),
-                },
+                ),
             })
             .collect();
         ColumnBatch {
@@ -740,17 +737,15 @@ impl RowStore {
         let columns = (0..self.kinds.len())
             .map(|column| match self.gather_typed(column, positions) {
                 Some(typed) => typed,
-                None => TypedColumn::Mixed {
-                    data: positions
+                None => TypedColumn::mixed_from_values(
+                    positions
                         .iter()
                         .map(|&position| {
                             let (batch, row) = unpack_position(position);
                             BatchToRowAdapter::extract_value(&self.batches[batch].columns[column], row)
                         })
                         .collect(),
-                    null: Bitmap::all_set(len),
-                    missing: Bitmap::all_set(len),
-                },
+                ),
             })
             .collect();
         ColumnBatch {
@@ -1014,9 +1009,9 @@ mod tests {
                 port: rng.below(3) as u16,
             })),
             8 => Value::HttpRequest(Box::new(HttpRequest {
-                http_method: ["GET", "POST"][rng.below(2) as usize],
+                http_method: ["GET", "POST"][rng.below(2) as usize].into(),
                 url_raw: format!("http://example.com/{}", rng.below(3)),
-                http_version: "HTTP/1.1",
+                http_version: "HTTP/1.1".into(),
             })),
             9 => Value::Object(Box::default()),
             _ => Value::Array(vec![Value::Int(rng.below(3) as i64)]),
@@ -1093,11 +1088,7 @@ mod tests {
                 missing,
             };
         }
-        TypedColumn::Mixed {
-            data: values.to_vec(),
-            null: Bitmap::all_set(len),
-            missing: Bitmap::all_set(len),
-        }
+        TypedColumn::mixed_from_values(values.to_vec())
     }
 
     fn compare_rows(left: &[Value], right: &[Value], keys: &[SortKey]) -> CmpOrdering {

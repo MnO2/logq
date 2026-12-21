@@ -598,9 +598,9 @@ fn value_pool() -> Vec<Value> {
         object(&[("b", Value::Null), ("a", Value::Int(1))]),
         object(&[("a", Value::Int(1)), ("b", Value::Missing)]),
         Value::HttpRequest(Box::new(crate::common::types::HttpRequest {
-            http_method: "GET",
+            http_method: "GET".into(),
             url_raw: "/a".into(),
-            http_version: "HTTP/1.1",
+            http_version: "HTTP/1.1".into(),
         })),
         Value::Host(Box::new(crate::common::types::Host {
             hostname: "/a".into(),

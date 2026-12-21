@@ -50,6 +50,11 @@ pub enum Expression {
     Subquery(Box<Node>),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
+    SimpleCase {
+        operand: Box<Expression>,
+        branches: Vec<(Expression, Expression)>,
+        else_expr: Option<Box<Expression>>,
+    },
 }
 
 /// Evaluation environment for row expressions and predicates, keeping row attributes separate
@@ -233,6 +238,23 @@ impl Expression {
                     Ok(lv)
                 }
             }
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let op_val = operand.expression_value_in_env(env, registry)?;
+                for (when_expr, then_expr) in branches {
+                    let when_val = when_expr.expression_value_in_env(env, registry)?;
+                    if Relation::Equal.compare_ref(&op_val, &when_val)? == Some(true) {
+                        return then_expr.expression_value_in_env(env, registry);
+                    }
+                }
+                match else_expr {
+                    Some(e) => e.expression_value_in_env(env, registry),
+                    None => Ok(Value::Null),
+                }
+            }
         }
     }
 }
@@ -266,6 +288,9 @@ pub(crate) fn cast_value(val: Value, cast_type: &CastType) -> ExpressionResult<V
         (Value::Int(i), CastType::Varchar) => Ok(Value::String(i.to_string().into())),
         (Value::Float(f), CastType::Varchar) => Ok(Value::String(f.to_string().into())),
         (Value::Boolean(b), CastType::Varchar) => Ok(Value::String(b.to_string().into())),
+        (Value::DateTime(dt), CastType::Varchar) => Ok(Value::String(dt.to_string().into())),
+        (Value::Host(h), CastType::Varchar) => Ok(Value::String(h.to_string().into())),
+        (Value::HttpRequest(r), CastType::Varchar) => Ok(Value::String(r.to_string().into())),
         (Value::Boolean(_), CastType::Boolean) => Ok(val),
         (Value::String(s), CastType::Boolean) => match s.to_lowercase().as_str() {
             "true" => Ok(Value::Boolean(true)),
@@ -513,6 +538,9 @@ pub(crate) fn hash_join_needs_absent_key_check(equi_keys: &[(PathExpr, PathExpr)
     };
     let mut non_null: Vec<&PathExpr> = Vec::new();
     for c in &conjuncts[..first_fallible] {
+        if matches!(c, Formula::Constant(false)) {
+            return false;
+        }
         if let Formula::IsNotNull(inner) = c {
             if let Expression::Variable(path) = inner.as_ref() {
                 non_null.push(path);
@@ -554,6 +582,11 @@ impl Formula {
         }
         match self {
             Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
+            Formula::ExpressionPredicate(e)
+                if matches!(e.as_ref(), Expression::Constant(Value::Null | Value::Missing)) =>
+            {
+                true
+            }
             Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
                 is_simple(e)
             }
@@ -565,7 +598,538 @@ impl Formula {
             _ => false,
         }
     }
+}
 
+/// Collect every deduplicated [`PathExpr`] referenced by `formula` (recursing into expressions and
+/// nested formulas) so row join operators can track per-path [`ValueSummary`] domains.
+pub(crate) fn collect_formula_var_paths(formula: &Formula, out: &mut Vec<PathExpr>) {
+    fn collect_expr(expr: &Expression, out: &mut Vec<PathExpr>) {
+        match expr {
+            Expression::Constant(_) | Expression::Subquery(_) => {}
+            Expression::Variable(path) => {
+                if !out.contains(path) {
+                    out.push(path.clone());
+                }
+            }
+            Expression::Logic(f) => collect_formula_var_paths(f, out),
+            Expression::Function(_, args) => {
+                for arg in args {
+                    if let Named::Expression(e, _) = arg {
+                        collect_expr(e, out);
+                    }
+                }
+            }
+            Expression::Branch(branches, else_expr) => {
+                for (cond, then_expr) in branches {
+                    collect_formula_var_paths(cond, out);
+                    collect_expr(then_expr, out);
+                }
+                if let Some(e) = else_expr {
+                    collect_expr(e, out);
+                }
+            }
+            Expression::Cast(inner, _) => collect_expr(inner, out),
+            Expression::Coalesce(exprs) => {
+                for e in exprs {
+                    collect_expr(e, out);
+                }
+            }
+            Expression::NullIf(l, r) => {
+                collect_expr(l, out);
+                collect_expr(r, out);
+            }
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                collect_expr(operand, out);
+                for (w, t) in branches {
+                    collect_expr(w, out);
+                    collect_expr(t, out);
+                }
+                if let Some(e) = else_expr {
+                    collect_expr(e, out);
+                }
+            }
+        }
+    }
+
+    match formula {
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => {}
+        Formula::And(l, r) | Formula::Or(l, r) => {
+            collect_formula_var_paths(l, out);
+            collect_formula_var_paths(r, out);
+        }
+        Formula::Not(inner) => collect_formula_var_paths(inner, out),
+        Formula::Predicate(_, l, r)
+        | Formula::Like(l, r)
+        | Formula::NotLike(l, r)
+        | Formula::ILike(l, r)
+        | Formula::NotILike(l, r) => {
+            collect_expr(l, out);
+            collect_expr(r, out);
+        }
+        Formula::IsNull(e)
+        | Formula::IsNotNull(e)
+        | Formula::IsMissing(e)
+        | Formula::IsNotMissing(e)
+        | Formula::ExpressionPredicate(e)
+        | Formula::InSet { expr: e, .. }
+        | Formula::InSubquery(e, _)
+        | Formula::NotInSubquery(e, _) => collect_expr(e, out),
+        Formula::Between { expr, lower, upper, .. } => {
+            collect_expr(expr, out);
+            collect_expr(lower, out);
+            collect_expr(upper, out);
+        }
+        Formula::In(e, list) | Formula::NotIn(e, list) => {
+            collect_expr(e, out);
+            for item in list {
+                collect_expr(item, out);
+            }
+        }
+        Formula::Exists { .. } => {}
+    }
+}
+
+/// Sound check that `formula` cannot raise a runtime evaluation error on any row whose variable
+/// values fall within the non-absent domains returned by `resolve_var`.
+///
+/// Covers ordered comparisons, `BETWEEN`, `LIKE`/`ILIKE`, `IN`, `CASE`, `COALESCE`, `NULLIF`,
+/// safe `CAST`s, checked `i64`/float arithmetic via exact interval bounds, and pure built-in string
+/// functions registered with trusted [`crate::functions::registry::BuiltinKernel`] tags.
+pub(crate) fn formula_error_free_with_summaries(
+    formula: &Formula,
+    registry: &FunctionRegistry,
+    resolve_var: &impl Fn(&PathExpr) -> Option<crate::execution::batch::value_type_mask::ValueSummary>,
+) -> bool {
+    use crate::execution::batch::value_type_mask::{self as vm, ValueSummary};
+    use crate::functions::registry::BuiltinKernel;
+
+    fn expr_summary(
+        expr: &Expression,
+        registry: &FunctionRegistry,
+        resolve_var: &impl Fn(&PathExpr) -> Option<ValueSummary>,
+    ) -> Option<ValueSummary> {
+        match expr {
+            Expression::Constant(v) => Some(ValueSummary::of_value(v)),
+            Expression::Variable(path) => resolve_var(path),
+            Expression::Logic(f) => {
+                formula_error_free_with_summaries(f, registry, resolve_var).then_some(ValueSummary::of_mask(vm::BOOL))
+            }
+            Expression::Coalesce(exprs) => {
+                let mut out = ValueSummary::EMPTY;
+                for e in exprs {
+                    out = out.union(expr_summary(e, registry, resolve_var)?);
+                }
+                Some(out)
+            }
+            Expression::NullIf(l, r) => {
+                let ls = expr_summary(l, registry, resolve_var)?;
+                let _ = expr_summary(r, registry, resolve_var)?;
+                Some(ls)
+            }
+            Expression::Branch(branches, else_expr) => {
+                let mut out = ValueSummary::EMPTY;
+                for (cond, then_expr) in branches {
+                    if !formula_error_free_with_summaries(cond, registry, resolve_var) {
+                        return None;
+                    }
+                    out = out.union(expr_summary(then_expr, registry, resolve_var)?);
+                }
+                if let Some(e) = else_expr {
+                    out = out.union(expr_summary(e, registry, resolve_var)?);
+                }
+                Some(out)
+            }
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let _ = expr_summary(operand, registry, resolve_var)?;
+                let mut out = ValueSummary::EMPTY;
+                for (when_expr, then_expr) in branches {
+                    let _ = expr_summary(when_expr, registry, resolve_var)?;
+                    out = out.union(expr_summary(then_expr, registry, resolve_var)?);
+                }
+                if let Some(e) = else_expr {
+                    out = out.union(expr_summary(e, registry, resolve_var)?);
+                }
+                Some(out)
+            }
+            Expression::Cast(inner, cast_type) => {
+                if let Expression::Constant(v) = inner.as_ref() {
+                    return cast_value(v.clone(), cast_type)
+                        .ok()
+                        .map(|out| ValueSummary::of_value(&out));
+                }
+                let s = expr_summary(inner, registry, resolve_var)?;
+                if s.mask == 0 {
+                    return Some(ValueSummary::EMPTY);
+                }
+                match cast_type {
+                    CastType::Varchar if s.mask & !vm::VARCHAR_CASTABLE == 0 => Some(ValueSummary::of_mask(vm::STR)),
+                    CastType::Float if s.mask & !vm::NUM == 0 => Some(ValueSummary::of_mask(vm::FLOAT)),
+                    CastType::Int if s.mask & !(vm::INT | vm::BOOL) == 0 => {
+                        let mut out = if s.has_int() {
+                            ValueSummary::int_range(s.int_min, s.int_max)
+                        } else {
+                            ValueSummary::EMPTY
+                        };
+                        if s.mask & vm::BOOL != 0 {
+                            out = out.union(ValueSummary::int_range(0, 1));
+                        }
+                        Some(out)
+                    }
+                    CastType::Boolean if s.mask == vm::BOOL => Some(s),
+                    CastType::Timestamp if s.mask == vm::DATETIME => Some(s),
+                    _ => None,
+                }
+            }
+            Expression::Function(name, args) => {
+                let kernel = registry.builtin_kernel(name)?;
+                let eval_arg = |arg: &Named| match arg {
+                    Named::Expression(e, _) => expr_summary(e, registry, resolve_var),
+                    _ => None,
+                };
+                match kernel {
+                    BuiltinKernel::Plus
+                    | BuiltinKernel::Minus
+                    | BuiltinKernel::Times
+                    | BuiltinKernel::Divide
+                    | BuiltinKernel::Modulo => {
+                        let [a, b] = args.as_slice() else { return None };
+                        let ls = eval_arg(a)?;
+                        let rs = eval_arg(b)?;
+                        if (ls.mask & !vm::NUM != 0) || (rs.mask & !vm::NUM != 0) {
+                            return None;
+                        }
+                        if ls.mask == 0 || rs.mask == 0 {
+                            return Some(ValueSummary::EMPTY);
+                        }
+                        let mut out = ValueSummary::EMPTY;
+                        if ls.has_float() || rs.has_float() {
+                            out.mask |= vm::FLOAT;
+                        }
+                        if ls.has_int() && rs.has_int() {
+                            let (lo, hi) = match kernel {
+                                BuiltinKernel::Plus => {
+                                    (ls.int_min.checked_add(rs.int_min)?, ls.int_max.checked_add(rs.int_max)?)
+                                }
+                                BuiltinKernel::Minus => {
+                                    (ls.int_min.checked_sub(rs.int_max)?, ls.int_max.checked_sub(rs.int_min)?)
+                                }
+                                BuiltinKernel::Times => {
+                                    let corners = [
+                                        i128::from(ls.int_min) * i128::from(rs.int_min),
+                                        i128::from(ls.int_min) * i128::from(rs.int_max),
+                                        i128::from(ls.int_max) * i128::from(rs.int_min),
+                                        i128::from(ls.int_max) * i128::from(rs.int_max),
+                                    ];
+                                    let lo = i64::try_from(*corners.iter().min().unwrap()).ok()?;
+                                    let hi = i64::try_from(*corners.iter().max().unwrap()).ok()?;
+                                    (lo, hi)
+                                }
+                                BuiltinKernel::Divide => {
+                                    if ls.int_min == i64::MIN && rs.int_min <= -1 && rs.int_max >= -1 {
+                                        return None;
+                                    }
+                                    if ls.int_min == i64::MIN {
+                                        (i64::MIN, i64::MAX)
+                                    } else {
+                                        let max_abs = ls.int_min.abs().max(ls.int_max.abs());
+                                        (-max_abs, max_abs)
+                                    }
+                                }
+                                BuiltinKernel::Modulo => (ls.int_min.min(0), ls.int_max.max(0)),
+                                _ => unreachable!(),
+                            };
+                            out = out.union(ValueSummary::int_range(lo, hi));
+                        }
+                        Some(out)
+                    }
+                    BuiltinKernel::Negate => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        if s.mask & !vm::NUM != 0 {
+                            return None;
+                        }
+                        if s.mask == 0 {
+                            return Some(ValueSummary::EMPTY);
+                        }
+                        let mut out = if s.has_float() {
+                            ValueSummary::of_mask(vm::FLOAT)
+                        } else {
+                            ValueSummary::EMPTY
+                        };
+                        if s.has_int() {
+                            if s.int_min == i64::MIN {
+                                return None;
+                            }
+                            out = out.union(ValueSummary::int_range(-s.int_max, -s.int_min));
+                        }
+                        Some(out)
+                    }
+                    BuiltinKernel::UnaryPlus => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        (s.mask & !vm::NUM == 0).then_some(s)
+                    }
+                    BuiltinKernel::Abs => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        if s.mask & !vm::NUM != 0 {
+                            return None;
+                        }
+                        if s.mask == 0 {
+                            return Some(ValueSummary::EMPTY);
+                        }
+                        let mut out = if s.has_float() {
+                            ValueSummary::of_mask(vm::FLOAT)
+                        } else {
+                            ValueSummary::EMPTY
+                        };
+                        if s.has_int() {
+                            if s.int_min == i64::MIN {
+                                return None;
+                            }
+                            let max_abs = s.int_min.abs().max(s.int_max.abs());
+                            let min_abs = if s.int_min <= 0 && s.int_max >= 0 {
+                                0
+                            } else {
+                                s.int_min.abs().min(s.int_max.abs())
+                            };
+                            out = out.union(ValueSummary::int_range(min_abs, max_abs));
+                        }
+                        Some(out)
+                    }
+                    BuiltinKernel::Floor | BuiltinKernel::Ceil => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        if s.mask == 0 || s.mask == vm::INT {
+                            Some(s)
+                        } else {
+                            None
+                        }
+                    }
+                    BuiltinKernel::Round => match args.as_slice() {
+                        [a] => {
+                            let s = eval_arg(a)?;
+                            if s.mask == 0 || s.mask == vm::INT {
+                                Some(s)
+                            } else {
+                                None
+                            }
+                        }
+                        [a, Named::Expression(Expression::Constant(Value::Int(d)), _)] => {
+                            let s = eval_arg(a)?;
+                            if s.mask & !vm::NUM != 0 {
+                                return None;
+                            }
+                            if s.mask == 0 {
+                                return Some(ValueSummary::EMPTY);
+                            }
+                            let dec = i32::try_from(*d).ok()?;
+                            let mut out = if s.has_float() {
+                                ValueSummary::of_mask(vm::FLOAT)
+                            } else {
+                                ValueSummary::EMPTY
+                            };
+                            if s.has_int() {
+                                let lo = crate::functions::arithmetic::round_i64_decimals(s.int_min, dec).ok()?;
+                                let hi = crate::functions::arithmetic::round_i64_decimals(s.int_max, dec).ok()?;
+                                out = out.union(ValueSummary::int_range(lo, hi));
+                            }
+                            Some(out)
+                        }
+                        _ => None,
+                    },
+                    BuiltinKernel::Lower
+                    | BuiltinKernel::Upper
+                    | BuiltinKernel::Trim
+                    | BuiltinKernel::LTrim
+                    | BuiltinKernel::RTrim => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        if s.mask & !vm::STR != 0 {
+                            return None;
+                        }
+                        Some(if s.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::of_mask(vm::STR)
+                        })
+                    }
+                    BuiltinKernel::Concat => {
+                        let [a, b] = args.as_slice() else { return None };
+                        let ls = eval_arg(a)?;
+                        let rs = eval_arg(b)?;
+                        if (ls.mask & !vm::STR != 0) || (rs.mask & !vm::STR != 0) {
+                            return None;
+                        }
+                        Some(if ls.mask == 0 || rs.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::of_mask(vm::STR)
+                        })
+                    }
+                    BuiltinKernel::Replace => {
+                        let [a, b, c] = args.as_slice() else { return None };
+                        let s0 = eval_arg(a)?;
+                        let s1 = eval_arg(b)?;
+                        let s2 = eval_arg(c)?;
+                        if (s0.mask & !vm::STR != 0) || (s1.mask & !vm::STR != 0) || (s2.mask & !vm::STR != 0) {
+                            return None;
+                        }
+                        Some(if s0.mask == 0 || s1.mask == 0 || s2.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::of_mask(vm::STR)
+                        })
+                    }
+                    BuiltinKernel::StartsWith | BuiltinKernel::EndsWith => {
+                        let [a, b] = args.as_slice() else { return None };
+                        let ls = eval_arg(a)?;
+                        let rs = eval_arg(b)?;
+                        if (ls.mask & !vm::STR != 0) || (rs.mask & !vm::STR != 0) {
+                            return None;
+                        }
+                        Some(if ls.mask == 0 || rs.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::of_mask(vm::BOOL)
+                        })
+                    }
+                    BuiltinKernel::Position => {
+                        let [a, b] = args.as_slice() else { return None };
+                        let ls = eval_arg(a)?;
+                        let rs = eval_arg(b)?;
+                        if (ls.mask & !vm::STR != 0) || (rs.mask & !vm::STR != 0) {
+                            return None;
+                        }
+                        Some(if ls.mask == 0 || rs.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::int_range(0, i64::MAX)
+                        })
+                    }
+                    BuiltinKernel::CharLength => {
+                        let [a] = args.as_slice() else { return None };
+                        let s = eval_arg(a)?;
+                        if s.mask & !vm::STR != 0 {
+                            return None;
+                        }
+                        Some(if s.mask == 0 {
+                            ValueSummary::EMPTY
+                        } else {
+                            ValueSummary::int_range(0, i64::MAX)
+                        })
+                    }
+                    BuiltinKernel::Substring => match args.as_slice() {
+                        [a, b] => {
+                            let s0 = eval_arg(a)?;
+                            let s1 = eval_arg(b)?;
+                            if (s0.mask & !vm::STR != 0) || (s1.mask & !vm::INT != 0) {
+                                return None;
+                            }
+                            Some(if s0.mask == 0 || s1.mask == 0 {
+                                ValueSummary::EMPTY
+                            } else {
+                                ValueSummary::of_mask(vm::STR)
+                            })
+                        }
+                        [a, b, c] => {
+                            let s0 = eval_arg(a)?;
+                            let s1 = eval_arg(b)?;
+                            let s2 = eval_arg(c)?;
+                            if (s0.mask & !vm::STR != 0) || (s1.mask & !vm::INT != 0) || (s2.mask & !vm::INT != 0) {
+                                return None;
+                            }
+                            Some(if s0.mask == 0 || s1.mask == 0 || s2.mask == 0 {
+                                ValueSummary::EMPTY
+                            } else {
+                                ValueSummary::of_mask(vm::STR)
+                            })
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
+            Expression::Subquery(_) => None,
+        }
+    }
+
+    let like_safe = |expr: &Expression, pattern: &Expression, ci: bool| -> bool {
+        let Some(es) = expr_summary(expr, registry, resolve_var) else {
+            return false;
+        };
+        if es.mask & !vm::STR != 0 {
+            return false;
+        }
+        match pattern {
+            Expression::Constant(Value::Null | Value::Missing) => true,
+            Expression::Constant(Value::String(pat)) => eval_like_match("", pat, ci).is_ok(),
+            _ => false,
+        }
+    };
+
+    match formula {
+        Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
+        Formula::ExpressionPredicate(e) => expr_summary(e, registry, resolve_var).is_some(),
+        Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
+            expr_summary(e, registry, resolve_var).is_some()
+        }
+        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => {
+            expr_summary(l, registry, resolve_var).is_some() && expr_summary(r, registry, resolve_var).is_some()
+        }
+        Formula::Predicate(
+            Relation::LessThan | Relation::LessEqual | Relation::MoreThan | Relation::GreaterEqual,
+            l,
+            r,
+        ) => matches!(
+            (
+                expr_summary(l, registry, resolve_var),
+                expr_summary(r, registry, resolve_var),
+            ),
+            (Some(ls), Some(rs)) if vm::is_order_compatible(ls.mask, rs.mask)
+        ),
+        Formula::Between { expr, lower, upper, .. } => matches!(
+            (
+                expr_summary(expr, registry, resolve_var),
+                expr_summary(lower, registry, resolve_var),
+                expr_summary(upper, registry, resolve_var),
+            ),
+            (Some(es), Some(ls), Some(us))
+                if vm::is_order_compatible(es.mask, ls.mask) && vm::is_order_compatible(es.mask, us.mask)
+        ),
+        Formula::Like(e, p) | Formula::NotLike(e, p) => like_safe(e, p, false),
+        Formula::ILike(e, p) | Formula::NotILike(e, p) => like_safe(e, p, true),
+        Formula::In(e, list) | Formula::NotIn(e, list) => {
+            expr_summary(e, registry, resolve_var).is_some()
+                && list
+                    .iter()
+                    .all(|item| expr_summary(item, registry, resolve_var).is_some())
+        }
+        Formula::InSet { expr, .. } => expr_summary(expr, registry, resolve_var).is_some(),
+        Formula::Not(inner) => formula_error_free_with_summaries(inner, registry, resolve_var),
+        Formula::And(l, r) => {
+            matches!(l.as_ref(), Formula::Constant(false))
+                || (formula_error_free_with_summaries(l, registry, resolve_var)
+                    && formula_error_free_with_summaries(r, registry, resolve_var))
+        }
+        Formula::Or(l, r) => {
+            matches!(l.as_ref(), Formula::Constant(true))
+                || (formula_error_free_with_summaries(l, registry, resolve_var)
+                    && formula_error_free_with_summaries(r, registry, resolve_var))
+        }
+        Formula::InSubquery(..) | Formula::NotInSubquery(..) | Formula::Exists(..) => false,
+    }
+}
+
+impl Formula {
     #[cfg(test)]
     pub(crate) fn evaluate(
         &self,
@@ -1127,6 +1691,17 @@ impl Expression {
             Expression::Cast(inner, _) => inner.has_subquery_formula(),
             Expression::Coalesce(exprs) => exprs.iter().any(Expression::has_subquery_formula),
             Expression::NullIf(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                operand.has_subquery_formula()
+                    || branches
+                        .iter()
+                        .any(|(w, t)| w.has_subquery_formula() || t.has_subquery_formula())
+                    || else_expr.as_ref().is_some_and(|e| e.has_subquery_formula())
+            }
         }
     }
 
@@ -1197,6 +1772,35 @@ impl Expression {
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
             )),
+            Expression::SimpleCase {
+                operand,
+                branches,
+                else_expr,
+            } => {
+                let mat_operand =
+                    Box::new(operand.materialize_subqueries(variables, registry, threads, memory, error_tracker)?);
+                let mat_branches = branches
+                    .iter()
+                    .map(|(w, t)| {
+                        Ok((
+                            w.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
+                            t.materialize_subqueries(variables, registry, threads, memory, error_tracker)?,
+                        ))
+                    })
+                    .collect::<CreateStreamResult<Vec<_>>>()?;
+                let mat_else = else_expr
+                    .as_ref()
+                    .map(|e| {
+                        e.materialize_subqueries(variables, registry, threads, memory, error_tracker)
+                            .map(Box::new)
+                    })
+                    .transpose()?;
+                Ok(Expression::SimpleCase {
+                    operand: mat_operand,
+                    branches: mat_branches,
+                    else_expr: mat_else,
+                })
+            }
         }
     }
 }

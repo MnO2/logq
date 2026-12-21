@@ -158,7 +158,7 @@ impl PartialAggregateState {
         let shards = if partitioned { threads } else { 1 };
         let (counted, _count_charges): (Vec<Vec<PrefixCounts<'_>>>, Vec<MemoryReservation>) = if partitioned {
             let mode = normalize_partition_key_mode(&mut states);
-            let partitions = threads * 4;
+            let partitions = threads.saturating_mul(4);
             let mut index_charge = MemoryReservation::new(memory.clone());
             if index_charge.is_enabled() {
                 index_charge.add((groups + states.len() * (partitions + 1)) * size_of::<u32>())?;

@@ -2,7 +2,10 @@
 //! suggestions by edit distance.
 
 pub(crate) fn render(query: &str, offset: usize, message: &str, label: &str, hint: Option<&str>) -> String {
-    let offset = offset.min(query.len());
+    let mut offset = offset.min(query.len());
+    while offset > 0 && !query.is_char_boundary(offset) {
+        offset -= 1;
+    }
     let line_start = query[..offset].rfind('\n').map_or(0, |position| position + 1);
     let line_end = query[offset..]
         .find('\n')

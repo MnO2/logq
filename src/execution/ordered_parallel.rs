@@ -2,43 +2,21 @@
 //! consumer receives the results in index order. Workers run at most `window` items ahead of
 //! the consumer, so the results waiting to be taken stay bounded however slow the consumer is.
 
-use std::collections::VecDeque;
+use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::thread::JoinHandle;
-
-struct State<T> {
-    next_claim: usize,
-    next_emit: usize,
-    /// Results of items `next_emit..`, `None` while an item is still being produced.
-    slots: VecDeque<Option<T>>,
-    cancelled: bool,
-    failed: bool,
-}
-
-struct Shared<T> {
-    state: Mutex<State<T>>,
-    /// Signals the consumer: the next item is ready, or a worker failed.
-    ready: Condvar,
-    /// Signals the workers: the consumer took an item, or cancelled.
-    space: Condvar,
-    count: usize,
-    window: usize,
-}
-
-impl<T> Shared<T> {
-    fn lock(&self) -> MutexGuard<'_, State<T>> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-}
 
 /// A worker produced no result because `produce` panicked.
 #[derive(Debug)]
 pub(crate) struct WorkerPanicked;
 
+/// Results by index, `None` while an item is being produced.
+type ItemExchange<T> = OrderedExchange<Option<Result<T, WorkerPanicked>>>;
+
 pub(crate) struct OrderedParallel<T> {
-    shared: Arc<Shared<T>>,
+    exchange: Arc<ItemExchange<T>>,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -51,114 +29,55 @@ impl<T: Send + 'static> OrderedParallel<T> {
         window: usize,
         produce: impl Fn(usize) -> T + Send + Sync + 'static,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                next_claim: 0,
-                next_emit: 0,
-                slots: VecDeque::new(),
-                cancelled: false,
-                failed: false,
-            }),
-            ready: Condvar::new(),
-            space: Condvar::new(),
-            count,
-            window: window.max(1),
-        });
         let produce = Arc::new(produce);
         let mut parallel = Self {
-            shared,
+            exchange: Arc::new(ItemExchange::new(MorselWindow::new(count, window))),
             workers: Vec::new(),
         };
         for _ in 0..workers.clamp(1, count.max(1)) {
-            let shared = parallel.shared.clone();
-            let produce = produce.clone();
+            let (exchange, produce) = (parallel.exchange.clone(), produce.clone());
+            let guard = exchange.enter();
             // On failure `parallel` is dropped, which stops the workers started so far.
-            let handle = std::thread::Builder::new()
-                .name("logq-ordered".into())
-                .spawn(move || Self::work(&shared, &*produce))?;
+            let handle = std::thread::Builder::new().name("logq-ordered".into()).spawn(move || {
+                let worker = guard.on_its_thread();
+                while let Some(index) = worker.claim() {
+                    let result = catch_unwind(AssertUnwindSafe(|| produce(index))).map_err(|_| WorkerPanicked);
+                    let mut slots = exchange.lock();
+                    if result.is_err() {
+                        exchange.fail(&mut slots, index);
+                    }
+                    exchange.finish(slots, index, |slot| *slot = Some(result));
+                }
+            })?;
             parallel.workers.push(handle);
         }
         Ok(parallel)
     }
 
-    fn work(shared: &Shared<T>, produce: &(dyn Fn(usize) -> T + Send + Sync)) {
-        loop {
-            let index = {
-                let mut state = shared.lock();
-                loop {
-                    if state.cancelled || state.failed || state.next_claim == shared.count {
-                        return;
-                    }
-                    if state.next_claim < state.next_emit + shared.window {
-                        break;
-                    }
-                    state = shared
-                        .space
-                        .wait(state)
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                }
-                let index = state.next_claim;
-                state.next_claim += 1;
-                state.slots.push_back(None);
-                index
-            };
-            let result = catch_unwind(AssertUnwindSafe(|| produce(index)));
-            let mut state = shared.lock();
-            match result {
-                Ok(value) => {
-                    // Items are only taken from the front once they are ready, so this item's
-                    // slot is still there unless the consumer cancelled.
-                    let offset = index - state.next_emit;
-                    if let Some(slot) = state.slots.get_mut(offset) {
-                        *slot = Some(value);
-                    }
-                    if offset == 0 {
-                        shared.ready.notify_one();
-                    }
-                }
-                Err(_) => {
-                    state.failed = true;
-                    shared.ready.notify_one();
-                    shared.space.notify_all();
-                    return;
-                }
-            }
-        }
-    }
-
-    /// The next item in index order; `None` after the last one.
+    /// The next item in index order; `None` after the last one. Nothing comes after a failed one.
     pub(crate) fn next(&mut self) -> Option<Result<T, WorkerPanicked>> {
-        let shared = &self.shared;
-        let mut state = shared.lock();
+        let mut slots = self.exchange.lock();
         loop {
-            if state.failed {
+            if slots.window.is_past_failure() {
                 return Some(Err(WorkerPanicked));
             }
-            if state.next_emit == shared.count {
+            if slots.window.is_complete() {
                 return None;
             }
-            if matches!(state.slots.front(), Some(Some(_))) {
-                let value = state.slots.pop_front().flatten().expect("the front slot is ready");
-                state.next_emit += 1;
-                shared.space.notify_one();
-                return Some(Ok(value));
+            if slots.due().is_some_and(|slot| slot.is_some()) {
+                return self.exchange.advance(&mut slots).flatten();
             }
-            state = shared
-                .ready
-                .wait(state)
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if slots.is_abandoned() {
+                return Some(Err(WorkerPanicked));
+            }
+            slots = self.exchange.wait_for_due(slots);
         }
     }
 }
 
 impl<T> Drop for OrderedParallel<T> {
     fn drop(&mut self) {
-        {
-            let mut state = self.shared.lock();
-            state.cancelled = true;
-            state.slots.clear();
-        }
-        self.shared.space.notify_all();
+        drop(self.exchange.cancel());
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
@@ -231,6 +150,10 @@ mod tests {
                 None => panic!("the failure was lost"),
             }
         }
-        assert!(taken <= 10);
+        assert_eq!(taken, 10, "every item before the failed one arrives");
+        assert!(
+            matches!(parallel.next(), Some(Err(WorkerPanicked))),
+            "and none after it"
+        );
     }
 }

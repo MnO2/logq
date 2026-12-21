@@ -87,6 +87,7 @@ fn input_bytes(node: &Node) -> Option<u64> {
     };
     match node {
         Node::DataSource(DataSource::File(path, _, _), _) => plain_len(path),
+        Node::DataSource(DataSource::SpooledStdin(spool, _, _), _) => (!spool.is_compressed()).then(|| spool.len()),
         Node::DataSource(DataSource::Files(paths, _, _), _) => paths
             .iter()
             .try_fold(0u64, |sum, path| Some(sum.saturating_add(plain_len(path)?))),
@@ -211,26 +212,33 @@ pub(crate) fn bucket_join_source(
 ) -> Result<BucketJoinSource, Option<CreateStreamError>> {
     let left_keys: Vec<PathExpr> = spec.equi_keys.iter().map(|(l, _)| l.clone()).collect();
     let right_keys: Vec<PathExpr> = spec.equi_keys.iter().map(|(_, r)| r.clone()).collect();
+    let staged_errors = crate::execution::datasource::ErrorTracker::new(options.error_tracker.mode());
     let ctx = crate::execution::types::BatchPlanCtx {
         variables,
         registry,
         required_fields: None,
-        options,
+        options: BatchOptions {
+            error_tracker: &staged_errors,
+            ..options
+        },
     };
     match build_tables(spec.left, spec.right, &left_keys, right_keys, spec.join_type, ctx) {
-        Some((left_table, right_table, left_plan, right_plan)) => Ok(BucketJoinSource::new(
-            left_table,
-            right_table,
-            crate::execution::batch_hash_join::JoinProbeSpec {
-                left_key_fields: left_keys,
-                residual: spec.residual.cloned(),
-                join_type: spec.join_type,
-                projections: options.scoped_projections,
-                variables: variables.clone(),
-                registry: registry.clone(),
-            },
-        )
-        .with_plans(left_plan, right_plan)),
+        Some((left_table, right_table, left_plan, right_plan)) => {
+            options.error_tracker.record_skipped_n(staged_errors.skipped_count());
+            Ok(BucketJoinSource::new(
+                left_table,
+                right_table,
+                crate::execution::batch_hash_join::JoinProbeSpec {
+                    left_key_fields: left_keys,
+                    residual: spec.residual.cloned(),
+                    join_type: spec.join_type,
+                    projections: options.scoped_projections,
+                    variables: variables.clone(),
+                    registry: registry.clone(),
+                },
+            )
+            .with_plans(left_plan, right_plan))
+        }
         None if hook() == Some(Hook::RequireLeft) => Err(Some(CreateStreamError::Stream(Box::new(
             StreamError::General("LOGQ_JOIN_BUILD=require-left: the left-side build did not complete".into()),
         )))),
@@ -253,6 +261,21 @@ fn build_tables(
     crate::execution::plan_trace::CapturedPlan,
 )> {
     let tracker = HashJoinTable::build_tracker(ctx.options.memory.clone());
+    // Reserve headroom while building the left and matching-right tables so pinning both in memory
+    // cannot starve downstream spillable operators (e.g. `ORDER BY`, `GROUP BY`, `DISTINCT`) in a
+    // narrow `--max-memory` band. Matches right-build's `limit / 3` soft cap unless `require-left`
+    // is explicitly requested.
+    let mut headroom = crate::execution::memory::MemoryReservation::new(tracker.clone());
+    if let Some(limit) = ctx.options.memory.limit() {
+        if limit >= crate::execution::spill::MIN_HASH_SPILL_BUDGET {
+            let reserve = if hook() == Some(Hook::RequireLeft) {
+                crate::execution::spill::MIN_SPILL_HEADROOM
+            } else {
+                (limit - limit / 3).max(crate::execution::spill::MIN_SPILL_HEADROOM)
+            };
+            headroom.add(reserve.min(limit)).ok()?;
+        }
+    }
     let is_left_outer = matches!(join_type, LogicalJoinType::Left | LogicalJoinType::Right);
 
     // The left input is read to its end and closed before the right one is opened.

@@ -162,14 +162,7 @@ impl ReaderError {
             ReaderError::ParseJson(_) => json_reader::INVALID_JSON.to_string(),
             ReaderError::JsonRecord(detail) => detail.to_string(),
             ReaderError::CsvParse(_) => "invalid CSV/TSV input".to_string(),
-            ReaderError::RegexFormat(err) => match err {
-                RegexFormatError::LineMismatch
-                | RegexFormatError::ParseInteger { .. }
-                | RegexFormatError::ParseFloat { .. }
-                | RegexFormatError::NonFiniteFloat { .. }
-                | RegexFormatError::ParseDateTime { .. } => "input line failed regex format parsing".to_string(),
-                other => other.to_string(),
-            },
+            ReaderError::RegexFormat(err) => err.to_string(),
         }
     }
 }
@@ -256,6 +249,11 @@ pub struct ReaderBuilder {
 
 pub trait RecordRead {
     fn read_record(&mut self) -> ReaderResult<Option<Record>>;
+    /// Returns `true` only when the reader already holds a complete non-blank input line in its
+    /// in-memory buffer, so the next `read_record` call cannot block on the underlying source.
+    fn has_buffered_input(&self) -> bool {
+        false
+    }
 }
 
 pub(crate) struct MultiFileReader {
@@ -265,6 +263,10 @@ pub(crate) struct MultiFileReader {
 }
 
 impl RecordRead for MultiFileReader {
+    fn has_buffered_input(&self) -> bool {
+        self.current.as_ref().is_some_and(RecordRead::has_buffered_input)
+    }
+
     fn read_record(&mut self) -> ReaderResult<Option<Record>> {
         loop {
             if self.current.is_none() {
@@ -488,9 +490,139 @@ impl<R: io::Read> Reader<R> {
             }
         }
     }
+    fn parse_fixed_field(datatype: &DataType, s: &str) -> Result<Value, ReaderError> {
+        match datatype {
+            DataType::DateTime => parse_utc_timestamp(s).map(Value::DateTime).map_err(Into::into),
+            DataType::AccessLogDateTime => {
+                if s == "-" {
+                    Ok(Value::Null)
+                } else {
+                    parse_s3_timestamp(s.as_bytes())
+                        .map(Value::DateTime)
+                        .ok_or(ReaderError::InvalidDateTime)
+                }
+            }
+            DataType::EpochDateTime => {
+                if s == "-" {
+                    Ok(Value::Null)
+                } else {
+                    parse_epoch_timestamp(s.as_bytes())
+                        .map(Value::DateTime)
+                        .ok_or(ReaderError::InvalidDateTime)
+                }
+            }
+            DataType::String => {
+                let stripped = field_parser::strip_quotes(s.as_bytes());
+                // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
+                let unquoted = std::str::from_utf8(stripped).expect("ASCII delimiter strip preserves UTF-8");
+                Ok(Value::String(unquoted.into()))
+            }
+            DataType::Integral => s.parse::<i64>().map(Value::Int).map_err(Into::into),
+            DataType::NullableIntegral => {
+                if s == "-" {
+                    Ok(Value::Null)
+                } else {
+                    s.parse::<i64>().map(Value::Int).map_err(Into::into)
+                }
+            }
+            DataType::Float => s.parse::<f64>().map_err(ReaderError::from).and_then(|f| {
+                if f.is_finite() {
+                    Ok(Value::Float(OrderedFloat::from(f)))
+                } else {
+                    Err(ReaderError::NumericOutOfRange)
+                }
+            }),
+            DataType::Host => {
+                if s == "-" {
+                    Ok(Value::Null)
+                } else {
+                    common::types::parse_host(s)
+                        .map(|host| Value::Host(Box::new(host)))
+                        .map_err(Into::into)
+                }
+            }
+            DataType::HttpRequest => common::types::parse_nullable_http_request(s)
+                .map(|req| req.map_or(Value::Null, |request| Value::HttpRequest(Box::new(request))))
+                .map_err(Into::into),
+        }
+    }
+
+    fn fixed_line_parses_ok(&self, trimmed: &str) -> bool {
+        if self
+            .required_field_mask
+            .as_ref()
+            .is_some_and(|mask| mask.iter().all(|&need| !need))
+        {
+            return true;
+        }
+        let mut offsets = Vec::with_capacity(self.field_count);
+        batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut offsets);
+        for i in 0..self.field_count {
+            if self.required_field_mask.as_ref().is_some_and(|mask| !mask[i]) {
+                continue;
+            }
+            let Some(&(start, end)) = offsets.get(i) else {
+                continue;
+            };
+            if Self::parse_fixed_field(&self.datatypes[i], &trimmed[start..end]).is_err() {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl<R: io::Read> RecordRead for Reader<R> {
+    fn has_buffered_input(&self) -> bool {
+        let buf = self.rdr.buffer();
+        if let Some(csv) = self.csv.as_ref() {
+            return csv.has_buffered_input(buf);
+        }
+        if !self.error_tracker.is_skip() {
+            return buf
+                .iter()
+                .position(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+                .is_some_and(|first| memchr::memchr(b'\n', &buf[first..]).is_some());
+        }
+        if matches!(self.format, LogFormat::Jsonl) && !self.bom_checked && self.line_number == 0 {
+            return false;
+        }
+        let mut pos = 0usize;
+        while let Some(rel) = memchr::memchr(b'\n', &buf[pos..]) {
+            let end = pos + rel + 1;
+            let line = &buf[pos..end];
+            pos = end;
+            let Ok(text) = std::str::from_utf8(line) else {
+                continue;
+            };
+            match self.format {
+                LogFormat::Regex => {
+                    if self.regex_format.as_ref().is_some_and(|f| f.parse_line(text).is_ok()) {
+                        return true;
+                    }
+                }
+                LogFormat::Jsonl => {
+                    if text.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')) {
+                        continue;
+                    }
+                    if json_reader::is_valid_record_line(text) {
+                        return true;
+                    }
+                }
+                _ => {
+                    let trimmed = text.trim_end();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if self.fixed_line_parses_ok(trimmed) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn read_record(&mut self) -> ReaderResult<Option<Record>> {
         if let Some(csv) = self.csv.as_mut() {
             return csv.read_record_with_source(&mut self.rdr, self.source_label.as_deref());
@@ -516,7 +648,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
                 }
                 if !self.bom_checked {
                     self.bom_checked = true;
-                    if self.buf.starts_with('\u{FEFF}') {
+                    if self.line_number == 1 && self.buf.starts_with('\u{FEFF}') {
                         self.buf.drain(..'\u{FEFF}'.len_utf8());
                     }
                 }
@@ -574,63 +706,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
                     continue;
                 };
                 let s = &trimmed[start..end];
-                let parsed: Result<Value, ReaderError> = match &datatypes[i] {
-                    DataType::DateTime => parse_utc_timestamp(s).map(Value::DateTime).map_err(Into::into),
-                    DataType::AccessLogDateTime => {
-                        if s == "-" {
-                            Ok(Value::Null)
-                        } else {
-                            parse_s3_timestamp(s.as_bytes())
-                                .map(Value::DateTime)
-                                .ok_or(ReaderError::InvalidDateTime)
-                        }
-                    }
-                    DataType::EpochDateTime => {
-                        if s == "-" {
-                            Ok(Value::Null)
-                        } else {
-                            parse_epoch_timestamp(s.as_bytes())
-                                .map(Value::DateTime)
-                                .ok_or(ReaderError::InvalidDateTime)
-                        }
-                    }
-                    DataType::String => {
-                        let stripped = field_parser::strip_quotes(s.as_bytes());
-                        // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
-                        let unquoted = std::str::from_utf8(stripped).expect("ASCII delimiter strip preserves UTF-8");
-                        Ok(Value::String(unquoted.into()))
-                    }
-                    DataType::Integral => s.parse::<i64>().map(Value::Int).map_err(Into::into),
-                    DataType::NullableIntegral => {
-                        if s == "-" {
-                            Ok(Value::Null)
-                        } else {
-                            s.parse::<i64>().map(Value::Int).map_err(Into::into)
-                        }
-                    }
-                    DataType::Float => s.parse::<f64>().map_err(ReaderError::from).and_then(|f| {
-                        if f.is_finite() {
-                            Ok(Value::Float(OrderedFloat::from(f)))
-                        } else {
-                            Err(ReaderError::NumericOutOfRange)
-                        }
-                    }),
-                    DataType::Host => {
-                        if s == "-" {
-                            Ok(Value::Null)
-                        } else {
-                            common::types::parse_host(s)
-                                .map(|host| Value::Host(Box::new(host)))
-                                .map_err(Into::into)
-                        }
-                    }
-                    DataType::HttpRequest => {
-                        let s = s.trim_matches('"');
-                        common::types::parse_http_request(s)
-                            .map(|request| Value::HttpRequest(Box::new(request)))
-                            .map_err(Into::into)
-                    }
-                };
+                let parsed = Self::parse_fixed_field(&datatypes[i], s);
                 match parsed {
                     Ok(v) => {
                         record_vars.insert(field_names[i].clone(), v);
