@@ -143,6 +143,11 @@
 
 ### Testing, Refactoring & Documentation
 
+- **Metamorphic fuzzer for grouped queries (`scripts/metamorphic_fuzz.py`)**:
+  - Random pairs of equivalent queries (another order of the `SELECT` list or of the keys, one more alias of a key, another table alias, qualified paths), each checked against an answer that is worked out from the input rows. So it sees what comparing pipelines or the two queries cannot: both wrong alike. Python 3.9 and a logq binary are enough.
+  - A pair depends on its seed and index only. Failing pairs are saved with their rows, queries, answers and output, run again with `--replay`, and made smaller with `--shrink`, which keeps the way in which they fail.
+  - On the revision before the fix of the `GROUP BY` aliases (see above), 50 of the 100 pairs of seed 42 fail, with wrong values and with rejections, all from that one defect. They pass now, as do 2,800 pairs of other seeds.
+  - CI runs the 100 pairs on one pipeline (200 queries, a few seconds) and keeps the failing ones as a build artifact.
 - **Name binding has one owner (`src/logical/binding/`)**:
   - Planner passes rewrote the query and looked the rewritten names up again. GROUP BY keys were resolved and named twice, the output columns of a block were derived in eight places, and HAVING, DISTINCT and ORDER BY each had a copy of the rules for repeated names. `Projection` now identifies the columns of a SELECT list by position and alone decides what a name or a position means. `GroupedSelect` binds a grouped block once, by one table of where each clause looks (`Clause::tiers`), and bound expressions are not looked up again. Every grouped block is planned as grouping, `HAVING` and projection, without the projection where it would change nothing. Replaces `having/{mod,compound,distinct_order}.rs`, `order_by.rs` and the second key resolver in `parser/group_by.rs`.
   - A query with two planning errors can report the other one than before. `HAVING` comes before `ORDER BY`.
