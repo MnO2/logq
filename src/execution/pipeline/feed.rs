@@ -5,7 +5,7 @@ use crate::execution::memory::MemoryTracker;
 use crate::execution::pipeline::chunked::{
     ChunkFeed, Framer, StreamChunk, chunk_params, max_chunk_bytes, spawn_chunked_feeder,
 };
-use crate::execution::pipeline::progress::{OrderedExchange, Slots};
+use crate::execution::pipeline::progress::{OrderedExchange, Slots, Worker};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::StreamResult;
 use std::sync::Arc;
@@ -54,20 +54,39 @@ impl ClaimedMorsel {
 
 impl MorselFeed {
     /// The next morsel for this worker, waiting for the window; `None` if none is left to work on.
-    pub(crate) fn next<S: Default>(&self, exchange: &OrderedExchange<S>) -> Option<(usize, ClaimedMorsel)> {
+    pub(crate) fn next<S: Default>(&self, worker: &Worker<'_, S>) -> Option<(usize, ClaimedMorsel)> {
         match self {
             MorselFeed::Files { source, plan } => {
-                let id = exchange.claim()?;
+                let id = worker.claim()?;
                 Some((id, ClaimedMorsel::File(source.clone(), *plan)))
             }
             MorselFeed::Chunks(feed) => {
-                if exchange.is_cancelled() {
+                if worker.exchange().is_cancelled() {
                     return None;
                 }
-                let (id, chunk) = feed.next(|id| exchange.admit(id))?;
+                let (id, chunk) = feed.next(|id| worker.admit(id))?;
                 Some((id, ClaimedMorsel::Chunk(feed.clone(), Box::new(chunk))))
             }
         }
+    }
+
+    /// A first morsel for each worker that is about to start, claimed before any of them runs: one
+    /// that starts late still has work, and the first to start does not take every morsel of a
+    /// small input. Fewer than `workers` if the input or the window is smaller, and none of a
+    /// stream, whose chunks come from the framer in order. Does not wait
+    /// ([`OrderedExchange::claim_first`]).
+    pub(crate) fn first<S: Default>(
+        &self,
+        exchange: &OrderedExchange<S>,
+        workers: usize,
+    ) -> impl Iterator<Item = (usize, ClaimedMorsel)> + use<S> {
+        let claimed = match self {
+            MorselFeed::Files { source, plan } => Some((exchange.claim_first(workers), source.clone(), *plan)),
+            MorselFeed::Chunks(_) => None,
+        };
+        claimed
+            .into_iter()
+            .flat_map(|(morsels, source, plan)| morsels.map(move |id| (id, ClaimedMorsel::File(source.clone(), plan))))
     }
 
     /// Read no more input, though the scan may still work on what was read.

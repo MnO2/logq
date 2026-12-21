@@ -39,8 +39,8 @@ impl<T: Send + 'static> OrderedParallel<T> {
             let guard = exchange.enter();
             // On failure `parallel` is dropped, which stops the workers started so far.
             let handle = std::thread::Builder::new().name("logq-ordered".into()).spawn(move || {
-                let _guard = guard;
-                while let Some(index) = exchange.claim() {
+                let worker = guard.on_its_thread();
+                while let Some(index) = worker.claim() {
                     let result = catch_unwind(AssertUnwindSafe(|| produce(index))).map_err(|_| WorkerPanicked);
                     let mut slots = exchange.lock();
                     if result.is_err() {

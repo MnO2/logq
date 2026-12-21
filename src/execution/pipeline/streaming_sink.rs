@@ -8,7 +8,7 @@ use crate::execution::pipeline::feed::{ClaimedMorsel, MorselFeed, MorselPlan, Sc
 use crate::execution::pipeline::operators::{
     WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, has_parallel_full_join, wrap_chain_for_morsel,
 };
-use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange, Refused, Turn, wait};
+use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange, Refused, Turn, Worker, wait};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -194,8 +194,7 @@ impl MorselStreamingStream {
             let handle = std::thread::Builder::new()
                 .name(format!("logq-scan-{worker_idx}"))
                 .spawn(move || {
-                    let _guard = guard;
-                    Self::worker_loop(&exchange, &feed, &context);
+                    Self::worker_loop(&guard.on_its_thread(), &feed, &context);
                 })
                 .map_err(|error| StreamError::General(format!("could not start parallel pipeline worker: {error}")))?;
             threads.workers.push(handle);
@@ -203,8 +202,9 @@ impl MorselStreamingStream {
         Ok(())
     }
 
-    fn worker_loop(exchange: &StreamingExchange, feed: &MorselFeed, context: &WorkerContext) {
-        while let Some((morsel, claimed)) = feed.next(exchange) {
+    fn worker_loop(worker: &Worker<'_, MorselSlot>, feed: &MorselFeed, context: &WorkerContext) {
+        let exchange = worker.exchange();
+        while let Some((morsel, claimed)) = feed.next(worker) {
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Self::scan_morsel(exchange, morsel, claimed, context)
             }))
@@ -627,7 +627,9 @@ mod tests {
                 .map(|_| {
                     let (exchange, feed, claimed) = (exchange.clone(), feed.clone(), claimed.clone());
                     std::thread::spawn(move || {
-                        let (morsel, _) = feed.next(&exchange).expect("a chunk is queued for every worker");
+                        let worker = exchange.enter();
+                        let next = feed.next(&worker.on_its_thread());
+                        let (morsel, _) = next.expect("a chunk is queued for every worker");
                         claimed.send(morsel).unwrap();
                     })
                 })

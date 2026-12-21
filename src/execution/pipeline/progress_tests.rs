@@ -92,6 +92,41 @@ fn waits_end_with_a_failure_the_end_of_input_and_cancellation() {
     });
 }
 
+/// The thread that starts the workers is the consumer, and nobody moves the window while it
+/// waits. First morsels are therefore what the window holds at that moment, and no more.
+#[test]
+fn whoever_starts_the_workers_claims_first_morsels_without_waiting() {
+    within_patience(|| {
+        let exchange = |total, width| Arc::new(OrderedExchange::<u8>::new(MorselWindow::new(total, width)));
+        // One for each worker, where the input and the window have as many.
+        assert_eq!(exchange(8, 4).claim_first(4), 0..4);
+        assert_eq!(exchange(3, 4).claim_first(4), 0..3);
+        let narrow = exchange(8, 2);
+        assert_eq!(narrow.claim_first(4), 0..2);
+        assert!(narrow.claim_first(4).is_empty(), "the window is full");
+        assert_eq!(narrow.lock().waiting(), 0);
+
+        // A worker that already runs takes the morsels of the workers that have not started. This
+        // hung a scan: the starter claimed as a worker does, and waited for the window.
+        let raced = exchange(8, 2);
+        let ahead = raced.enter();
+        assert_eq!(ahead.on_its_thread().claim(), Some(0));
+        assert_eq!(raced.claim_first(2), 1..2);
+        assert!(raced.claim_first(1).is_empty());
+        // The worker waits for the consumer, as it should, and goes on when the window moves.
+        let later = std::thread::spawn(move || ahead.on_its_thread().claim());
+        while raced.lock().waiting() < 1 {
+            std::thread::yield_now();
+        }
+        raced.advance(&mut raced.lock());
+        assert_eq!(later.join().unwrap(), Some(2));
+
+        let over = exchange(8, 4);
+        drop(over.cancel());
+        assert!(over.claim_first(4).is_empty());
+    });
+}
+
 #[test]
 fn a_consumer_does_not_wait_for_workers_that_are_gone() {
     within_patience(|| {

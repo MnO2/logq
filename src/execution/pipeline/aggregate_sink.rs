@@ -315,14 +315,16 @@ impl MorselAggregateStream {
         // Only the workers keep the feed.
         let feed = threads.start_feed(source, plan, exchange, &self.memory)?;
         let context = Arc::new(context);
+        let mut first = feed.first(exchange, plan.workers);
         for worker_idx in 0..plan.workers {
             let (exchange, feed, context) = (exchange.clone(), feed.clone(), context.clone());
             let guard = exchange.enter();
+            let mut first = first.next();
             let handle = std::thread::Builder::new()
                 .name(format!("logq-scan-{worker_idx}"))
                 .spawn(move || {
-                    let _guard = guard;
-                    while let Some((morsel, claimed)) = feed.next(&exchange) {
+                    let worker = guard.on_its_thread();
+                    while let Some((morsel, claimed)) = first.take().or_else(|| feed.next(&worker)) {
                         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             context.aggregate(&exchange, morsel, claimed)
                         }))

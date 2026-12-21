@@ -14,9 +14,16 @@
 //! left that a worker could give back. So whatever the operators above keep, the item that they
 //! wait for gets through, and every other wait ends when it does.
 //!
+//! The consumer waits for output of the due morsel and for nothing else. It alone moves the window,
+//! so a wait of its own for the window would be for itself. Waiting for the window is therefore a
+//! method of [`Worker`], which a thread gets on itself and cannot hand on. The thread that starts
+//! the workers has [`OrderedExchange::claim_first`] only, which takes what the window holds and
+//! never waits. (It once claimed a first morsel for each worker as a worker does. One that was
+//! already running took the last morsel inside the window, and the scan hung.)
+//!
 //! | Who waits | For what | Ended by |
 //! | --- | --- | --- |
-//! | worker, [`OrderedExchange::claim`] and [`OrderedExchange::admit`] | its morsel inside the window | the consumer when it advances (one worker each time); a failure, the end of the input or cancellation (all) |
+//! | worker, [`Worker::claim`] and [`Worker::admit`] | its morsel inside the window | the consumer when it advances (one worker each time); a failure, the end of the input or cancellation (all) |
 //! | worker, `ChunkFeed::next` | a chunk | the framer when it sends one or ends |
 //! | worker, [`OrderedExchange::wait_for_room`] | memory for its batch | the consumer when it takes a batch or advances; a failure or cancellation |
 //! | worker, `push_batch` | room in its slot's queue | the consumer when it takes a batch; a failure or cancellation |
@@ -35,6 +42,7 @@
 
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use std::collections::VecDeque;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
@@ -141,8 +149,8 @@ pub(crate) enum Refused {
     Wait,
     /// Pass on uncharged. The item is in flight, not retained: one thread charges nothing for the
     /// batch or the block that it is reading either, and the operators above spill what they keep.
-    /// At most one batch and one chunk of a scan are outside the budget at a time, because only one
-    /// can be next.
+    /// At most one batch and one chunk that a scan hands on are outside the budget at a time,
+    /// because only one can be next. A worker that reads its own batches (top-N) has one each.
     PassUncharged,
     /// The operators above cannot spill below this budget, so the query does not fit.
     Fail,
@@ -268,9 +276,26 @@ impl<S: Default> OrderedExchange<S> {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    /// Claim a first morsel for each of `workers` that are about to start, before any of them
+    /// runs: then every worker has work, however late its thread starts. Takes the morsels that
+    /// are inside the window and never waits, so the thread that starts the workers can call it.
+    pub(crate) fn claim_first(&self, workers: usize) -> std::ops::Range<usize> {
+        let mut slots = self.lock();
+        let first = slots.window.unclaimed;
+        for _ in 0..workers {
+            let morsel = slots.window.unclaimed;
+            if slots.window.admission(morsel) != Admission::Admit {
+                break;
+            }
+            slots.window.unclaimed += 1;
+            slots.open(morsel);
+        }
+        first..slots.window.unclaimed
+    }
+
     /// Claim the next morsel. Waits for the window; `None` if no morsel is left to work on. Any
     /// worker can take any morsel, so it does not matter which one a wake-up reaches.
-    pub(crate) fn claim(&self) -> Option<usize> {
+    fn claim(&self) -> Option<usize> {
         let mut slots = self.lock();
         loop {
             let morsel = slots.window.unclaimed;
@@ -290,7 +315,7 @@ impl<S: Default> OrderedExchange<S> {
     /// is not needed. The consumer wakes one worker for each morsel that it takes, so only the
     /// worker with the next morsel may wait here: another one could take its wake-up and go back to
     /// sleep. `ChunkFeed::next` keeps the others out.
-    pub(crate) fn admit(&self, morsel: usize) -> bool {
+    fn admit(&self, morsel: usize) -> bool {
         let mut slots = self.lock();
         loop {
             match slots.window.admission(morsel) {
@@ -405,6 +430,40 @@ impl<S: Default> OrderedExchange<S> {
 
 pub(crate) struct WorkerGuard<S: Default> {
     exchange: Arc<OrderedExchange<S>>,
+}
+
+impl<S: Default> WorkerGuard<S> {
+    /// The worker's side of the exchange. Call on the worker's own thread.
+    pub(crate) fn on_its_thread(&self) -> Worker<'_, S> {
+        Worker {
+            exchange: &self.exchange,
+            stays_on_its_thread: PhantomData,
+        }
+    }
+}
+
+/// A worker on its own thread, which may wait for the window. The consumer must not: nobody else
+/// would move it. So the handle cannot be sent to another thread, and a thread that only starts
+/// workers has none to claim with.
+pub(crate) struct Worker<'a, S: Default> {
+    exchange: &'a Arc<OrderedExchange<S>>,
+    stays_on_its_thread: PhantomData<*const ()>,
+}
+
+impl<S: Default> Worker<'_, S> {
+    pub(crate) fn exchange(&self) -> &Arc<OrderedExchange<S>> {
+        self.exchange
+    }
+
+    /// [`OrderedExchange::claim`].
+    pub(crate) fn claim(&self) -> Option<usize> {
+        self.exchange.claim()
+    }
+
+    /// [`OrderedExchange::admit`].
+    pub(crate) fn admit(&self, morsel: usize) -> bool {
+        self.exchange.admit(morsel)
+    }
 }
 
 impl<S: Default> Drop for WorkerGuard<S> {

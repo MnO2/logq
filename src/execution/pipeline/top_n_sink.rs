@@ -22,7 +22,7 @@ use crate::execution::pipeline::feed::{MorselFeed, MorselPlan, ScanThreads};
 use crate::execution::pipeline::operators::{
     WorkerOp, build_full_join_post_eof_stream, chain_schema_and_scopes, wrap_chain_for_morsel,
 };
-use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
+use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange, Refused, Turn, Worker};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
@@ -74,7 +74,6 @@ fn reserve_worker_batch(
     heap: &mut ColumnTopN,
     worker_runs: &mut Option<SpilledRuns>,
     heap_res: &mut MemoryReservation,
-    can_spill: bool,
     plan: &WorkerPlan,
 ) -> StreamResult<()> {
     if !input.is_enabled() {
@@ -83,12 +82,14 @@ fn reserve_worker_batch(
     if input.add(batch_bytes).is_ok() {
         return Ok(());
     }
-    if !can_spill {
-        return Err(StreamError::MemoryBudgetExceeded);
-    }
     let Some(budget) = plan.memory.limit() else {
         return Ok(());
     };
+    // The worker reads the batch itself, so no reader gives room back while it waits: the batch
+    // is next. Each worker can have one such batch.
+    if Turn::Next.when_refused(budget) == Refused::Fail {
+        return Err(StreamError::MemoryBudgetExceeded);
+    }
     if !heap.is_empty() && heap_res.bytes() > 0 {
         spill_worker_heap(heap, worker_runs, heap_res)?;
         if input.add(batch_bytes).is_ok() {
@@ -111,7 +112,11 @@ fn reserve_worker_batch(
 /// One worker: claim morsels until there are none (or they come after a failed one), offering
 /// every batch to one heap and spilling sorted candidate runs to disk if the worker's share of
 /// `--max-memory` fills.
-fn run_worker(plan: &WorkerPlan, feed: &MorselFeed) -> (Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation) {
+fn run_worker(
+    plan: &WorkerPlan,
+    feed: &MorselFeed,
+    worker: &Worker<'_, Option<StreamError>>,
+) -> (Vec<HeldRow>, Option<SpilledRuns>, MemoryReservation) {
     let mut heap = ColumnTopN::new(plan.limit, plan.keys.clone());
     let mut reservation = MemoryReservation::new(plan.memory.clone());
     let mut worker_runs: Option<SpilledRuns> = None;
@@ -125,7 +130,7 @@ fn run_worker(plan: &WorkerPlan, feed: &MorselFeed) -> (Vec<HeldRow>, Option<Spi
         .flatten();
     let exchange = &plan.exchange;
     let is_wanted = |morsel: usize| exchange.lock().window.wants(morsel);
-    while let Some((morsel, claimed)) = feed.next(exchange) {
+    while let Some((morsel, claimed)) = feed.next(worker) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let leaf = claimed.open(morsel, exchange.cancelled())?;
             let mut stream = wrap_chain_for_morsel(leaf, &plan.ops, morsel);
@@ -143,7 +148,6 @@ fn run_worker(plan: &WorkerPlan, feed: &MorselFeed) -> (Vec<HeldRow>, Option<Spi
                         &mut heap,
                         &mut worker_runs,
                         &mut reservation,
-                        can_spill,
                         plan,
                     )?;
                 }
@@ -351,9 +355,10 @@ impl MorselTopNStream {
         let mut failure = None;
         for worker in 0..workers {
             let (worker_plan, worker_feed) = (plan.clone(), feed.clone());
+            let guard = exchange.enter();
             match std::thread::Builder::new()
                 .name(format!("logq-scan-{worker}"))
-                .spawn(move || run_worker(&worker_plan, &worker_feed))
+                .spawn(move || run_worker(&worker_plan, &worker_feed, &guard.on_its_thread()))
             {
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
