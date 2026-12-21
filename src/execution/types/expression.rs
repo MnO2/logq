@@ -8,7 +8,8 @@
 use super::*;
 use crate::common;
 use crate::common::types::{Value, VariableName, Variables};
-use crate::functions::FunctionRegistry;
+use crate::execution::stream::Record;
+use crate::functions::{FunctionRegistry, Volatility};
 use crate::syntax::ast::{CastType, PathExpr, PathSegment};
 use ordered_float::OrderedFloat;
 use std::sync::Arc;
@@ -68,6 +69,8 @@ pub(crate) struct EvalEnv<'a> {
     pub(crate) outer_scope: Option<&'a Variables>,
     pub(crate) hidden: Option<&'a Variables>,
     pub(crate) slot_group: Option<common::types::SlotGroupId>,
+    /// The row that `variables` and `record_scopes` would be merged over ([`EvalEnv::of_pair`]).
+    below: Option<&'a Record>,
 }
 
 impl<'a> EvalEnv<'a> {
@@ -84,6 +87,18 @@ impl<'a> EvalEnv<'a> {
             outer_scope,
             hidden: None,
             slot_group: None,
+            below: None,
+        }
+    }
+
+    /// What `below.merge(above)` holds, without merging the two rows: a name means what `above` has
+    /// under it, and what `below` has if `above` has nothing. A join tests its pairs in it, because
+    /// most of them do not match and a merged row is a copy of both.
+    #[inline]
+    pub(crate) fn of_pair(below: &'a Record, above: &'a Record, outer_scope: Option<&'a Variables>) -> Self {
+        Self {
+            below: Some(below),
+            ..Self::new(above.to_variables(), above.scopes(), outer_scope)
         }
     }
 
@@ -94,8 +109,73 @@ impl<'a> EvalEnv<'a> {
     }
 
     #[inline]
-    pub(crate) fn bare_scopes(&self) -> Option<&'a Variables> {
+    fn bare_scopes(&self) -> Option<&'a Variables> {
         self.allow_bare_scopes.then_some(self.record_scopes).flatten()
+    }
+
+    /// The value of a column that is called by its name alone.
+    #[inline]
+    fn named(&self, name: &str) -> Option<&'a Value> {
+        let Some(below) = self.below else {
+            return common::types::scoped_get_env(self.variables, self.bare_scopes(), self.outer_scope, name);
+        };
+        let scoped = |scopes: Option<&'a Variables>| scopes.filter(|_| self.allow_bare_scopes)?.get(name);
+        self.variables
+            .get(name)
+            .or_else(|| below.to_variables().get(name))
+            .or_else(|| scoped(self.record_scopes))
+            .or_else(|| scoped(below.scopes()))
+            .or_else(|| self.outer_scope?.get(name))
+    }
+
+    /// The value at `path`.
+    fn at(&self, path: &PathExpr) -> Value {
+        if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
+            return self.named(name).cloned().unwrap_or(Value::Missing);
+        }
+        let read = |variables: &Variables, scopes: Option<&Variables>| {
+            let bare_scopes = scopes.filter(|_| self.allow_bare_scopes);
+            common::types::get_value_by_path_expr_full(
+                path,
+                0,
+                variables,
+                scopes,
+                bare_scopes,
+                self.outer_scope,
+                self.hidden,
+            )
+        };
+        let Some(below) = self.below else {
+            return read(self.variables, self.record_scopes);
+        };
+        // `t.x` with a table `t` is the usual path of a join: the table comes before any field.
+        if let [PathSegment::AttrName(table), _, ..] = path.path_segments.as_slice() {
+            let table = |scopes: Option<&'a Variables>| scopes?.get(table);
+            if let Some(row) = table(self.record_scopes).or_else(|| table(below.scopes())) {
+                return common::types::apply_path_to_value(path, 1, row);
+            }
+        }
+        // Only the name that the path starts with is looked up, so the maps of the row that has it
+        // stand for the merged ones.
+        let (Some(PathSegment::AttrName(name)) | Some(PathSegment::ArrayIndex(name, _))) = path.path_segments.first()
+        else {
+            // `.*` reads all of them.
+            let mut merged = below.to_variables().clone();
+            merged.extend(self.variables.iter().map(|(name, value)| (name.clone(), value.clone())));
+            return read(&merged, None);
+        };
+        let has = |map: Option<&Variables>| map.is_some_and(|map| map.contains_key(name));
+        let scopes = if has(self.record_scopes) {
+            self.record_scopes
+        } else {
+            below.scopes()
+        };
+        let variables = if has(Some(self.variables)) {
+            self.variables
+        } else {
+            below.to_variables()
+        };
+        read(variables, scopes)
     }
 
     #[inline]
@@ -146,33 +226,10 @@ impl Expression {
             }
             Expression::Variable(path_expr) => {
                 // Fast path: single-segment AttrName or Hidden is the overwhelmingly common case
-                if path_expr.path_segments.len() == 1 {
-                    match &path_expr.path_segments[0] {
-                        PathSegment::AttrName(name) => {
-                            return Ok(common::types::scoped_get_env(
-                                env.variables,
-                                env.bare_scopes(),
-                                env.outer_scope,
-                                name,
-                            )
-                            .cloned()
-                            .unwrap_or(Value::Missing));
-                        }
-                        PathSegment::Hidden(name) => {
-                            return Ok(env.hidden.and_then(|h| h.get(name)).cloned().unwrap_or(Value::Missing));
-                        }
-                        _ => {}
-                    }
+                if let [PathSegment::Hidden(name)] = path_expr.path_segments.as_slice() {
+                    return Ok(env.hidden.and_then(|h| h.get(name)).cloned().unwrap_or(Value::Missing));
                 }
-                Ok(common::types::get_value_by_path_expr_full(
-                    path_expr,
-                    0,
-                    env.variables,
-                    env.record_scopes,
-                    env.bare_scopes(),
-                    env.outer_scope,
-                    env.hidden,
-                ))
+                Ok(env.at(path_expr))
             }
             Expression::Function(name, arguments) => {
                 let mut values: Vec<Value> = Vec::with_capacity(arguments.len());
@@ -1200,8 +1257,7 @@ impl Formula {
                 match (left_formula.as_ref(), right_formula.as_ref()) {
                     (Expression::Variable(pe), Expression::Constant(constant)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
-                            match common::types::scoped_get_env(env.variables, env.bare_scopes(), env.outer_scope, name)
-                            {
+                            match env.named(name) {
                                 Some(val) => return Ok(relation.compare_ref(val, constant)?),
                                 None => return Ok(None), // Missing
                             }
@@ -1209,8 +1265,7 @@ impl Formula {
                     }
                     (Expression::Constant(constant), Expression::Variable(pe)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
-                            match common::types::scoped_get_env(env.variables, env.bare_scopes(), env.outer_scope, name)
-                            {
+                            match env.named(name) {
                                 Some(val) => return Ok(relation.compare_ref(constant, val)?),
                                 None => return Ok(None),
                             }
@@ -1385,6 +1440,60 @@ impl Formula {
                     _ => EvaluateError::Expression(ExpressionError::InvalidArguments),
                 })?;
                 Ok(Some(exists))
+            }
+        }
+    }
+
+    /// Whether this reads constants and columns that are called `table.column` only, without a
+    /// volatile function or a subquery. Adds the tables to `tables`.
+    pub(crate) fn reads_columns_of(&self, registry: &FunctionRegistry, tables: &mut Vec<String>) -> bool {
+        fn reads(expr: &Expression, registry: &FunctionRegistry, tables: &mut Vec<String>) -> bool {
+            match expr {
+                Expression::Constant(_) => true,
+                Expression::Variable(path) => match path.path_segments.as_slice() {
+                    [PathSegment::AttrName(table), _, ..] => {
+                        if !tables.contains(table) {
+                            tables.push(table.clone());
+                        }
+                        true
+                    }
+                    _ => false,
+                },
+                Expression::Cast(inner, _) => reads(inner, registry, tables),
+                Expression::Function(name, args) => {
+                    registry.volatility(name) == Some(Volatility::Immutable)
+                        && args
+                            .iter()
+                            .all(|arg| matches!(arg, Named::Expression(expr, _) if reads(expr, registry, tables)))
+                }
+                _ => false,
+            }
+        }
+        match self {
+            Formula::Constant(_) => true,
+            Formula::And(l, r) | Formula::Or(l, r) => {
+                l.reads_columns_of(registry, tables) && r.reads_columns_of(registry, tables)
+            }
+            Formula::Not(inner) => inner.reads_columns_of(registry, tables),
+            Formula::Predicate(_, l, r)
+            | Formula::Like(l, r)
+            | Formula::NotLike(l, r)
+            | Formula::ILike(l, r)
+            | Formula::NotILike(l, r) => reads(l, registry, tables) && reads(r, registry, tables),
+            Formula::IsNull(expr)
+            | Formula::IsNotNull(expr)
+            | Formula::IsMissing(expr)
+            | Formula::IsNotMissing(expr)
+            | Formula::ExpressionPredicate(expr)
+            | Formula::InSet { expr, .. } => reads(expr, registry, tables),
+            Formula::In(expr, list) | Formula::NotIn(expr, list) => {
+                reads(expr, registry, tables) && list.iter().all(|item| reads(item, registry, tables))
+            }
+            Formula::Between { expr, lower, upper, .. } => [expr, lower, upper]
+                .into_iter()
+                .all(|expr| reads(expr, registry, tables)),
+            Formula::SlotGroupIs(_) | Formula::InSubquery(..) | Formula::NotInSubquery(..) | Formula::Exists(_) => {
+                false
             }
         }
     }

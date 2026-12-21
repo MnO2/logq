@@ -16,7 +16,7 @@ pub(crate) use scan::{ProjectionStream, UnnestStream};
 pub(crate) use setop::{DistinctStream, ExceptStream, IntersectStream, UnionStream, build_setop_right_set};
 
 use super::datasource::RecordRead;
-use super::types::StreamResult;
+use super::types::{EvalEnv, StreamResult};
 use crate::common;
 use crate::common::types::{SlotGroupId, Value, VariableName, Variables};
 use crate::syntax::ast;
@@ -268,7 +268,7 @@ impl Record {
             variables.insert(k.clone(), v.clone());
         }
         let scopes = Self::merge_scopes(&self.scopes, &other.scopes);
-        let allow_bare_scopes = Self::merge_allow_bare(self, other, scopes.is_none());
+        let allow_bare_scopes = self.merges_bare_scopes(other);
         Record {
             variables,
             scopes,
@@ -289,7 +289,7 @@ impl Record {
             }
         }
         let scopes = Self::merge_scopes(&self.scopes, &null_other.scopes);
-        let allow_bare_scopes = Self::merge_allow_bare(self, null_other, scopes.is_none());
+        let allow_bare_scopes = self.merges_bare_scopes(null_other);
         Record {
             variables,
             scopes,
@@ -299,11 +299,16 @@ impl Record {
         }
     }
 
+    /// Whether this row merged with `other` lets a bare name mean a table.
     #[inline]
-    fn merge_allow_bare(left: &Record, right: &Record, empty: bool) -> bool {
-        empty
-            || ((left.scopes.is_none() || left.allow_bare_scopes)
-                && (right.scopes.is_none() || right.allow_bare_scopes))
+    fn merges_bare_scopes(&self, other: &Record) -> bool {
+        (self.scopes.is_none() || self.allow_bare_scopes) && (other.scopes.is_none() || other.allow_bare_scopes)
+    }
+
+    /// What an expression over this row merged with `other` reads, without merging the two.
+    #[inline]
+    pub(crate) fn pair_env<'a>(&'a self, other: &'a Record, outer_scope: Option<&'a Variables>) -> EvalEnv<'a> {
+        EvalEnv::of_pair(self, other, outer_scope).with_bare_scopes(self.merges_bare_scopes(other))
     }
 
     fn merge_scopes(left: &Option<Box<Variables>>, right: &Option<Box<Variables>>) -> Option<Box<Variables>> {

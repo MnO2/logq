@@ -8544,6 +8544,53 @@ fn full_outer_join_semantics_spill_and_pipelines() {
     );
 }
 
+/// A `WHERE` above a cross join is an inner join without keys (`Join.joinSpec_no_keys`), so pairs
+/// are tested before they are merged, and conditions on one table filter that table
+/// (`Join.cross_push_filters`, `Join.cross_push_semifilters`): with the same rows in the same
+/// order, and the same error where `UNKNOWN AND error` has one.
+#[test]
+fn a_filter_above_a_cross_join_is_an_inner_join_without_keys() {
+    let a = [
+        r#"{"i":1,"v":3,"k":7}"#,
+        r#"{"i":2,"v":3,"k":1}"#,
+        r#"{"i":3,"v":null,"k":2}"#,
+        r#"{"i":4,"v":5,"k":"x"}"#,
+    ];
+    let b = [
+        r#"{"j":1,"w":4,"m":5}"#,
+        r#"{"j":2,"w":9,"m":8}"#,
+        r#"{"j":3,"w":4,"m":9}"#,
+    ];
+    for (condition, expected) in [
+        ("a.v = 3 and b.w = 4", "[[1,1],[1,3],[2,1],[2,3]]"),
+        // The row with the text in `k` has another `v`, so `a.k < b.m` is not reached.
+        ("a.v = 3 and a.k < b.m", "[[1,2],[1,3],[2,1],[2,2],[2,3]]"),
+        ("b.w = 4 and a.v = 3 and a.k < b.m", "[[1,3],[2,1],[2,3]]"),
+        ("a.v < 5 and b.w > 4 and a.k < b.m", "[[1,2],[2,2]]"),
+    ] {
+        let pairs: Vec<[i64; 2]> = serde_json::from_str(expected).unwrap();
+        let rows: Vec<_> = pairs.iter().map(|[i, j]| serde_json::json!({"i": i, "j": j})).collect();
+        for from in ["a, b where", "a cross join b where", "a join b on"] {
+            let sql = format!("select a.i as i, b.j as j from {from} {condition}");
+            assert_two_table_pipelines_match_expected(&a, &b, &sql, serde_json::json!(rows));
+        }
+    }
+    // Nothing decides `a.v = 3` for the third row, so its `a.k < b.m` counts: here it is an error.
+    let unknown = [a[0], r#"{"i":3,"v":null,"k":"x"}"#].join("\n") + "\n";
+    let right = b.join("\n") + "\n";
+    for condition in [
+        "a.v = 3 and a.k < b.m",
+        "a.v < 5 and a.k < b.m",
+        "b.w = 4 and a.v = 3 and a.k < b.m",
+    ] {
+        let sql = format!("select a.i as i, b.j as j from a, b where {condition}");
+        for threads in [1, 4] {
+            let out = query_tables(&[("a", &unknown, false), ("b", &right, false)], &sql, threads, "query");
+            assert!(!out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stdout));
+        }
+    }
+}
+
 /// Verified semantics for Lean-proved optimizer upgrades (`compareRel_int_numeric_ok`,
 /// `finalize_count_isInt`, `Form.eval_and_short_circuit_of_false`, `Form.eval_and_split_of_twoValued`,
 /// `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible`):
@@ -9158,7 +9205,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // `v` is the second key, not the first one, which is returned as `v`.
         (
-            "select id + 1 as v, v as w, count(*) as n from it group by id + 1, v having v = 5",
+            "select id + 1 as v, v as w, count(*) as n from it group by id + 1, it.v having v = 5",
             r#"[{"v":2,"w":5,"n":1}]"#,
         ),
         (
@@ -9166,7 +9213,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
             r#"[{"v":2,"w":5,"n":1}]"#,
         ),
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v having v = 5",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v having v = 5",
             r#"[{"v":2,"w":5,"n":2}]"#,
         ),
         (
@@ -9221,7 +9268,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // The SELECT list had the same mistake: `w` is the key `v`, and `e` is made from the key `s`.
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by w",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v order by w",
             r#"[{"v":3,"w":1,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":3,"n":2},{"v":4,"w":4,"n":2},{"v":2,"w":5,"n":2},{"v":2,"w":7,"n":2},{"v":4,"w":8,"n":2},{"v":5,"w":9,"n":2}]"#,
         ),
         (
@@ -9230,7 +9277,7 @@ fn having_tells_keys_aggregates_and_output_columns_of_one_name_apart() {
         ),
         // In an ORDER BY expression, `v` is the key too.
         (
-            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, v order by v * 10 desc",
+            "select id + 1 as v, v as w, count(*) * 2 as n from it group by id + 1, it.v order by v * 10 desc",
             r#"[{"v":5,"w":9,"n":2},{"v":4,"w":8,"n":2},{"v":2,"w":7,"n":2},{"v":2,"w":5,"n":2},{"v":4,"w":4,"n":2},{"v":3,"w":3,"n":2},{"v":6,"w":2,"n":2},{"v":3,"w":1,"n":2}]"#,
         ),
     ] {

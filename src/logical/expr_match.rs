@@ -71,6 +71,14 @@ impl TableScope {
             _ => None,
         }
     }
+
+    /// The column that `path` reads, without the table before it: `x` for `t.x.y` and for `x.y`.
+    pub(in crate::logical) fn column_name<'a>(&self, path: &'a PathExpr) -> Option<&'a str> {
+        match path.path_segments.get(usize::from(self.is_qualified(path)))? {
+            PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 /// `path` with another name at its start.

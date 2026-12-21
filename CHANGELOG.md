@@ -21,6 +21,12 @@
   - `SELECT DISTINCT k FROM t GROUP BY k, v ORDER BY count(*)` returned the same `k` several times, because `DISTINCT` compared the count too. One `k` stands for several groups there, so the query has no defined order; it is now an error, as in PostgreSQL and as it was without `GROUP BY`. The same goes for an unreturned key inside an expression that has the name of an output column (`SELECT DISTINCT count(*) AS id ... GROUP BY id ORDER BY id + 0`), which was read as that column.
   - A query that returns every `GROUP BY` key can still sort by any key or aggregate (`SELECT DISTINCT k FROM t GROUP BY k ORDER BY count(*)`). Its rows are distinct already, so `DISTINCT` is dropped from the plan (`dedup_groups_of_returned_keys` in the Lean model).
 
+- **What `GROUP BY p` means depends on the item called `p` only**:
+  - `SELECT z AS p, count(*) FROM t GROUP BY p, z` grouped by the item, and by the input's `p` once anything else in the query read a column of that name. `WHERE p > 0`, a join condition, `max(p)` or another item changed the groups without an error that way, or got the query rejected: a condition that every row passes gave three groups instead of two.
+  - `GROUP BY p` now means the item called `p`, unless an item of that name reads the input's `p` itself (`SELECT p + 1 AS p ... GROUP BY p` groups by the input's `p`, as before and as in SQL), or the format has a column `p` (ELB, `--format-file` and so on, as before).
+  - A query that relied on another item to mean the input's column has to say so: in `SELECT id + 1 AS v, v AS w ... GROUP BY id + 1, v` the last `v` is `id + 1` now, and `t.v` is the input's. This differs from DuckDB, which knows the columns of a file and always takes the input's first.
+  - `GROUP BY 2` is the item at that position, whatever the names in it are called elsewhere. An item that reads the `GROUP AS` variable is no key.
+
 ### Bug Fixes
 
 - **A `GROUP BY` key has every alias that `SELECT` gives it**:
@@ -140,6 +146,14 @@
   - Compressed, CSV and stdin input no longer fails when the operators above, such as a join's tables, leave less of the budget than one chunk of input, or when one record is larger than the budget. The reader used to wait two seconds for room and then fail the query; it now reads on with one chunk at a time, as one thread does.
   - On one thread, a computed batch wider than the budget (long strings, nested objects) passes to the operators above it, which spill, instead of failing the query. The former `384 KiB` floor for Top-N over nested sort keys is gone: every budget from `128 KiB` works.
   - The rows a Top-N kept are emitted without reserving room for a second copy of them as columns. A result that just fit its heap used to fail (NULL-heavy rows, `LIMIT 6000` at `4 MiB`), while smaller budgets spilled and succeeded.
+
+### Performance
+
+- **Joins without an equality (`FROM a, b WHERE a.k < b.k`, `LEFT JOIN b ON a.k < b.k`) no longer copy every pair of rows**:
+  - Each pair of rows was merged into a new one before its condition was tested. 90,000 pairs of rows with 12 fields that did not match allocated 440 MB. A pair is now tested in place and merged only if it passes.
+  - `FROM a, b WHERE a.v = 3 AND b.v = 4` tested the condition on every pair. Conditions on one table now filter that table below a cross join, by the rules that `HashJoin` has: only where no error can be hidden. A condition on one table that can fail (`a.v > 3`), and so has to stay, is evaluated once for each row instead of once for each pair. This holds for `ON` of outer joins too.
+  - Two tables of 20,000 rows with `a.v = 3 AND b.v = 4` took more than a minute and take 0.05 s, with `a.v > 98 AND b.v < 1` 2.8 s. Of two tables of 3,000 rows, `a.k < b.k` returned half of the pairs in 15.7 s and does in 9 s, most of it for the 4.5 million rows that it returns.
+  - The filter that a condition like `a.v = 3 AND a.k < b.k` puts below a join was put there twice.
 
 ### Testing, Refactoring & Documentation
 

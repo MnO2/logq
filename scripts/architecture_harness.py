@@ -55,6 +55,8 @@ SUITES = {
             "binding::a_name_that_group_by_gives_comes_before_an_alias_of_select",
             "binding::a_name_that_is_no_alias_of_a_key_is_an_error_wherever_the_items_stand",
             "binding::an_alias_of_two_keys_is_the_first_of_them_in_group_by",
+            "binding::what_a_group_by_alias_means_does_not_depend_on_the_rest_of_the_query",
+            "binding::a_group_by_name_that_its_own_item_reads_is_the_input_column",
             "group_by::nested_group_by_order_by_is_independent_of_select_order",
             "group_by::volatile_aggregates_and_order_by_stay_independent",
             "order_by::order_by_slot_group_provenance_and_out_of_band_hidden_sort_keys",

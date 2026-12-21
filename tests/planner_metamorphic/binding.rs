@@ -1,6 +1,6 @@
 //! Transformations of a query that must not change what its names mean. Each states when it is an
 //! equivalence, and the queries are built so that the condition holds.
-use crate::helpers::{CONFIGS, ExecutionConfig, run_tables};
+use crate::helpers::{CONFIGS, ExecutionConfig, assert_tables, run_tables};
 use serde_json::{Value, json};
 
 /// Rows with fields called like the aliases below, so that a name read from the wrong place has a value.
@@ -536,8 +536,8 @@ fn a_name_that_is_no_alias_of_a_key_is_an_error_wherever_the_items_stand() {
     assert_no_order(&["count(*) as n", "n + 1 as r", "id as a"], "group by id", mismatch);
     assert_no_order(&["id as a", "a as b", "b + 1 as r"], "group by id", mismatch);
     assert_no_order(&["o.p as b", "p as c", "c + 1 as r"], "group by o.p", mismatch);
-    // `z` is read as a column, so GROUP BY means the input's `z`, and `id` is not grouped.
-    assert_no_order(&["id as z", "z + 1 as r"], "group by z", mismatch);
+    // An item that reads the input's `z` under the name `z` is about the input's, and so is GROUP BY.
+    assert_no_order(&["id + z as z", "k as y"], "group by z", mismatch);
     // The input's `z` is the key here, under two more names.
     assert_every_order(
         &[
@@ -580,5 +580,112 @@ fn an_alias_of_two_keys_is_the_first_of_them_in_group_by() {
             let values: Vec<_> = found.iter().map(|row| (int(row, &["x"]), int(row, &["r"]))).collect();
             assert_eq!(values, expected, "{config:?}: {sql}");
         }
+    }
+}
+
+/// Two rows share `z`, and no two share `p`: grouping by the wrong one of them shows in the counts.
+const SHADOWED_ROWS: &str = "\
+{\"p\":1,\"z\":7,\"b\":true}
+{\"p\":2,\"z\":7,\"b\":true}
+{\"p\":3,\"z\":8,\"b\":false}
+";
+
+/// `GROUP BY p` means the item called `p`, whichever columns the rest of the query reads. A
+/// condition that every row passes used to turn it into the input's `p`: the query had three groups
+/// then, or was rejected. The expected rows are worked out by hand from the fixture.
+#[test]
+fn what_a_group_by_alias_means_does_not_depend_on_the_rest_of_the_query() {
+    let tables = [("t", SHADOWED_ROWS), ("u", "{\"p\":1}\n{\"p\":2}\n{\"p\":3}\n")];
+    let two_groups = json!([{"p": 7, "c": 2}, {"p": 8, "c": 1}]);
+    for rest in [
+        "from t",
+        "from t where p > 0",
+        "from t where t.p > 0",
+        "from t where z > 0 and p in (1, 2, 3)",
+        "from t join u on t.p = u.p",
+        "from t join u on t.p <= u.p and t.p >= u.p",
+        "from (select * from t) as t where p > 0",
+    ] {
+        for keys in ["p", "p, z", "z, p", "z"] {
+            let sql = format!("select z as p, count(*) as c {rest} group by {keys} order by p");
+            assert_tables(&tables, &sql, two_groups.clone());
+        }
+    }
+    // Neither does a clause above the grouping, nor another item, wherever it stands. An aggregate
+    // reads the input's `p`, and an item beside the key reads the key.
+    for (items, expected) in [
+        (
+            ["z as p", "count(*) as c", "max(p) as m"],
+            json!([{"p": 7, "c": 2, "m": 2}, {"p": 8, "c": 1, "m": 3}]),
+        ),
+        (
+            ["z as p", "count(*) as c", "p + 1 as m"],
+            json!([{"p": 7, "c": 2, "m": 8}, {"p": 8, "c": 1, "m": 9}]),
+        ),
+    ] {
+        for order in permutations(&items) {
+            for clause in ["group by p", "group by p, z", "group by p having min(p) > 0"] {
+                let sql = format!("select {} from t {clause} order by p", order.join(", "));
+                assert_tables(&tables, &sql, expected.clone());
+            }
+        }
+    }
+    let sql = "select z as p, count(*) as c from t group by p having max(p) < 3 order by p";
+    assert_tables(&tables, sql, json!([{"p": 7, "c": 2}]));
+    // A position is the item that stands there: the second one is the input's `p`, whatever the
+    // first one is called.
+    for clause in ["group by 1, 2", "group by 2, 1", "group by p, 2", "group by z, t.p"] {
+        let sql = format!("select z as p, t.p as q, count(*) as c from t where p > 0 {clause} order by q");
+        let rows = json!([{"p": 7, "q": 1, "c": 1}, {"p": 7, "q": 2, "c": 1}, {"p": 8, "q": 3, "c": 1}]);
+        assert_tables(&tables, &sql, rows.clone());
+        if clause.contains('2') {
+            assert_tables(&tables, &sql.replace("t.p as q", "p as q"), rows);
+        }
+    }
+    // What a grouping computes is no key of it, so the name is the input's again.
+    for item in ["cardinality(g)", "count(*)"] {
+        for rest in ["", "where z > 0"] {
+            let sql = format!("select {item} as z, count(*) as c from t {rest} group by z group as g order by c");
+            assert_tables(&tables, &sql, json!([{"z": 1, "c": 1}, {"z": 2, "c": 2}]));
+        }
+    }
+}
+
+/// The control of the test above: `GROUP BY` means the input's column if an item of that name reads
+/// it itself, as in SQL, or if the format has such a column. No other clause changes that either.
+#[test]
+fn a_group_by_name_that_its_own_item_reads_is_the_input_column() {
+    let tables = [("t", SHADOWED_ROWS)];
+    for rest in ["from t", "from t where p > 0", "from t where b or t.p > 0"] {
+        for item in ["p * 0 + 1", "t.p * 0 + 1", "case when p > 0 then 1 end"] {
+            // One group for each `p` of the input, though the item is the same in all of them.
+            let sql = format!("select {item} as p, count(*) as c {rest} group by p");
+            let row = json!({"p": 1, "c": 1});
+            assert_tables(&tables, &sql, json!([row, row, row]));
+        }
+        // Of two items with the name, one that reads it is enough, in both orders.
+        for items in ["p * 0 + 1 as p, z as p", "z as p, p * 0 + 1 as p"] {
+            for config in CONFIGS {
+                let sql = format!("select {items}, count(*) as c {rest} group by p, z");
+                let out = run_tables(&tables, &sql, config);
+                let error = String::from_utf8_lossy(&out.stderr).into_owned();
+                assert!(out.status.success(), "{config:?}: {sql}: {error}");
+                let rows: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(rows.len(), 3, "{config:?}: {sql}");
+            }
+        }
+    }
+    let elb = concat!(env!("CARGO_MANIFEST_DIR"), "/data/AWSELB.log");
+    for rest in ["", "where elbname is not null"] {
+        let sql = format!("select sent_bytes as elbname, count(*) as n from e {rest} group by elbname");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &format!("e:elb={elb}"), &sql])
+            .output()
+            .unwrap();
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success() && error.contains("Group By statement mismatch"),
+            "{sql}: {error}"
+        );
     }
 }

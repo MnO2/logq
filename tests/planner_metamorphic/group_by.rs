@@ -572,7 +572,7 @@ fn volatile_aggregates_and_order_by_stay_independent() {
     );
     assert_tables(
         tables,
-        "SELECT DISTINCT nullif(v, 2) AS key0, 0 AS v FROM it GROUP BY v ORDER BY NULLIF(v, 2) ASC NULLS LAST",
+        "SELECT DISTINCT nullif(v, 2) AS key0, 0 AS v FROM it GROUP BY it.v ORDER BY NULLIF(v, 2) ASC NULLS LAST",
         json!([
             {"key0": 1, "v": 0},
             {"key0": 3, "v": 0},

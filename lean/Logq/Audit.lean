@@ -94,6 +94,10 @@ assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
   Join.join_push_right_filter_left_unsound Join.join_push_left_semifilter_fallible
   Join.join_push_right_semifilter_fallible
 
+-- A filter above a cross join: an inner join without keys, whose inputs can be filtered.
+assert_standard_axioms Join.filterList_append Join.joinSpec_no_keys Join.cross_push_filters
+  Join.cross_push_semifilters
+
 -- Join build side: the build-left join keeps the nested-loop order; swapping the inputs does not.
 assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable_tagRows
   Join.bucketJoin_eq_joinSpec Join.bucketJoin_chunks Join.tagRows_chunks Join.tagRows_length_le

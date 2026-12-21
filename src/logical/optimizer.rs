@@ -152,7 +152,9 @@ fn collect_join_aliases(node: &Node, out: &mut HashSet<String>) -> bool {
         }
         Node::Alias(alias, _, _, _) => out.insert(alias.clone()),
         Node::Filter(_, source) => collect_join_aliases(source, out),
-        Node::HashJoin { left, right, .. } => collect_join_aliases(left, out) && collect_join_aliases(right, out),
+        Node::HashJoin { left, right, .. } | Node::CrossJoin(left, right) => {
+            collect_join_aliases(left, out) && collect_join_aliases(right, out)
+        }
         _ => false,
     }
 }
@@ -292,123 +294,132 @@ fn semi_filter_for_pure_conjunct(conjunct: &Formula) -> Option<Formula> {
     ))
 }
 
-/// Push single-side error-free `WHERE` conjuncts below `HashJoin` nodes:
-/// - When every conjunct is error-free: move left-only conjuncts into `left` for `INNER`/`LEFT`
-///   joins (`join_push_left_filter_pure`, `join_push_left_filter_left_pure`) and right-only
-///   conjuncts into `right` for `INNER` joins (`join_push_right_filter_pure`).
+/// The conjuncts of a `WHERE` above a join: what filters each input, and what stays above.
+struct JoinFilters {
+    left: Vec<Formula>,
+    right: Vec<Formula>,
+    above: Vec<Formula>,
+}
+
+/// Which conjuncts of a filter above a join of `left` and `right` can filter an input instead. `on`
+/// is what the join tests on a pair of rows beside its keys.
+///
+/// - When every conjunct is error-free: left-only conjuncts filter `left` for `INNER`/`LEFT` joins
+///   (`join_push_left_filter_pure`, `join_push_left_filter_left_pure`) and right-only conjuncts
+///   filter `right` for `INNER` joins (`join_push_right_filter_pure`).
 /// - When a later conjunct is potentially fallible: walk the leading error-free prefix before the
 ///   first fallible conjunct; move strictly two-valued predicates (`IS [NOT] NULL/MISSING`,
 ///   `Form.eval_and_split_of_twoValued`) and push sound semi-filters (`x = c OR x IS NULL`,
 ///   `Join.join_push_{left,right}_semifilter_fallible`) while keeping 3-valued predicates in their
 ///   written position above the join so `UNKNOWN AND error` is preserved identically.
-pub(crate) fn push_filters_below_joins(node: Node) -> Node {
-    match node {
-        Node::Filter(formula, child) => {
-            let child = push_filters_below_joins(*child);
-            match child {
-                Node::HashJoin {
-                    left,
-                    right,
-                    equi_keys,
-                    residual,
-                    join_type,
-                } => {
-                    let mut left_aliases = HashSet::new();
-                    let mut right_aliases = HashSet::new();
-                    let distinct_aliases = collect_join_aliases(&left, &mut left_aliases)
-                        && collect_join_aliases(&right, &mut right_aliases)
-                        && left_aliases.is_disjoint(&right_aliases);
+/// - Nothing moves below a `FULL` join, past an `on` that can fail, or if the tables' names do not
+///   tell the inputs apart.
+fn split_filter_above_join(
+    formula: Formula,
+    left: &Node,
+    right: &Node,
+    on: Option<&Formula>,
+    join_type: LogicalJoinType,
+) -> JoinFilters {
+    let conjuncts = extract_conjuncts(formula);
+    let mut filters = JoinFilters {
+        left: Vec::new(),
+        right: Vec::new(),
+        above: Vec::new(),
+    };
+    let mut left_aliases = HashSet::new();
+    let mut right_aliases = HashSet::new();
+    let distinct_aliases = collect_join_aliases(left, &mut left_aliases)
+        && collect_join_aliases(right, &mut right_aliases)
+        && left_aliases.is_disjoint(&right_aliases);
+    if !distinct_aliases || !on.is_none_or(is_error_free_formula) || join_type == LogicalJoinType::Full {
+        filters.above = conjuncts;
+        return filters;
+    }
 
-                    let residual_pure = residual.as_deref().is_none_or(is_error_free_formula);
-                    let conjuncts = extract_conjuncts(*formula);
-                    let all_pure = conjuncts.iter().all(is_error_free_formula);
-
-                    if !distinct_aliases || !residual_pure || join_type == LogicalJoinType::Full {
-                        let rebuilt = rebuild_conjunction(conjuncts);
-                        return Node::Filter(
-                            Box::new(rebuilt),
-                            Box::new(Node::HashJoin {
-                                left,
-                                right,
-                                equi_keys,
-                                residual,
-                                join_type,
-                            }),
-                        );
-                    }
-
-                    let allow_right = join_type == LogicalJoinType::Inner;
-                    let mut left_push = Vec::new();
-                    let mut right_push = Vec::new();
-                    let mut stay = Vec::new();
-                    if all_pure {
-                        for c in conjuncts {
-                            match classify_conjunct(&c, &left_aliases, &right_aliases, allow_right) {
-                                PushTarget::Left => left_push.push(c),
-                                PushTarget::Right => right_push.push(c),
-                                PushTarget::Stay => stay.push(c),
-                            }
-                        }
-                    } else {
-                        let mut seen_fallible = false;
-                        for c in conjuncts {
-                            if !seen_fallible && is_error_free_formula(&c) {
-                                let target = classify_conjunct(&c, &left_aliases, &right_aliases, allow_right);
-                                if is_two_valued_formula(&c) {
-                                    match target {
-                                        PushTarget::Left => {
-                                            left_push.push(c);
-                                            continue;
-                                        }
-                                        PushTarget::Right => {
-                                            right_push.push(c);
-                                            continue;
-                                        }
-                                        PushTarget::Stay => {}
-                                    }
-                                } else if !matches!(target, PushTarget::Stay) {
-                                    if let Some(semi) = semi_filter_for_pure_conjunct(&c) {
-                                        match target {
-                                            PushTarget::Left => left_push.push(semi),
-                                            PushTarget::Right => right_push.push(semi),
-                                            PushTarget::Stay => unreachable!(),
-                                        }
-                                    }
-                                }
-                            } else {
-                                seen_fallible = true;
-                            }
-                            stay.push(c);
-                        }
-                    }
-
-                    let new_left = if left_push.is_empty() {
-                        *left
-                    } else {
-                        push_filters_below_joins(Node::Filter(Box::new(rebuild_conjunction(left_push)), left))
-                    };
-                    let new_right = if right_push.is_empty() {
-                        *right
-                    } else {
-                        push_filters_below_joins(Node::Filter(Box::new(rebuild_conjunction(right_push)), right))
-                    };
-                    let join = Node::HashJoin {
-                        left: Box::new(new_left),
-                        right: Box::new(new_right),
-                        equi_keys,
-                        residual,
-                        join_type,
-                    };
-                    if stay.is_empty() {
-                        join
-                    } else {
-                        Node::Filter(Box::new(rebuild_conjunction(stay)), Box::new(join))
-                    }
-                }
-                other => Node::Filter(formula, Box::new(other)),
+    let allow_right = join_type == LogicalJoinType::Inner;
+    let all_pure = conjuncts.iter().all(is_error_free_formula);
+    let mut seen_fallible = false;
+    for conjunct in conjuncts {
+        seen_fallible |= !is_error_free_formula(&conjunct);
+        let (side, input) = match classify_conjunct(&conjunct, &left_aliases, &right_aliases, allow_right) {
+            PushTarget::Left if !seen_fallible => (&mut filters.left, left),
+            PushTarget::Right if !seen_fallible => (&mut filters.right, right),
+            _ => {
+                filters.above.push(conjunct);
+                continue;
             }
+        };
+        if all_pure || is_two_valued_formula(&conjunct) {
+            side.push(conjunct);
+        } else {
+            // The conjunct stays above, so the next pass over the plan finds it again.
+            side.extend(semi_filter_for_pure_conjunct(&conjunct).filter(|semi| !is_filtered_by(input, semi)));
+            filters.above.push(conjunct);
         }
-        other => other.map_children(push_filters_below_joins),
+    }
+    filters
+}
+
+/// Whether a filter on an input of the joins in `node` tests `conjunct`.
+fn is_filtered_by(node: &Node, conjunct: &Formula) -> bool {
+    fn has(formula: &Formula, conjunct: &Formula) -> bool {
+        formula == conjunct
+            || matches!(formula, Formula::InfixOperator(LogicInfixOp::And, l, r) if has(l, conjunct) || has(r, conjunct))
+    }
+    match node {
+        Node::Filter(formula, source) => has(formula, conjunct) || is_filtered_by(source, conjunct),
+        Node::HashJoin { left, right, .. } | Node::CrossJoin(left, right) => {
+            is_filtered_by(left, conjunct) || is_filtered_by(right, conjunct)
+        }
+        _ => false,
+    }
+}
+
+/// `node` with a filter above it, unless there is nothing to test.
+fn filtered(conjuncts: Vec<Formula>, node: Node) -> Node {
+    if conjuncts.is_empty() {
+        return node;
+    }
+    Node::Filter(Box::new(rebuild_conjunction(conjuncts)), Box::new(node))
+}
+
+/// Push single-side `WHERE` conjuncts below joins ([`split_filter_above_join`]). A `CrossJoin` is an
+/// inner join without keys (`Join.joinSpec_no_keys`); comparing all pairs of rows, it needs this most.
+pub(crate) fn push_filters_below_joins(node: Node) -> Node {
+    let Node::Filter(formula, child) = node else {
+        return node.map_children(push_filters_below_joins);
+    };
+    let filter_input = |conjuncts: Vec<Formula>, input: Node| {
+        if conjuncts.is_empty() {
+            return Box::new(input);
+        }
+        Box::new(push_filters_below_joins(filtered(conjuncts, input)))
+    };
+    match push_filters_below_joins(*child) {
+        Node::HashJoin {
+            left,
+            right,
+            equi_keys,
+            residual,
+            join_type,
+        } => {
+            let filters = split_filter_above_join(*formula, &left, &right, residual.as_deref(), join_type);
+            let join = Node::HashJoin {
+                left: filter_input(filters.left, *left),
+                right: filter_input(filters.right, *right),
+                equi_keys,
+                residual,
+                join_type,
+            };
+            filtered(filters.above, join)
+        }
+        Node::CrossJoin(left, right) => {
+            let filters = split_filter_above_join(*formula, &left, &right, None, LogicalJoinType::Inner);
+            let join = Node::CrossJoin(filter_input(filters.left, *left), filter_input(filters.right, *right));
+            filtered(filters.above, join)
+        }
+        other => Node::Filter(formula, Box::new(other)),
     }
 }
 
