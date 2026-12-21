@@ -24,15 +24,14 @@
 //!      visible logical names at query, CTE, and derived-table boundaries.
 
 use super::error::{ParseError, ParseResult};
-use super::{array_constructor_names, path_name, qualified_star_prefix};
+use crate::common::last_occurrence_indices;
 use crate::common::types::{SetOpAlignment, SlotCollapseRule, SlotGroupId, Value};
-use crate::common::{last_occurrence_indices, unnamed_column};
+use crate::logical::binding::{Projection, SelectList};
 #[cfg(test)]
 use crate::logical::expr_match::collect_select_identifiers;
-use crate::logical::expr_match::{GroupKeyInfo, collect_query_identifiers, with_root};
-use crate::logical::having::CompoundSelectRewrite;
+use crate::logical::expr_match::{collect_query_identifiers, with_root};
 use crate::logical::types;
-use crate::syntax::ast::{self, PathExpr, PathSegment, SelectExpression};
+use crate::syntax::ast::{self, PathExpr, PathSegment};
 use hashbrown::{HashMap, HashSet};
 
 const SETOP_SLOT_PREFIX: &str = "__logq_setop_slot_g";
@@ -219,6 +218,28 @@ impl OutputLayout {
         }
     }
 
+    /// The layout of a `SELECT` list whose columns are known.
+    pub(super) fn of_projection(projection: &Projection, slot_group: Option<SlotGroupId>) -> Self {
+        let slots = projection.columns().iter().map(|column| OutputSlot {
+            logical_name: column.name.clone(),
+            physical_name: column.slot.clone(),
+        });
+        Self::static_slots(slots.collect(), slot_group)
+    }
+
+    /// The columns that an enclosing `ORDER BY` can read.
+    pub(super) fn select_list(&self) -> SelectList {
+        match self.slots() {
+            Some(slots) if self.is_guaranteed_uniform() => {
+                let columns = slots
+                    .iter()
+                    .map(|slot| (slot.logical_name.as_str(), slot.physical_name.as_str()));
+                SelectList::Static(Projection::of_output(columns))
+            }
+            _ => SelectList::Unknown,
+        }
+    }
+
     pub(super) fn inferred_slots(slots: Vec<OutputSlot>) -> Self {
         let arity = slots.len();
         Self {
@@ -289,13 +310,6 @@ impl OutputLayout {
         self.slot_group.is_some() || !self.pending_collapses.is_empty()
     }
 
-    /// Pairwise-distinct physical slot names when this layout's `slots` carry planner-synthesized
-    /// internal slots.
-    pub(super) fn distinct_slot_names(&self) -> Option<Vec<String>> {
-        self.slot_group?;
-        self.slots.as_deref().map(slot_physical_names)
-    }
-
     /// Deduplicated user-visible logical column names (last-occurrence wins for duplicate aliases)
     /// propagated across CTE and derived-table boundaries.
     pub(super) fn derived_schema(&self) -> DerivedSchema {
@@ -358,123 +372,22 @@ impl SetOpContext {
     };
 }
 
-/// Unified slot and layout plan computed once per `SELECT` block (right after `name_select_items`
-/// and `rewrite_compound_select`) and shared across `rewrite_distinct_order`, `build_output_columns`,
-/// `Node::Map` slot renaming, `apply_order_offset_limit`, and the returned [`OutputLayout`].
-pub(super) struct SelectSlotPlan {
-    layout: OutputLayout,
-    renamed_physical: Option<Vec<String>>,
-}
-
-impl SelectSlotPlan {
-    pub(super) fn for_select(
-        query: &ast::SelectStatement,
-        compound: Option<&CompoundSelectRewrite>,
-        natural_keys: &[GroupKeyInfo],
-        setop_ctx: SetOpContext,
-        allocator: &mut SlotAllocator,
-    ) -> Self {
-        let Some(logical_names) = static_select_logical_names(query, compound, natural_keys) else {
-            return Self {
-                layout: OutputLayout::dynamic(),
-                renamed_physical: None,
-            };
-        };
-        if setop_ctx.preserve_positions {
-            let (slots, slot_group) = allocate_slots(logical_names, allocator);
-            let renamed_physical = slot_group.map(|_| slot_physical_names(&slots));
-            Self {
-                layout: OutputLayout::static_slots(slots, slot_group),
-                renamed_physical,
-            }
-        } else {
-            let slots = logical_names.into_iter().map(OutputSlot::identity).collect();
-            Self {
-                layout: OutputLayout::static_slots(slots, None),
-                renamed_physical: None,
-            }
-        }
+/// Give the columns of a `SELECT` list below a set operation slots of their own if names repeat, so
+/// that every position reaches the operation. Returns the group that marks such rows.
+pub(super) fn keep_positions(
+    projection: &mut Projection,
+    setop_ctx: SetOpContext,
+    allocator: &mut SlotAllocator,
+) -> Option<SlotGroupId> {
+    if !setop_ctx.preserve_positions {
+        return None;
     }
-
-    pub(super) fn is_static(&self) -> bool {
-        self.layout.certainty == SchemaCertainty::Static
+    let names = projection.columns().iter().map(|column| column.name.clone()).collect();
+    let (slots, slot_group) = allocate_slots(names, allocator);
+    if slot_group.is_some() {
+        projection.set_slots(&slot_physical_names(&slots));
     }
-
-    pub(super) fn renamed_physical(&self) -> Option<&[String]> {
-        self.renamed_physical.as_deref()
-    }
-
-    /// Rename the first `k` visible projection items of `root`'s `Node::Map` to their distinct
-    /// physical slot names when this `SELECT` block carries private slots.
-    pub(super) fn apply_to_map(&self, root: &mut types::Node) -> Option<&[String]> {
-        let physical = self.renamed_physical.as_deref()?;
-        let k = physical.len();
-        let types::Node::Map(items, _) = root else {
-            debug_assert!(false, "renamed setop slots require a leading Map node");
-            return None;
-        };
-        debug_assert!(
-            items.len() >= k && !items[..k].iter().any(types::Named::is_non_expression),
-            "renamed setop slots must match leading non-wildcard Map items"
-        );
-        if items.len() < k || items[..k].iter().any(types::Named::is_non_expression) {
-            return None;
-        }
-        for (named, slot) in items[..k].iter_mut().zip(physical.iter()) {
-            if let types::Named::Expression(_, name_opt) = named {
-                *name_opt = Some(slot.clone());
-            }
-        }
-        Some(physical)
-    }
-
-    pub(super) fn into_layout(self) -> OutputLayout {
-        self.layout
-    }
-}
-
-/// Logical output names of a `SelectStatement` when its column list is statically known (no `*`
-/// or `x.*`), computed right after `name_select_items` and `rewrite_compound_select`.
-fn static_select_logical_names(
-    query: &ast::SelectStatement,
-    compound: Option<&CompoundSelectRewrite>,
-    natural_keys: &[GroupKeyInfo],
-) -> Option<Vec<String>> {
-    if let Some(compound) = compound {
-        return Some(compound.items.iter().map(|item| item.name.clone()).collect());
-    }
-    match &query.select_clause {
-        ast::SelectClause::SelectExpressions(items) => {
-            if items.is_empty()
-                || items
-                    .iter()
-                    .any(|item| matches!(item, SelectExpression::Star) || qualified_star_prefix(item).is_some())
-            {
-                return None;
-            }
-            let mut names = Vec::with_capacity(items.len());
-            for (pos, item) in items.iter().enumerate() {
-                if pos < natural_keys.len() {
-                    names.push(natural_keys[pos].key_name.clone());
-                    continue;
-                }
-                let SelectExpression::Expression(expr, alias) = item else {
-                    return None;
-                };
-                let name = alias
-                    .clone()
-                    .or_else(|| path_name(expr).map(str::to_string))
-                    .unwrap_or_else(|| unnamed_column(pos));
-                names.push(name);
-            }
-            Some(names)
-        }
-        ast::SelectClause::ValueConstructor(vc) => match vc {
-            ast::ValueConstructor::Expression(expr) => Some(vec![path_name(expr).unwrap_or("_value").to_string()]),
-            ast::ValueConstructor::TupleConstructor(tc) => Some(tc.key_values.iter().map(|(k, _)| k.clone()).collect()),
-            ast::ValueConstructor::ArrayConstructor(ac) => Some(array_constructor_names(&ac.values)),
-        },
-    }
+    slot_group
 }
 
 /// Assign pairwise-distinct physical slot names and a query-wide [`SlotGroupId`] when

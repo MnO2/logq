@@ -1,16 +1,12 @@
-//! Unified AST expression equivalence, table-qualifier scoping, and `GROUP BY` key resolution.
+//! When two expressions, or two paths, of a `SELECT` block mean the same value.
 //!
-//! Shared across `SELECT` output naming (`select_names.rs`), `GROUP BY` / `HAVING` / `DISTINCT`
-//! rewriting (`having/`), and `ORDER BY` output-path resolution (`order_by.rs`) so every planner
-//! phase agrees on when two expressions or column paths refer to the same value.
+//! Shared by the naming of `SELECT` items (`parser/select_names.rs`) and by [`super::binding`].
 
-use super::parser::binder::collect_referenced_input_columns;
 use super::parser::from::get_alias_for_ref;
 use super::parser::{is_aggregate_name, is_special_form_func};
-use crate::execution::log_schema::LogSchema;
 use crate::functions::FunctionRegistry;
 use crate::syntax::ast::{self, Expression, PathExpr, PathSegment, SelectExpression};
-use hashbrown::{HashMap, HashSet};
+use hashbrown::HashSet;
 
 /// Table aliases visible in a single `SELECT` block, together with whether bare columns can be
 /// equated with a single table-qualified column.
@@ -61,31 +57,19 @@ impl TableScope {
     pub(in crate::logical) fn bare_table(&self) -> Option<&str> {
         self.bare_table.as_deref()
     }
-}
 
-/// Resolved metadata for one `GROUP BY` key in a `SELECT` block.
-#[derive(Clone)]
-pub(in crate::logical) struct GroupKeyInfo {
-    pub(in crate::logical) effective_expr: Expression,
-    /// The name of the key's column in the grouping.
-    pub(in crate::logical) key_name: String,
-    /// The name that `GROUP BY` gives the key: `u` in `GROUP BY upper(s) AS u`.
-    pub(in crate::logical) as_name: Option<String>,
-    /// The first `SELECT` alias written for this key expression, if any (e.g. `u` in
-    /// `SELECT upper(s) AS u, u || '!' ... GROUP BY upper(s)`).
-    pub(in crate::logical) select_alias: Option<String>,
-    /// The attribute that the key's path ends in when the query gives the key no explicit name
-    /// before grouping (`p` in `GROUP BY o.p`). Not set for table-qualified columns in multi-table
-    /// queries (`t.id` in `FROM it AS t JOIN r AS u`), where bare `id` is a distinct expression.
-    pub(in crate::logical) raw_name: Option<String>,
-}
+    /// Whether `path` starts with a table and goes on: `t.x`, but not `t` or `t[0]`.
+    pub(in crate::logical) fn is_qualified(&self, path: &PathExpr) -> bool {
+        matches!(path.path_segments.as_slice(), [PathSegment::AttrName(table), _, ..] if self.tables.contains(table))
+    }
 
-/// The name that `path` starts with, unless that is a table alias of the column that follows.
-pub(in crate::logical) fn root<'a>(path: &'a PathExpr, tables: &HashSet<String>) -> Option<&'a str> {
-    match path.path_segments.as_slice() {
-        [PathSegment::AttrName(table), _, ..] if tables.contains(table) => None,
-        [PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _), ..] => Some(name),
-        _ => None,
+    /// The name that `path` starts with, unless that is the table of the column that follows.
+    pub(in crate::logical) fn unqualified_root<'a>(&self, path: &'a PathExpr) -> Option<&'a str> {
+        match path.path_segments.first() {
+            _ if self.is_qualified(path) => None,
+            Some(PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _)) => Some(name),
+            _ => None,
+        }
     }
 }
 
@@ -96,25 +80,6 @@ pub(in crate::logical) fn with_root(path: &PathExpr, name: &str) -> PathExpr {
         *root = name.to_string();
     }
     path
-}
-
-/// Replace the leading root segment of `path` with the prefix path `prefix` (preserving any array
-/// index on the root segment and all trailing segments).
-pub(in crate::logical) fn with_prefix_path(path: &PathExpr, prefix: &PathExpr) -> Option<PathExpr> {
-    let (first, rest) = path.path_segments.split_first()?;
-    let (prefix_last, prefix_parents) = prefix.path_segments.split_last()?;
-    let joined_last = match (prefix_last, first) {
-        (_, PathSegment::AttrName(_)) => prefix_last.clone(),
-        (PathSegment::AttrName(name), PathSegment::ArrayIndex(_, idx)) => PathSegment::ArrayIndex(name.clone(), *idx),
-        _ => return None,
-    };
-    let segments = prefix_parents
-        .iter()
-        .cloned()
-        .chain(std::iter::once(joined_last))
-        .chain(rest.iter().cloned())
-        .collect();
-    Some(PathExpr::new(segments))
 }
 
 /// Whether `path` starts with `bare_table` as a qualifier immediately followed by an attribute or
@@ -294,126 +259,6 @@ pub(in crate::logical) fn read_from_scoped(
     )
 }
 
-/// The `GROUP BY` key that `expr` is or leads into, and where the grouping holds `expr`: the
-/// key's column, or a path into it.
-pub(in crate::logical) fn find_group_key<'a>(
-    expr: &Expression,
-    keys: &'a [GroupKeyInfo],
-    scope: &TableScope,
-) -> Option<(&'a GroupKeyInfo, PathExpr)> {
-    if let Expression::Column(path) = expr {
-        // After `GROUP BY k + 1 AS v`, `v` is no longer the input's `v`.
-        let named = |name| keys.iter().find(|key| key.as_name.as_deref() == Some(name));
-        if let Some(key) = root(path, &scope.tables).and_then(named) {
-            return Some((key, with_root(path, &key.key_name)));
-        }
-    }
-    if let Some(key) = keys
-        .iter()
-        .find(|key| same_expression(expr, &key.effective_expr, scope))
-    {
-        return Some((key, PathExpr::new(vec![PathSegment::AttrName(key.key_name.clone())])));
-    }
-    keys.iter().find_map(|key| match (expr, &key.effective_expr) {
-        (Expression::Column(path), Expression::Column(held)) => {
-            Some((key, read_from_scoped(&key.key_name, held, path, scope.bare_table())?))
-        }
-        _ => None,
-    })
-}
-
-/// Resolve `GROUP BY` expressions and canonical key metadata for a `SELECT` block.
-pub(in crate::logical) fn resolve_ast_group_keys(
-    query: &ast::SelectStatement,
-    scope: &TableScope,
-    fixed_schema: Option<&LogSchema>,
-    has_aggregate: fn(&Expression) -> bool,
-) -> Vec<GroupKeyInfo> {
-    let referenced_input_columns = collect_referenced_input_columns(query, &scope.tables);
-
-    let mut select_alias_to_expr: HashMap<String, Expression> = HashMap::new();
-    let mut select_expr_to_alias: Vec<(&Expression, &str)> = Vec::new();
-    if let ast::SelectClause::SelectExpressions(ref select_exprs) = query.select_clause {
-        for item in select_exprs {
-            if let SelectExpression::Expression(expr, Some(alias)) = item {
-                if !has_aggregate(expr) {
-                    select_alias_to_expr
-                        .entry(alias.clone())
-                        .or_insert_with(|| (**expr).clone());
-                    select_expr_to_alias.push((expr.as_ref(), alias.as_str()));
-                }
-            }
-        }
-    }
-
-    let mut group_keys: Vec<GroupKeyInfo> = Vec::new();
-    if let Some(gb) = &query.group_by_exprs_opt {
-        for (pos, r) in gb.exprs.iter().enumerate() {
-            let mut effective_expr = r.column_expr.clone();
-            let mut substituted_alias: Option<String> = None;
-            if r.as_clause.is_none() {
-                if let Expression::Column(path) = &effective_expr {
-                    if let [PathSegment::AttrName(name)] = path.path_segments.as_slice() {
-                        // Input columns take precedence over self-shadowing SELECT aliases
-                        // (e.g. `SELECT k + 1 AS k ... GROUP BY k` groups by input `k`, matching SQL/DuckDB).
-                        let is_input_col = referenced_input_columns.contains(name)
-                            || fixed_schema.is_some_and(|s| s.field_index(name).is_some());
-                        if !is_input_col {
-                            if let Some(aliased) = select_alias_to_expr.get(name) {
-                                substituted_alias = Some(name.clone());
-                                effective_expr = aliased.clone();
-                            }
-                        }
-                    }
-                }
-            }
-            let select_alias = substituted_alias.clone().or_else(|| {
-                select_expr_to_alias
-                    .iter()
-                    .find(|(se, _)| same_expression(se, &effective_expr, scope))
-                    .map(|(_, alias)| (*alias).to_string())
-            });
-            let is_distinct_qualified = matches!(
-                &effective_expr,
-                Expression::Column(path)
-                    if is_self_named_qualified(path, scope.bare_table())
-                        || (scope.bare_table.is_none()
-                            && path.path_segments.len() >= 2
-                            && matches!(
-                                path.path_segments.first(),
-                                Some(PathSegment::AttrName(first)) if scope.tables.contains(first)
-                            ))
-            );
-            let path_attr = if r.as_clause.is_none() && substituted_alias.is_none() {
-                match &effective_expr {
-                    Expression::Column(path) if matches!(path.path_segments.last(), Some(PathSegment::AttrName(_))) => {
-                        Some(path.unwrap_last())
-                    }
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let raw_name = (!is_distinct_qualified).then_some(()).and(path_attr.clone());
-            let key_name = substituted_alias
-                .or_else(|| r.as_clause.clone())
-                .or_else(|| select_alias.clone())
-                .or(path_attr)
-                // Selected expressions have names by now (`select_names.rs`): this key is not
-                // selected, so its name must not be one that a selected column can have.
-                .unwrap_or_else(|| format!("__logq_gk_{}", pos + 1));
-            group_keys.push(GroupKeyInfo {
-                effective_expr,
-                key_name,
-                as_name: r.as_clause.clone(),
-                select_alias,
-                raw_name,
-            });
-        }
-    }
-    group_keys
-}
-
 fn collect_path_identifiers(path: &PathExpr, out: &mut HashSet<String>) {
     for seg in &path.path_segments {
         if let PathSegment::AttrName(name) | PathSegment::ArrayIndex(name, _) = seg {
@@ -508,7 +353,7 @@ fn collect_from_identifiers(from: &ast::FromClause, recurse_subqueries: bool, ou
 
 /// Collect every column segment, alias, `GROUP AS`, `AT`, and `USING` identifier in a
 /// [`ast::SelectStatement`]. Callers choose whether to stay within the single block
-/// (`recurse_subqueries = false`, used by `having::reserved_names`) or descend into nested
+/// (`recurse_subqueries = false`, used by `binding::PrivateNames`) or descend into nested
 /// subqueries (`recurse_subqueries = true`, used by `SlotAllocator`).
 pub(in crate::logical) fn collect_select_identifiers(
     stmt: &ast::SelectStatement,

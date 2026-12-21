@@ -22,6 +22,7 @@ fn empty_plan_ctx<'a>(
 ) -> PlanCtx<'a> {
     PlanCtx {
         parsing: ctx,
+        names: super::binder::NameScope::Query,
         ctes,
         fixed_format: super::binder::single_source_fixed_format(&ctx.data_sources),
         outer_aliases: aliases,

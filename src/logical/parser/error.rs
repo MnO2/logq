@@ -64,6 +64,12 @@ pub enum ParseError {
     CorrelatedSubquery(String),
 }
 
+impl ParseError {
+    pub(in crate::logical) fn float_order_position(position: impl std::fmt::Display) -> Self {
+        ParseError::InvalidOrderBy(format!("ORDER BY position must be an integer, got {position}"))
+    }
+}
+
 impl From<RegistryError> for ParseError {
     fn from(e: RegistryError) -> Self {
         match e {

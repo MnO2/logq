@@ -81,11 +81,11 @@ impl GroupByStream {
         if !self.keys.is_empty() {
             for (position_idx, k) in self.keys.iter().enumerate() {
                 match k.path_segments.last().unwrap() {
-                    ast::PathSegment::AttrName(s) => fields.push(s.clone()),
+                    // A key kept out of band (`GROUP AS`) is a column of the groups like any other.
+                    ast::PathSegment::AttrName(s) | ast::PathSegment::Hidden(s) => fields.push(s.clone()),
                     ast::PathSegment::ArrayIndex(_, _)
                     | ast::PathSegment::Wildcard
-                    | ast::PathSegment::WildcardAttr
-                    | ast::PathSegment::Hidden(_) => fields.push(common::unnamed_column(position_idx)),
+                    | ast::PathSegment::WildcardAttr => fields.push(common::unnamed_column(position_idx)),
                 }
             }
         }
@@ -143,7 +143,9 @@ impl GroupByStream {
         while let Some(record) = self.source.next()? {
             let variables = record.to_variables();
             let scope: Option<&Variables> = if has_scope { Some(&self.variables) } else { None };
-            let env = EvalEnv::new(variables, record.scopes(), scope).with_bare_scopes(record.allows_bare_scopes());
+            let env = EvalEnv::new(variables, record.scopes(), scope)
+                .with_bare_scopes(record.allows_bare_scopes())
+                .with_hidden(record.hidden());
 
             key_bytes.clear();
             let key = if !is_grouped {
@@ -221,7 +223,10 @@ impl GroupByStream {
                         }
                     }
                     ExtractionStrategy::ColumnLookup(col_name) => {
-                        let val = common::types::scoped_get_env(variables, record.bare_scopes(), scope, col_name)
+                        let val = record
+                            .hidden()
+                            .and_then(|hidden| hidden.get(col_name))
+                            .or_else(|| common::types::scoped_get_env(variables, record.bare_scopes(), scope, col_name))
                             .unwrap_or(&missing);
                         if is_slot_spilled {
                             ungrouped_spill.as_mut().unwrap().push_value(i, val)?;
