@@ -54,6 +54,10 @@ fn utf8_membership<'a>(needles: &'a [&'a [u8]]) -> Box<BytePredicate<'a>> {
 /// The theorems are over characters; on valid UTF-8 — every `Utf8` cell, and the pattern — a
 /// byte-level prefix, suffix or substring match of a valid UTF-8 needle is a match on character
 /// boundaries, so the byte tests decide the same.
+#[allow(
+    clippy::large_enum_variant,
+    reason = "the row pipeline makes one for each row, so a boxed `Finder` (larger on x86-64) costs an allocation"
+)]
 pub(crate) enum LikeShape<'p> {
     Exact(&'p [u8]),
     Prefix(&'p [u8]),
