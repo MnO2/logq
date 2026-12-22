@@ -495,9 +495,9 @@ impl GraceHashJoinOperator {
             join_type,
             LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
         );
-        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut left_writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
         let mut absent_writer = if is_left_outer || check_absent_key_errors {
-            Some(SpillBlockWriter::create(flush_bytes)?)
+            Some(SpillBlockWriter::create(&tracker, flush_bytes)?)
         } else {
             None
         };
@@ -684,7 +684,7 @@ impl GraceBackend for GraceProbeConfig {
         sub_flush: usize,
         next_seed: u64,
     ) -> StreamResult<RightRepartition> {
-        let mut sub_r_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut sub_r_writer = PartitionedSpillWriter::create(&self.tracker, sub_parts, sub_flush)?;
         let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
         let mut key_buf = Vec::new();
         let mut part_seen = vec![false; sub_parts];
@@ -737,7 +737,7 @@ impl GraceBackend for GraceProbeConfig {
         sub_flush: usize,
         next_seed: u64,
     ) -> StreamResult<Vec<Option<SpillSegment>>> {
-        let mut sub_l_writer = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut sub_l_writer = PartitionedSpillWriter::create(&self.tracker, sub_parts, sub_flush)?;
         let mut part_rows: Vec<Vec<usize>> = (0..sub_parts).map(|_| Vec::new()).collect();
         let mut key_buf = Vec::new();
         let mut l_reader = SpillBlockReader::open(left_seg);

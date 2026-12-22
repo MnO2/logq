@@ -482,8 +482,8 @@ impl BatchSetFilterOperator {
         let tracker = spilled_right.memory.clone();
         let num_parts = spilled_right.segments.len();
         let (_, flush_bytes) = choose_hash_partitions(tracker.limit());
-        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut unmatched_writer = SpillBlockWriter::create(flush_bytes)?;
+        let mut left_writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
+        let mut unmatched_writer = SpillBlockWriter::create(&tracker, flush_bytes)?;
         let mut left_schemas: Vec<Vec<String>> = Vec::new();
         let mut left_probe = BatchUniformProbe::Init;
         let mut key_buf = Vec::new();
@@ -562,7 +562,7 @@ impl BatchSetFilterOperator {
         *left_plan_slot = Some(CapturedPlan::capture(PlanChild::Batch(left.as_ref())));
         left.close();
 
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let mut runs = SpilledRuns::create(&tracker, SpillHook::from_env())?;
         if let Some(unmatched_seg) = unmatched_writer.finish()? {
             runs.push_segment(unmatched_seg);
         }

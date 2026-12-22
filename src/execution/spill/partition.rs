@@ -4,6 +4,7 @@
 
 use super::io::{PartitionedSpillWriter, SpillBlockReader, SpillSegment};
 use super::{MAX_SPILL_RECURSION_DEPTH, choose_hash_partitions};
+use crate::execution::memory::MemoryTracker;
 use crate::execution::types::{StreamError, StreamResult};
 
 /// Compute a deterministic 64-bit hash of `key_bytes` salted by `seed` for recursive hash
@@ -89,7 +90,7 @@ pub(crate) fn repartition_single_segment<F>(
     seg: SpillSegment,
     seed: u64,
     depth: usize,
-    budget: Option<usize>,
+    memory: &MemoryTracker,
     mut route_segment: F,
 ) -> StreamResult<(Vec<Option<SpillSegment>>, u64, usize)>
 where
@@ -98,11 +99,11 @@ where
     if depth >= MAX_SPILL_RECURSION_DEPTH {
         return Err(StreamError::MemoryBudgetExceeded);
     }
-    let (sub_parts, flush_bytes) = choose_hash_partitions(budget);
+    let (sub_parts, flush_bytes) = choose_hash_partitions(memory.limit());
     let mut try_seed = seed + 1;
     let mut try_depth = depth + 1;
     loop {
-        let mut sub_writer = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
+        let mut sub_writer = PartitionedSpillWriter::create(memory, sub_parts, flush_bytes)?;
         let mut tracker = RepartitionKeyTracker::new(sub_parts);
         let mut reader = SpillBlockReader::open(seg.clone());
         route_segment(&mut reader, try_seed, &mut sub_writer, &mut tracker)?;
@@ -131,7 +132,7 @@ pub(crate) fn repartition_paired_segments<F1, F2>(
     side_b: SpillSegment,
     seed: u64,
     depth: usize,
-    budget: Option<usize>,
+    memory: &MemoryTracker,
     mut route_a: F1,
     mut route_b: F2,
 ) -> StreamResult<PairedRepartition>
@@ -142,12 +143,12 @@ where
     if depth >= MAX_SPILL_RECURSION_DEPTH {
         return Err(StreamError::MemoryBudgetExceeded);
     }
-    let (sub_parts, flush_bytes) = choose_hash_partitions(budget);
+    let (sub_parts, flush_bytes) = choose_hash_partitions(memory.limit());
     let mut try_seed = seed + 1;
     let mut try_depth = depth + 1;
     loop {
-        let mut writer_a = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
-        let mut writer_b = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
+        let mut writer_a = PartitionedSpillWriter::create(memory, sub_parts, flush_bytes)?;
+        let mut writer_b = PartitionedSpillWriter::create(memory, sub_parts, flush_bytes)?;
         let mut tracker = RepartitionKeyTracker::new(sub_parts);
         if let Some(ref seg_a) = side_a {
             let mut reader_a = SpillBlockReader::open(seg_a.clone());

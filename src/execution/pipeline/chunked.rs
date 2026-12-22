@@ -24,6 +24,7 @@ use crate::execution::json_batch_scan::JsonBatchScanOperator;
 use crate::execution::log_schema::LogSchema;
 use crate::execution::memory::{MemoryReservation, MemoryTracker};
 use crate::execution::pipeline::progress::{Refused, Turn};
+use crate::execution::probe::{Lane, Wait};
 use crate::execution::regex_batch_scan::RegexScan;
 use crate::execution::types::{CreateStreamError, Formula, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -252,7 +253,10 @@ impl ChunkFeed {
     /// that it takes, and no other can take that wake-up while the one that is due sleeps on.
     pub(crate) fn next(&self, admit: impl FnOnce(usize) -> bool) -> Option<FramedItem> {
         let receiver = self.receiver.lock().unwrap_or_else(|e| e.into_inner());
-        let (id, chunk) = receiver.recv().ok()?;
+        let (id, chunk) = {
+            let _waits = self.link.memory.probe().wait(Wait::Chunk);
+            receiver.recv().ok()?
+        };
         admit(id).then_some((id, chunk))
     }
 
@@ -335,7 +339,10 @@ impl FramerLink {
             }
             state.phase = FramerPhase::Reading;
         }
-        let result = read();
+        let result = {
+            let _waits = self.memory.probe().wait(Wait::Input);
+            read()
+        };
         let mut state = self.lock();
         if state.phase != FramerPhase::Reading {
             return None;
@@ -371,6 +378,7 @@ impl FramerLink {
     /// Send an item, waiting for a place in the channel; `false` if nobody will receive it.
     fn send(&self, id: usize, item: StreamResult<StreamChunk>) -> bool {
         let sender = self.lock().sender.clone();
+        let _waits = self.memory.probe().wait(Wait::Send);
         sender.is_some_and(|sender| sender.send((id, item)).is_ok())
     }
 
@@ -560,7 +568,10 @@ impl ChunkCharge {
                 || match self.turn().when_refused(budget) {
                     Refused::Wait => false,
                     // `MIN_CHUNKED_STREAM_BUDGET` is far above a budget that cannot be spilled under.
-                    Refused::PassUncharged | Refused::Fail => true,
+                    Refused::PassUncharged | Refused::Fail => {
+                        memory.probe().passed_uncharged();
+                        true
+                    }
                 }
         });
         goes_on
@@ -818,9 +829,11 @@ pub(crate) fn spawn_chunked_feeder(
         on_eof: Some(on_eof),
         link: link.clone(),
     };
+    let running = link.memory.probe().thread();
     let thread = std::thread::Builder::new()
         .name("logq-stream-frame".to_string())
         .spawn(move || {
+            let _running = running;
             let framed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 frame_input(&source, target_chunk_bytes, max_chunk_bytes, &mut guard)
             }));
@@ -878,6 +891,7 @@ fn frame_input(source: &ChunkedStreamSource, first_bytes: usize, max_bytes: usiz
 
     let live = Arc::new(AtomicUsize::new(0));
     loop {
+        let _lane = link.memory.probe().enter(Lane::Chunk(out.produced));
         let target = ramped_chunk_bytes(first_bytes, max_bytes, out.produced);
         link.begin_chunk(ChunkCharge::new(&link.memory, &live));
         let (data, read_error) = match csv_delim {

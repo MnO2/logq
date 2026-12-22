@@ -3,6 +3,7 @@
 //! the consumer, so the results waiting to be taken stay bounded however slow the consumer is.
 
 use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
+use crate::execution::probe::QueryProbe;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -21,9 +22,10 @@ pub(crate) struct OrderedParallel<T> {
 }
 
 impl<T: Send + 'static> OrderedParallel<T> {
-    /// Starts `workers` threads producing items `0..count`. Fails only if a thread cannot be
+    /// Starts `workers` threads of the query of `probe` producing items `0..count`. Fails only if a thread cannot be
     /// started; the threads already started are stopped again.
     pub(crate) fn spawn(
+        probe: &QueryProbe,
         workers: usize,
         count: usize,
         window: usize,
@@ -31,7 +33,7 @@ impl<T: Send + 'static> OrderedParallel<T> {
     ) -> io::Result<Self> {
         let produce = Arc::new(produce);
         let mut parallel = Self {
-            exchange: Arc::new(ItemExchange::new(MorselWindow::new(count, window))),
+            exchange: Arc::new(ItemExchange::new(MorselWindow::new(count, window), probe)),
             workers: Vec::new(),
         };
         for _ in 0..workers.clamp(1, count.max(1)) {
@@ -94,14 +96,15 @@ mod tests {
         for workers in [1, 2, 7] {
             for window in [1, 2, 16] {
                 for count in [0, 1, 5, 200] {
-                    let mut parallel = OrderedParallel::spawn(workers, count, window, |index| {
-                        // Later items finish first, so ordering is the reorder buffer's doing.
-                        if index % 3 == 0 {
-                            std::thread::yield_now();
-                        }
-                        index * 2
-                    })
-                    .unwrap();
+                    let mut parallel =
+                        OrderedParallel::spawn(&QueryProbe::default(), workers, count, window, |index| {
+                            // Later items finish first, so ordering is the reorder buffer's doing.
+                            if index % 3 == 0 {
+                                std::thread::yield_now();
+                            }
+                            index * 2
+                        })
+                        .unwrap();
                     let mut items = Vec::new();
                     while let Some(item) = parallel.next() {
                         items.push(item.unwrap());
@@ -117,7 +120,7 @@ mod tests {
     fn workers_stay_within_the_window_of_a_slow_consumer() {
         let started = Arc::new(AtomicUsize::new(0));
         let counter = started.clone();
-        let mut parallel = OrderedParallel::spawn(4, 1000, 3, move |index| {
+        let mut parallel = OrderedParallel::spawn(&QueryProbe::default(), 4, 1000, 3, move |index| {
             counter.fetch_add(1, Ordering::SeqCst);
             index
         })
@@ -134,7 +137,7 @@ mod tests {
 
     #[test]
     fn a_panicking_worker_is_reported_to_the_consumer() {
-        let mut parallel = OrderedParallel::spawn(3, 100, 4, |index| {
+        let mut parallel = OrderedParallel::spawn(&QueryProbe::default(), 3, 100, 4, |index| {
             assert!(index != 10, "item 10 fails");
             index
         })

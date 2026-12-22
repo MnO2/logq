@@ -1022,9 +1022,9 @@ impl HashJoinStream {
     fn spill_build_side(&mut self, overflow: Record, mut build_stream: Box<dyn RecordStream>) -> StreamResult<()> {
         let (num_parts, flush_bytes) = choose_hash_partitions(self.memory.limit());
         let retain_absent = self.join_type == LogicalJoinType::Full || self.check_absent_key_errors;
-        let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut writer = PartitionedSpillWriter::create(&self.memory, num_parts, flush_bytes)?;
         let mut absent_right_writer = if retain_absent {
-            Some(SpillBlockWriter::create(flush_bytes)?)
+            Some(SpillBlockWriter::create(&self.memory, flush_bytes)?)
         } else {
             None
         };
@@ -1126,9 +1126,9 @@ impl HashJoinStream {
             LogicalJoinType::Left | LogicalJoinType::Right | LogicalJoinType::Full
         );
         let is_full = self.join_type == LogicalJoinType::Full;
-        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut left_writer = PartitionedSpillWriter::create(&self.memory, num_parts, flush_bytes)?;
         let mut absent_writer = if is_outer || self.check_absent_key_errors {
-            Some(SpillBlockWriter::create(flush_bytes)?)
+            Some(SpillBlockWriter::create(&self.memory, flush_bytes)?)
         } else {
             None
         };
@@ -1909,7 +1909,7 @@ impl GraceBackend for RowGraceBackend<'_> {
         sub_flush: usize,
         next_seed: u64,
     ) -> StreamResult<RightRepartition> {
-        let mut sub_right = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut sub_right = PartitionedSpillWriter::create(&self.stream.memory, sub_parts, sub_flush)?;
         let mut part_seen = vec![false; sub_parts];
         let mut non_empty_parts = 0usize;
         let mut first_key: Option<Vec<u8>> = None;
@@ -1947,7 +1947,7 @@ impl GraceBackend for RowGraceBackend<'_> {
         sub_flush: usize,
         next_seed: u64,
     ) -> StreamResult<Vec<Option<SpillSegment>>> {
-        let mut sub_left = PartitionedSpillWriter::create(sub_parts, sub_flush)?;
+        let mut sub_left = PartitionedSpillWriter::create(&self.stream.memory, sub_parts, sub_flush)?;
         let mut reader = SpillBlockReader::open(left_seg);
         while !reader.is_exhausted() {
             let (left_seq, key, rec) = decode_left_spill_row(&mut reader).map_err(spill_io_error)?;

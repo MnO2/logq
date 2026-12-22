@@ -143,7 +143,7 @@ impl RightKeyIndexBuilder {
     fn spill_with_key(&mut self, key: &[u8]) -> StreamResult<()> {
         let budget_hint = self.memory.available().or_else(|| self.memory.limit());
         let (num_parts, flush_bytes) = choose_hash_partitions(budget_hint);
-        let mut ws = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut ws = PartitionedSpillWriter::create(&self.memory, num_parts, flush_bytes)?;
         for (k, c) in self.counts.drain() {
             let p = (partition_hash(&k, 0) as usize) % num_parts;
             let buf = ws.buf(p);
@@ -267,7 +267,7 @@ pub(crate) fn eval_spilled_setop_partition<P: SetOpLeftPayload>(
         left_seg,
         seed,
         depth,
-        tracker.limit(),
+        tracker,
         |reader, s, writer, key_tracker| {
             while !reader.is_exhausted() {
                 let key = reader.bytes().map_err(spill_io_error)?;

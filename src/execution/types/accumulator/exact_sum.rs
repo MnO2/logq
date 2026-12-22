@@ -671,7 +671,11 @@ mod tests {
         s.add_int_i128(9_007_199_254_740_993).unwrap();
         let mut buf = Vec::new();
         s.encode_spill(&mut buf);
-        let mut writer = crate::execution::spill::SpillBlockWriter::create(4096).unwrap();
+        let mut writer = crate::execution::spill::SpillBlockWriter::create(
+            &crate::execution::memory::MemoryTracker::default(),
+            4096,
+        )
+        .unwrap();
         writer.buf().extend_from_slice(&buf);
         let seg = writer.finish().unwrap().unwrap();
         let mut reader = crate::execution::spill::SpillBlockReader::open(seg);

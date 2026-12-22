@@ -48,9 +48,9 @@ pub(crate) struct GroupSpillPartitions {
 }
 
 impl GroupSpillPartitions {
-    pub(crate) fn new(num_parts: usize, flush_bytes: usize, seed: u64) -> StreamResult<Self> {
+    pub(crate) fn new(memory: &MemoryTracker, num_parts: usize, flush_bytes: usize, seed: u64) -> StreamResult<Self> {
         Ok(Self {
-            writer: PartitionedSpillWriter::create(num_parts, flush_bytes)?,
+            writer: PartitionedSpillWriter::create(memory, num_parts, flush_bytes)?,
             seed,
             next_seq: 0,
         })
@@ -187,9 +187,9 @@ struct RunSink {
 }
 
 impl RunSink {
-    fn create() -> StreamResult<Self> {
+    fn create(memory: &MemoryTracker) -> StreamResult<Self> {
         Ok(Self {
-            file: SpillFile::create()?,
+            file: SpillFile::create(memory)?,
             raw_buf: Vec::new(),
             comp_buf: Vec::new(),
         })
@@ -439,7 +439,7 @@ fn merge_spilled_group_partition(
             // Peel off `heavy_key` into partition 0 and all remaining keys into partition 1
             // in one linear pass, finalize `heavy_key` externally via `UngroupedSpill`, then
             // continue merging the remaining keys without consuming hash recursion depth.
-            let mut split_writer = PartitionedSpillWriter::create(2, flush_bytes)?;
+            let mut split_writer = PartitionedSpillWriter::create(tracker, 2, flush_bytes)?;
             for (seg, seq_base) in segments {
                 let mut reader = SpillBlockReader::open(seg);
                 while !reader.is_exhausted() {
@@ -474,7 +474,7 @@ fn merge_spilled_group_partition(
             let mut try_seed = seed + 1;
             let mut try_depth = depth + 1;
             let sub_segs = loop {
-                let mut sub_writer = PartitionedSpillWriter::create(sub_parts, flush_bytes)?;
+                let mut sub_writer = PartitionedSpillWriter::create(tracker, sub_parts, flush_bytes)?;
                 let mut part_seen = vec![false; sub_parts];
                 let mut non_empty_parts = 0usize;
                 let mut first_key: Option<Vec<u8>> = None;
@@ -563,7 +563,7 @@ impl SpilledGroupOutputStream {
         tracker: MemoryTracker,
         threads: usize,
     ) -> StreamResult<Self> {
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let mut runs = SpilledRuns::create(&tracker, SpillHook::from_env())?;
         let schema = GroupMergeSchema {
             names: &names,
             key_columns,
@@ -593,7 +593,7 @@ impl SpilledGroupOutputStream {
         let mut serial_sink: Option<RunSink> = None;
         if workers <= 1 {
             if !non_empty.is_empty() {
-                let sink = serial_sink.insert(RunSink::create()?);
+                let sink = serial_sink.insert(RunSink::create(&tracker)?);
                 for segs in non_empty {
                     merge_spilled_group_partition(segs, &schema, 0, 0, &mut runs, &tracker, sink)?;
                 }
@@ -626,7 +626,7 @@ impl SpilledGroupOutputStream {
                     let schema = &schema;
                     let tracker = &tracker;
                     scope.spawn(move || {
-                        let mut sink = match RunSink::create() {
+                        let mut sink = match RunSink::create(tracker) {
                             Ok(s) => s,
                             Err(e) => {
                                 let mut guard = first_error.lock().unwrap();
@@ -681,7 +681,7 @@ impl SpilledGroupOutputStream {
                     Some(ParallelSlot::RetrySerial(segs)) => {
                         let sink = match serial_sink.as_mut() {
                             Some(s) => s,
-                            None => serial_sink.insert(RunSink::create()?),
+                            None => serial_sink.insert(RunSink::create(&tracker)?),
                         };
                         merge_spilled_group_partition(segs, &schema, 0, 0, &mut runs, &tracker, sink)?;
                     }

@@ -239,7 +239,7 @@ pub(crate) fn execute_grace_partitions<B: GraceBackend>(
 where
     (u64, u32, B::OutputItem): SpillRow,
 {
-    let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+    let mut runs = SpilledRuns::create(backend.tracker(), SpillHook::from_env())?;
 
     // 1. Emit absent-key unmatched outer-join left lane (for inner joins, `absent_left_seg` is
     //    only kept for absent-key residual error checking and must not emit unmatched rows).

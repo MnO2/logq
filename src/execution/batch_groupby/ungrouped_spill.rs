@@ -109,7 +109,7 @@ impl UngroupedSpill {
             let is_avg = matches!(acc, AccumulatorState::AvgDistinct(_));
             match acc {
                 AccumulatorState::CountDistinct(set) => {
-                    let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+                    let mut writer = PartitionedSpillWriter::create(&memory, num_parts, flush_bytes)?;
                     let mut spill_err: Option<StreamError> = None;
                     set.for_each_canonical_bytes(|key| {
                         if spill_err.is_some() {
@@ -131,7 +131,7 @@ impl UngroupedSpill {
                     });
                 }
                 AccumulatorState::SumDistinct(state) | AccumulatorState::AvgDistinct(state) => {
-                    let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+                    let mut writer = PartitionedSpillWriter::create(&memory, num_parts, flush_bytes)?;
                     let mut key_buf = Vec::new();
                     let mut spill_err: Option<StreamError> = None;
                     state.for_each_value(|val| {
@@ -162,7 +162,7 @@ impl UngroupedSpill {
                     let percentile = state.percentile.into_inner();
                     validate_percentile(percentile)?;
                     let ordering = state.ordering;
-                    let mut runs = SpilledRuns::create(hook)?;
+                    let mut runs = SpilledRuns::create(&memory, hook)?;
                     let mut buf: Vec<(u64, Value)> =
                         state.values.drain(..).enumerate().map(|(i, v)| (i as u64, v)).collect();
                     state.values_payload_bytes = 0;
@@ -442,7 +442,7 @@ fn count_distinct_partition(seg: SpillSegment, seed: u64, depth: usize, tracker:
         Some(count) => Ok(count),
         None => {
             let (sub_segs, next_seed, next_depth) =
-                repartition_single_segment(seg, seed, depth, tracker.limit(), |reader, s, writer, key_tracker| {
+                repartition_single_segment(seg, seed, depth, tracker, |reader, s, writer, key_tracker| {
                     while !reader.is_exhausted() {
                         let key = reader.bytes().map_err(spill_io_error)?;
                         let p = key_tracker.route(&key, s);
@@ -508,12 +508,8 @@ fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut Num
     match attempt? {
         Some(()) => Ok(()),
         None => {
-            let (sub_segs, next_seed, next_depth) = repartition_single_segment(
-                seg,
-                seed,
-                depth,
-                acc.tracker.limit(),
-                |reader, s, writer, key_tracker| {
+            let (sub_segs, next_seed, next_depth) =
+                repartition_single_segment(seg, seed, depth, acc.tracker, |reader, s, writer, key_tracker| {
                     while !reader.is_exhausted() {
                         let (key, val) = decode_num_record(reader).map_err(spill_io_error)?;
                         let p = key_tracker.route(&key, s);
@@ -523,8 +519,7 @@ fn dedup_num_partition(seg: SpillSegment, seed: u64, depth: usize, acc: &mut Num
                         writer.maybe_flush(p)?;
                     }
                     Ok(())
-                },
-            )?;
+                })?;
             for sub in sub_segs.into_iter().flatten() {
                 dedup_num_partition(sub, next_seed, next_depth, acc)?;
             }

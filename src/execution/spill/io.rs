@@ -1,6 +1,8 @@
 //! Framed LZ4 block compression and positional temporary-file I/O for external spill.
 
 use super::{FLAG_COMPRESSED, MAX_FRAME_BYTES, STORED_LEN_MASK, corrupt, spill_io_error};
+use crate::execution::memory::MemoryTracker;
+use crate::execution::probe::{FileProbe, Part, Place};
 use crate::execution::types::StreamResult;
 use std::fs::File;
 use std::io;
@@ -258,19 +260,28 @@ pub(crate) fn lz4_decompress(src: &[u8], expected_len: usize, out: &mut Vec<u8>)
 }
 
 // ---------------------------------------------------------------------------
-// Framed compressed spill segments (each pass/worker shares one Arc<File>)
+// Framed compressed spill segments (each pass/worker shares one Arc<TempFile>)
 // ---------------------------------------------------------------------------
+
+// These go on after a short or an interrupted system call. They take any `FileExt`, and not only a
+// `File`, so that a test can have a system call end like that and still run this very code.
 
 #[cfg(unix)]
 #[inline]
-fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
+pub(crate) fn read_exact_at_offset(
+    file: &impl std::os::unix::fs::FileExt,
+    offset: u64,
+    buf: &mut [u8],
+) -> io::Result<()> {
     file.read_exact_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn read_exact_at_offset(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
+pub(crate) fn read_exact_at_offset(
+    file: &impl std::os::windows::fs::FileExt,
+    mut offset: u64,
+    mut buf: &mut [u8],
+) -> io::Result<()> {
     while !buf.is_empty() {
         match file.seek_read(buf, offset) {
             Ok(0) => {
@@ -294,7 +305,7 @@ fn read_exact_at_offset(file: &File, mut offset: u64, mut buf: &mut [u8]) -> io:
 static FALLBACK_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(not(any(unix, windows)))]
-fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+pub(crate) fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
     let _guard = FALLBACK_IO_LOCK.lock().unwrap();
     let mut f = file;
     f.seek(SeekFrom::Start(offset))?;
@@ -303,14 +314,16 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<
 
 #[cfg(unix)]
 #[inline]
-fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
+pub(crate) fn write_all_at_offset(file: &impl std::os::unix::fs::FileExt, offset: u64, buf: &[u8]) -> io::Result<()> {
     file.write_all_at(buf, offset)
 }
 
 #[cfg(windows)]
-fn write_all_at_offset(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Result<()> {
-    use std::os::windows::fs::FileExt;
+pub(crate) fn write_all_at_offset(
+    file: &impl std::os::windows::fs::FileExt,
+    mut offset: u64,
+    mut buf: &[u8],
+) -> io::Result<()> {
     while !buf.is_empty() {
         match file.seek_write(buf, offset) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "failed to write whole buffer")),
@@ -326,11 +339,36 @@ fn write_all_at_offset(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Resu
 }
 
 #[cfg(not(any(unix, windows)))]
-fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
+pub(crate) fn write_all_at_offset(file: &File, offset: u64, buf: &[u8]) -> io::Result<()> {
     let _guard = FALLBACK_IO_LOCK.lock().unwrap();
     let mut f = file;
     f.seek(SeekFrom::Start(offset))?;
     f.write_all(buf)
+}
+
+/// An anonymous temporary file of one query. It is closed, and its disk space is free again, when the
+/// last segment of it is dropped.
+#[derive(Debug)]
+pub(crate) struct TempFile {
+    file: File,
+    probe: FileProbe,
+}
+
+impl TempFile {
+    fn create(memory: &MemoryTracker) -> io::Result<Self> {
+        let (file, probe) = memory.probe().make_file(tempfile::tempfile)?;
+        Ok(Self { file, probe })
+    }
+
+    #[inline]
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8], part: Part) -> io::Result<()> {
+        self.probe.read(&self.file, offset, buf, part)
+    }
+
+    #[inline]
+    fn write_all_at(&self, offset: u64, buf: &[u8], part: Part, place: Place) -> io::Result<()> {
+        self.probe.write(&self.file, offset, buf, part, place)
+    }
 }
 
 /// One contiguous byte range `(offset, bytes)` of compressed frames inside a shared spill file.
@@ -344,17 +382,17 @@ pub(crate) struct SpillExtent {
 /// anonymous spill file.
 ///
 /// Single-run spills hold one inline extent; multiplexed hash-partition spills
-/// ([`PartitionedSpillWriter`]) share a single `Arc<File>` across all partitions and record each
+/// ([`PartitionedSpillWriter`]) share a single `Arc<TempFile>` across all partitions and record each
 /// flushed block's `(offset, bytes)` as an extent. Positional reads (`read_exact_at` on Unix)
-/// let multiple threads read disjoint partitions from the same `Arc<File>` concurrently.
+/// let multiple threads read disjoint partitions from the same `Arc<TempFile>` concurrently.
 #[derive(Clone, Debug)]
 pub(crate) struct SpillSegment {
-    pub(crate) file: Arc<File>,
+    pub(crate) file: Arc<TempFile>,
     pub(crate) extents: smallvec::SmallVec<[SpillExtent; 2]>,
 }
 
 impl SpillSegment {
-    pub(crate) fn single(file: Arc<File>, offset: u64, bytes: u64) -> Self {
+    pub(crate) fn single(file: Arc<TempFile>, offset: u64, bytes: u64) -> Self {
         let mut extents = smallvec::SmallVec::new();
         if bytes > 0 {
             extents.push(SpillExtent { offset, bytes });
@@ -362,7 +400,7 @@ impl SpillSegment {
         Self { file, extents }
     }
 
-    pub(crate) fn from_extents(file: Arc<File>, extents: smallvec::SmallVec<[SpillExtent; 2]>) -> Option<Self> {
+    pub(crate) fn from_extents(file: Arc<TempFile>, extents: smallvec::SmallVec<[SpillExtent; 2]>) -> Option<Self> {
         if extents.is_empty() {
             None
         } else {
@@ -377,16 +415,26 @@ impl SpillSegment {
 
 /// Append-only anonymous spill file producing [`SpillSegment`]s.
 pub(crate) struct SpillFile {
-    file: Arc<File>,
+    file: Arc<TempFile>,
     len: u64,
+    /// Whose bytes the next frames hold. Nothing but a probe asks.
+    place: Place,
 }
 
 impl SpillFile {
-    pub(crate) fn create() -> StreamResult<Self> {
+    /// A file of the query whose memory is `memory`.
+    pub(crate) fn create(memory: &MemoryTracker) -> StreamResult<Self> {
         Ok(Self {
-            file: Arc::new(tempfile::tempfile().map_err(spill_io_error)?),
+            file: Arc::new(TempFile::create(memory).map_err(spill_io_error)?),
             len: 0,
+            place: Place::Whole,
         })
+    }
+
+    /// What is appended from now on belongs to `place`.
+    #[inline]
+    pub(crate) fn begin(&mut self, place: Place) {
+        self.place = place;
     }
 
     pub(crate) fn len(&self) -> u64 {
@@ -396,13 +444,13 @@ impl SpillFile {
     /// Reclaim trailing bytes written by an aborted run segment.
     pub(crate) fn truncate(&mut self, len: u64) {
         if len < self.len {
-            let _ = self.file.set_len(len);
+            let _ = self.file.file.set_len(len);
             self.len = len;
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn file(&self) -> Arc<File> {
+    pub(crate) fn file(&self) -> Arc<TempFile> {
         Arc::clone(&self.file)
     }
 
@@ -422,8 +470,9 @@ impl SpillFile {
             header[..4].copy_from_slice(&raw_len.to_le_bytes());
             header[4..8].copy_from_slice(&stored_word.to_le_bytes());
 
-            write_all_at_offset(&self.file, self.len, &header)?;
-            write_all_at_offset(&self.file, self.len + 8, payload)?;
+            self.file.write_all_at(self.len, &header, Part::Header, self.place)?;
+            self.file
+                .write_all_at(self.len + 8, payload, Part::Payload, self.place)?;
             self.len += 8 + payload.len() as u64;
         }
         Ok(SpillExtent {
@@ -443,8 +492,8 @@ impl SpillFile {
             let mut remaining = ext.bytes;
             while remaining > 0 {
                 let want = remaining.min(buf.len() as u64) as usize;
-                read_exact_at_offset(&seg.file, src_pos, &mut buf[..want])?;
-                write_all_at_offset(&self.file, self.len, &buf[..want])?;
+                seg.file.read_exact_at(src_pos, &mut buf[..want], Part::Copy)?;
+                self.file.write_all_at(self.len, &buf[..want], Part::Copy, self.place)?;
                 src_pos += want as u64;
                 self.len += want as u64;
                 remaining -= want as u64;
@@ -473,9 +522,9 @@ pub(crate) struct SpillBlockWriter {
 }
 
 impl SpillBlockWriter {
-    pub(crate) fn create(flush_bytes: usize) -> StreamResult<Self> {
+    pub(crate) fn create(memory: &MemoryTracker, flush_bytes: usize) -> StreamResult<Self> {
         Ok(Self {
-            file: SpillFile::create()?,
+            file: SpillFile::create(memory)?,
             raw_buf: Vec::new(),
             comp_buf: Vec::new(),
             flush_bytes: flush_bytes.max(4096),
@@ -522,9 +571,9 @@ pub(crate) struct PartitionedSpillWriter {
 }
 
 impl PartitionedSpillWriter {
-    pub(crate) fn create(num_parts: usize, flush_bytes: usize) -> StreamResult<Self> {
+    pub(crate) fn create(memory: &MemoryTracker, num_parts: usize, flush_bytes: usize) -> StreamResult<Self> {
         Ok(Self {
-            file: SpillFile::create()?,
+            file: SpillFile::create(memory)?,
             bufs: (0..num_parts).map(|_| Vec::new()).collect(),
             extents: (0..num_parts).map(|_| smallvec::SmallVec::new()).collect(),
             comp_buf: Vec::new(),
@@ -552,6 +601,7 @@ impl PartitionedSpillWriter {
 
     pub(crate) fn flush_part(&mut self, part: usize) -> StreamResult<()> {
         if !self.bufs[part].is_empty() {
+            self.file.begin(Place::Partition(part));
             let ext = self
                 .file
                 .append_frame(&self.bufs[part], &mut self.comp_buf)
@@ -590,7 +640,7 @@ impl PartitionedSpillWriter {
 /// Decompresses one frame at a time into `buffer`; provides both low-level binary reads
 /// (for [`sort_spill`] and group/row records) and whole-batch reads ([`decode_batch`]).
 pub(crate) struct SpillBlockReader {
-    file: Arc<File>,
+    file: Arc<TempFile>,
     extents: smallvec::SmallVec<[SpillExtent; 2]>,
     extent_idx: usize,
     position: u64,
@@ -648,7 +698,7 @@ impl SpillBlockReader {
             return Err(corrupt("truncated frame header"));
         }
         let mut header = [0u8; 8];
-        read_exact_at_offset(&self.file, self.position, &mut header)?;
+        self.file.read_exact_at(self.position, &mut header, Part::Header)?;
         let raw_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let stored_word = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let is_compressed = (stored_word & FLAG_COMPRESSED) != 0;
@@ -659,14 +709,16 @@ impl SpillBlockReader {
 
         if is_compressed {
             self.compressed.resize(stored_len, 0);
-            read_exact_at_offset(&self.file, self.position + 8, &mut self.compressed)?;
+            self.file
+                .read_exact_at(self.position + 8, &mut self.compressed, Part::Payload)?;
             lz4_decompress(&self.compressed, raw_len, &mut self.buffer)?;
         } else {
             if stored_len != raw_len {
                 return Err(corrupt("raw frame length mismatch"));
             }
             self.buffer.resize(raw_len, 0);
-            read_exact_at_offset(&self.file, self.position + 8, &mut self.buffer)?;
+            self.file
+                .read_exact_at(self.position + 8, &mut self.buffer, Part::Payload)?;
         }
         let frame_bytes = 8 + stored_len as u64;
         self.position += frame_bytes;

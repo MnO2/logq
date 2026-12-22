@@ -24,6 +24,7 @@ use crate::execution::pipeline::operators::{
 };
 use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange, Refused, Turn, Worker};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::probe::Lane;
 use crate::execution::sort_spill::{RunMerge, SpillHook, SpillRow, SpilledRuns};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use crate::execution::types::{Ordering, StreamError, StreamResult};
@@ -53,7 +54,7 @@ fn spill_worker_heap(
     if !rows.is_empty() {
         let runs = match worker_runs {
             Some(runs) => runs,
-            None => worker_runs.insert(SpilledRuns::create(SpillHook::from_env())?),
+            None => worker_runs.insert(SpilledRuns::create(reservation.tracker_ref(), SpillHook::from_env())?),
         };
         let mut writer = runs.begin_run()?;
         for row in rows {
@@ -106,6 +107,7 @@ fn reserve_worker_batch(
         }
         std::thread::yield_now();
     }
+    plan.memory.probe().passed_uncharged();
     Ok(())
 }
 
@@ -132,6 +134,7 @@ fn run_worker(
     let is_wanted = |morsel: usize| exchange.lock().window.wants(morsel);
     while let Some((morsel, claimed)) = feed.next(worker) {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _lane = plan.memory.probe().enter(Lane::Morsel(morsel));
             let leaf = claimed.open(morsel, exchange.cancelled())?;
             let mut stream = wrap_chain_for_morsel(leaf, &plan.ops, morsel);
             let mut first_row = 0u64;
@@ -334,7 +337,10 @@ impl MorselTopNStream {
             }
             return Ok(no_rows());
         }
-        let exchange = Arc::new(TopNExchange::new(MorselWindow::new(total_morsels, usize::MAX)));
+        let exchange = Arc::new(TopNExchange::new(
+            MorselWindow::new(total_morsels, usize::MAX),
+            self.memory.probe(),
+        ));
         let plan = Arc::new(WorkerPlan {
             ops: std::mem::take(&mut self.ops),
             keys: self.keys.clone(),
@@ -419,7 +425,7 @@ impl MorselTopNStream {
             return Ok(TopNConsumed::InMemory(rows, charge));
         }
 
-        let mut combined = SpilledRuns::create(SpillHook::from_env())?;
+        let mut combined = SpilledRuns::create(&self.memory, SpillHook::from_env())?;
         for runs in worker_spills {
             for seg in runs.into_segments() {
                 combined.push_segment(seg);

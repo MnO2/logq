@@ -409,7 +409,7 @@ impl<C: ProbeChunk> ProbeBuffer<C> {
     }
 
     fn spill_to_disk(&mut self, next_chunk: C) -> StreamResult<()> {
-        let mut w = SpillBlockWriter::create(self.flush_bytes)?;
+        let mut w = SpillBlockWriter::create(self.reservation.tracker_ref(), self.flush_bytes)?;
         for (old, _) in self.in_memory.drain(..) {
             old.encode_spill(w.buf());
             w.maybe_flush()?;

@@ -1787,7 +1787,7 @@ fn accumulator_spill_codec_round_trips_every_exact_variant() {
     accs[13].accumulate(&Value::String("alpha".into())).unwrap();
     accs[13].accumulate(&Value::Null).unwrap();
 
-    let mut writer = SpillBlockWriter::create(4096).unwrap();
+    let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
     for acc in &accs {
         acc.encode_spill(writer.buf());
     }

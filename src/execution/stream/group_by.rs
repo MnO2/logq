@@ -109,7 +109,12 @@ impl GroupByStream {
         }
         if spill_parts.is_none() {
             let (num_parts, flush_bytes) = choose_hash_partitions(reservation.tracker_ref().limit());
-            *spill_parts = Some(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?);
+            *spill_parts = Some(GroupSpillPartitions::new(
+                reservation.tracker_ref(),
+                num_parts,
+                flush_bytes,
+                0,
+            )?);
         }
         let writer = spill_parts.as_mut().unwrap();
         let mut drained: Vec<_> = groups.drain().collect();

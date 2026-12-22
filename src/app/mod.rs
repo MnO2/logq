@@ -15,6 +15,8 @@ use crate::syntax;
 mod batch_output;
 mod diagnostics;
 #[cfg(any(test, feature = "bench-internals"))]
+pub mod fault_probe;
+#[cfg(any(test, feature = "bench-internals"))]
 pub mod lifecycle_probe;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod optimizer_probe;

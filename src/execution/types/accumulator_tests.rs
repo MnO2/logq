@@ -773,7 +773,7 @@ fn distinct_key_set_arena_promotions_merge_and_spill_roundtrip() {
     assert_eq!(mixed_set.len(), 8);
 
     let sets = [DistinctKeySet::new(), int_set, a, mixed_set];
-    let mut writer = SpillBlockWriter::create(4096).unwrap();
+    let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
     for set in &sets {
         set.encode_spill(writer.buf());
     }
@@ -809,7 +809,7 @@ fn distinct_num_state_int_only_fast_path_and_float_promotion() {
     assert_eq!(m.finalize_sum().unwrap(), Value::Float(OrderedFloat(7.5)));
 
     // Spill round-trip for both int-only and mixed states.
-    let mut writer = SpillBlockWriter::create(4096).unwrap();
+    let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
     a.encode_spill(writer.buf());
     m.encode_spill(writer.buf());
     let seg = writer.finish().unwrap().unwrap();

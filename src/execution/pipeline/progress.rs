@@ -45,6 +45,7 @@
 //! Locks are taken in this order: the chunk receiver, the exchange, the memory tracker, the framer's
 //! link. Only the first is held across a wait, and it keeps out nobody who could end that wait.
 
+use crate::execution::probe::{QueryProbe, ThreadProbe, Wait};
 use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
@@ -270,10 +271,12 @@ pub(crate) struct OrderedExchange<S> {
     /// [`MorselWindow::cancelled`] for code that has no use for the lock: readers and operators
     /// look at it between blocks.
     cancelled: Arc<AtomicBool>,
+    /// That of the query, for its threads and their waits.
+    probe: QueryProbe,
 }
 
 impl<S: Default> OrderedExchange<S> {
-    pub(crate) fn new(window: MorselWindow) -> Self {
+    pub(crate) fn new(window: MorselWindow, probe: &QueryProbe) -> Self {
         OrderedExchange {
             slots: Mutex::new(Slots {
                 slots: VecDeque::with_capacity(window.width.min(64)),
@@ -286,6 +289,7 @@ impl<S: Default> OrderedExchange<S> {
             room: Condvar::new(),
             due: Condvar::new(),
             cancelled: Arc::new(AtomicBool::new(false)),
+            probe: probe.clone(),
         }
     }
 
@@ -348,6 +352,7 @@ impl<S: Default> OrderedExchange<S> {
     }
 
     fn wait_for_window<'a>(&'a self, mut slots: MutexGuard<'a, Slots<S>>) -> MutexGuard<'a, Slots<S>> {
+        let _waits = self.probe.wait(Wait::Window);
         slots.waiting += 1;
         slots = wait(&self.admitted, slots);
         slots.waiting -= 1;
@@ -397,6 +402,7 @@ impl<S: Default> OrderedExchange<S> {
 
     /// The consumer waits until something about the due morsel changes.
     pub(crate) fn wait_for_due<'a>(&'a self, mut slots: MutexGuard<'a, Slots<S>>) -> MutexGuard<'a, Slots<S>> {
+        let _waits = self.probe.wait(Wait::Due);
         slots.consumer_waits = true;
         slots = wait(&self.due, slots);
         slots.consumer_waits = false;
@@ -416,6 +422,7 @@ impl<S: Default> OrderedExchange<S> {
 
     /// A worker waits for memory, or for its morsel to be due.
     pub(crate) fn wait_for_room<'a>(&'a self, slots: MutexGuard<'a, Slots<S>>) -> MutexGuard<'a, Slots<S>> {
+        let _waits = self.probe.wait(Wait::Room);
         wait(&self.room, slots)
     }
 
@@ -442,12 +449,16 @@ impl<S: Default> OrderedExchange<S> {
     /// workers that are gone.
     pub(crate) fn enter(self: &Arc<Self>) -> WorkerGuard<S> {
         self.lock().workers += 1;
-        WorkerGuard { exchange: self.clone() }
+        WorkerGuard {
+            exchange: self.clone(),
+            _thread: self.probe.thread(),
+        }
     }
 }
 
 pub(crate) struct WorkerGuard<S: Default> {
     exchange: Arc<OrderedExchange<S>>,
+    _thread: ThreadProbe,
 }
 
 impl<S: Default> WorkerGuard<S> {

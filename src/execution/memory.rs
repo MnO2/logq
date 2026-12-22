@@ -2,6 +2,7 @@
 //! execution state (keys, values, records, hash tables, candidate rows), not process RSS.
 
 use crate::common::types::Value;
+use crate::execution::probe::{QueryProbe, Wait};
 use crate::execution::stream::Record;
 use crate::execution::types::{StreamError, StreamResult};
 
@@ -40,9 +41,12 @@ struct MemoryState {
     release_cv: Condvar,
 }
 
+/// The memory of one query. Every operator and every thread of the query has a clone, so what
+/// belongs to the query and not to one operator goes with it: [`Self::probe`] too.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct MemoryTracker {
     state: Option<Arc<MemoryState>>,
+    probe: QueryProbe,
 }
 
 impl MemoryTracker {
@@ -57,7 +61,32 @@ impl MemoryTracker {
                     release_cv: Condvar::new(),
                 })
             }),
+            ..Self::default()
         }
+    }
+
+    /// A tracker whose query is watched by `recorder`.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub(crate) fn watched(limit: usize, recorder: &Arc<crate::execution::probe::Recorder>) -> Self {
+        Self {
+            probe: QueryProbe::of(recorder),
+            ..Self::new(Some(limit))
+        }
+    }
+
+    /// Empty in a normal build.
+    #[inline(always)]
+    pub(crate) fn probe(&self) -> &QueryProbe {
+        &self.probe
+    }
+
+    /// How many clones there are of a tracker that has a limit, this one included: those that
+    /// operators and threads of the query hold. How many threads are in [`Self::wait_until`].
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub(crate) fn holders_and_waiters(&self) -> (usize, usize) {
+        self.state.as_ref().map_or((0, 0), |state| {
+            (Arc::strong_count(state), state.waiters.load(Ordering::SeqCst))
+        })
     }
 
     #[inline]
@@ -65,7 +94,7 @@ impl MemoryTracker {
         self.state.as_ref().map(|state| state.limit)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(crate) fn used(&self) -> usize {
         self.state
             .as_ref()
@@ -80,52 +109,47 @@ impl MemoryTracker {
             .map(|state| state.limit.saturating_sub(state.used.load(Ordering::Relaxed)))
     }
 
+    #[cfg(test)]
+    #[track_caller]
     pub(crate) fn add(&self, bytes: usize) -> StreamResult<()> {
-        let Some(state) = &self.state else {
-            return Ok(());
-        };
-        if bytes == 0 {
-            return Ok(());
+        match &self.state {
+            Some(state) if bytes > 0 => self.grow(state, 0, bytes),
+            _ => Ok(()),
         }
-        let mut cur = state.used.load(Ordering::SeqCst);
-        loop {
-            let next = cur.saturating_add(bytes);
-            if next > state.limit {
-                return Err(StreamError::MemoryBudgetExceeded);
-            }
-            match state
-                .used
-                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) => return Ok(()),
-                Err(actual) => cur = actual,
+    }
+
+    #[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
+    pub(crate) fn replace(&self, removed: usize, added: usize) -> StreamResult<()> {
+        match &self.state {
+            Some(state) if added > removed => self.grow(state, removed, added - removed),
+            _ => {
+                self.release(removed.saturating_sub(added));
+                Ok(())
             }
         }
     }
 
-    pub(crate) fn replace(&self, removed: usize, added: usize) -> StreamResult<()> {
-        let Some(state) = &self.state else {
-            return Ok(());
-        };
-        if removed == added {
-            return Ok(());
-        }
-        if added < removed {
-            self.release(removed - added);
-            return Ok(());
-        }
-        let delta = added - removed;
+    /// The one place where the total grows, for one that has charged `held` before. A refusal leaves
+    /// it as it was.
+    #[inline]
+    #[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
+    fn grow(&self, state: &MemoryState, held: usize, bytes: usize) -> StreamResult<()> {
         let mut cur = state.used.load(Ordering::SeqCst);
+        let charge = self.probe.charge(state.limit, cur, held, bytes);
         loop {
-            let next = cur.saturating_add(delta);
-            if next > state.limit {
+            let next = cur.saturating_add(bytes);
+            if next > state.limit || charge.is_refused() {
+                charge.end(cur, false);
                 return Err(StreamError::MemoryBudgetExceeded);
             }
             match state
                 .used
                 .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
             {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    charge.end(cur, true);
+                    return Ok(());
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -144,6 +168,7 @@ impl MemoryTracker {
             let prev = state.used.fetch_sub(bytes, Ordering::SeqCst);
             if prev < bytes {
                 state.used.store(0, Ordering::SeqCst);
+                self.probe.released_too_much();
             }
             self.notify_waiters();
         }
@@ -173,6 +198,7 @@ impl MemoryTracker {
         // Before the first look, so that a release after it finds the waiter.
         state.waiters.fetch_add(1, Ordering::SeqCst);
         while !is_ready() {
+            let _waits = self.probe.wait(Wait::Memory);
             guard = state.release_cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         state.waiters.fetch_sub(1, Ordering::SeqCst);
@@ -196,7 +222,10 @@ pub(crate) struct MemoryReservation {
 impl MemoryReservation {
     pub(crate) fn new(tracker: MemoryTracker) -> Self {
         Self {
-            tracker,
+            tracker: MemoryTracker {
+                probe: tracker.probe.of_a_new_owner(),
+                ..tracker
+            },
             bytes: 0,
             reserved: 0,
         }
@@ -222,6 +251,7 @@ impl MemoryReservation {
         &self.tracker
     }
 
+    #[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
     pub(crate) fn add(&mut self, bytes: usize) -> StreamResult<()> {
         self.resize(self.bytes.saturating_add(bytes))
     }
@@ -230,6 +260,7 @@ impl MemoryReservation {
     /// when the budget is `>= 1 MiB` to eliminate cross-core atomic contention in tight loops.
     /// Falls back immediately to the exact delta if a buffered chunk would exceed the budget.
     #[inline]
+    #[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
     pub(crate) fn add_buffered(&mut self, delta: usize) -> StreamResult<()> {
         let Some(state) = &self.tracker.state else {
             self.bytes = self.bytes.saturating_add(delta);
@@ -247,12 +278,13 @@ impl MemoryReservation {
             0
         };
         let want = exact_need.max(min_chunk);
-        if want > exact_need && self.tracker.add(want).is_ok() {
+        let with = |more: usize| self.reserved.saturating_add(more);
+        if want > exact_need && self.tracker.replace(self.reserved, with(want)).is_ok() {
             self.reserved = self.reserved.saturating_add(want);
             self.bytes = next;
             return Ok(());
         }
-        self.tracker.add(exact_need)?;
+        self.tracker.replace(self.reserved, with(exact_need))?;
         self.reserved = self.reserved.saturating_add(exact_need);
         self.bytes = next;
         Ok(())
@@ -274,6 +306,7 @@ impl MemoryReservation {
         self.reserved = self.reserved.saturating_add(std::mem::take(&mut other.reserved));
     }
 
+    #[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
     pub(crate) fn resize(&mut self, bytes: usize) -> StreamResult<()> {
         // Fixed-size accumulators do not allocate as their values change.
         // Avoid touching the shared atomic counter (or discarding buffered headroom) for no-ops.

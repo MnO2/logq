@@ -16,7 +16,10 @@ mod partition;
 pub(crate) use codec::{
     SpilledSchemaRowDrain, decode_batch, encode_batch_rows, encode_value, put_bytes, put_len, put_string,
 };
-pub(crate) use io::{PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillFile, SpillSegment};
+pub(crate) use io::{
+    PartitionedSpillWriter, SpillBlockReader, SpillBlockWriter, SpillFile, SpillSegment, read_exact_at_offset,
+    write_all_at_offset,
+};
 #[cfg(test)]
 use io::{lz4_compress, lz4_decompress};
 pub(crate) use partition::{partition_hash, repartition_paired_segments, repartition_single_segment};
@@ -101,6 +104,7 @@ pub(crate) enum SpillAdmission {
 ///    below `MIN_SPILL_HEADROOM`, even on the first entry);
 /// 4. Hard `MemoryReservation::add(entry_bytes)`, converting `MemoryBudgetExceeded` into `Spill`
 ///    when `can_spill && current_items > 0` and returning the error otherwise.
+#[cfg_attr(any(test, feature = "bench-internals"), track_caller)]
 pub(crate) fn try_admit_spillable(
     reservation: &mut crate::execution::memory::MemoryReservation,
     entry_bytes: usize,
@@ -372,7 +376,7 @@ mod tests {
             len: 4,
         };
 
-        let mut writer = SpillBlockWriter::create(4096).unwrap();
+        let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
         encode_batch_rows(&batch, Some(&[0, 1, 2, 3]), writer.buf());
         encode_batch_rows(&batch, Some(&[0, 3]), writer.buf());
         let seg = writer.finish().unwrap().unwrap();
@@ -429,7 +433,8 @@ mod tests {
 
     #[test]
     fn spill_block_writer_compresses_repetitive_frames_on_disk() {
-        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        let mut writer =
+            SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 64 * 1024).unwrap();
         let line = b"{\"host\":\"web-01\",\"status\":200,\"path\":\"/api/v1/health\"}\n";
         let raw_total = line.len() * 2000;
         for _ in 0..2000 {
@@ -456,7 +461,9 @@ mod tests {
     #[test]
     fn partitioned_spill_writer_multiplexes_extents_and_supports_parallel_reads() {
         let num_parts = 16;
-        let mut writer = PartitionedSpillWriter::create(num_parts, 4096).unwrap();
+        let mut writer =
+            PartitionedSpillWriter::create(&crate::execution::memory::MemoryTracker::default(), num_parts, 4096)
+                .unwrap();
         let mut expected: Vec<Vec<u8>> = vec![Vec::new(); num_parts];
         // Interleave writes across partitions so each partition spans multiple non-contiguous extents.
         for round in 0..80u32 {
@@ -516,7 +523,8 @@ mod tests {
                 selection: SelectionVector::All,
                 len: n,
             };
-            let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+            let mut writer =
+                SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 64 * 1024).unwrap();
             encode_batch_rows(&batch, None, writer.buf());
             let seg = writer.finish().unwrap().unwrap();
             let mut reader = SpillBlockReader::open(seg);
@@ -543,7 +551,8 @@ mod tests {
             selection: SelectionVector::All,
             len: n,
         };
-        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        let mut writer =
+            SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 64 * 1024).unwrap();
         encode_batch_rows(&mixed_batch, None, writer.buf());
         let seg = writer.finish().unwrap().unwrap();
         let mut reader = SpillBlockReader::open(seg);
@@ -558,7 +567,8 @@ mod tests {
             selection: SelectionVector::All,
             len: 1000,
         };
-        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        let mut writer =
+            SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 64 * 1024).unwrap();
         encode_batch_rows(&zero_col, None, writer.buf());
         let seg = writer.finish().unwrap().unwrap();
         let mut reader = SpillBlockReader::open(seg);
@@ -567,7 +577,8 @@ mod tests {
         assert!(decoded.columns.is_empty());
 
         // Corrupt inflated row count with 1 column is still rejected immediately before allocation.
-        let mut writer = SpillBlockWriter::create(64 * 1024).unwrap();
+        let mut writer =
+            SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 64 * 1024).unwrap();
         put_len(writer.buf(), 1_000_000_000);
         put_len(writer.buf(), 1);
         let seg = writer.finish().unwrap().unwrap();

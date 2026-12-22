@@ -6,6 +6,7 @@
 //! `--max-memory` bounds what a large result holds. The file is written and read with the one
 //! encoding of the row type ([`SpillRow`]).
 
+use crate::execution::memory::MemoryTracker;
 use crate::execution::sort_spill::SpillRow;
 use crate::execution::spill::{SpillBlockReader, SpillBlockWriter, put_bytes, put_len, spill_io_error};
 use crate::execution::types::StreamResult;
@@ -99,7 +100,7 @@ impl<T: BufferedRow> RowBuffer<T> {
                 self.rows.push(row);
                 return Ok(());
             }
-            let mut file = SpillBlockWriter::create(BLOCK_BYTES)?;
+            let mut file = SpillBlockWriter::create(&MemoryTracker::default(), BLOCK_BYTES)?;
             for kept in std::mem::take(&mut self.rows) {
                 kept.encode(file.buf());
                 file.maybe_flush()?;

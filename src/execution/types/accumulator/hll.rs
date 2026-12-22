@@ -141,7 +141,7 @@ mod tests {
             }
         }
         // Spill both halves, decode, merge, and compare register-for-register against `whole`.
-        let mut writer = SpillBlockWriter::create(4096).unwrap();
+        let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
         left.encode_spill(writer.buf());
         right.encode_spill(writer.buf());
         let seg = writer.finish().unwrap().unwrap();
@@ -163,7 +163,7 @@ mod tests {
 
     #[test]
     fn hll_decode_rejects_corrupt_register() {
-        let mut writer = SpillBlockWriter::create(4096).unwrap();
+        let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
         let mut bad = [0u8; NUM_REGISTERS];
         bad[17] = MAX_RHO + 1;
         writer.buf().extend_from_slice(&bad);

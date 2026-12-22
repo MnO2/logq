@@ -37,6 +37,7 @@ pub(crate) mod parallel;
 pub(crate) mod pipeline;
 pub mod plan_trace;
 pub mod prefix_sort;
+pub(crate) mod probe;
 pub(crate) mod regex_batch_scan;
 pub(crate) mod regex_format;
 pub mod semi_join;

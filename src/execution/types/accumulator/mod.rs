@@ -817,7 +817,7 @@ mod approx_percentile_spill_tests {
             acc.accumulate(&Value::Int(i)).unwrap();
         }
         // Buffer flushed once at 10,000 (non-empty TDigest) and holds 500 buffered values.
-        let mut writer = SpillBlockWriter::create(4096).unwrap();
+        let mut writer = SpillBlockWriter::create(&crate::execution::memory::MemoryTracker::default(), 4096).unwrap();
         acc.encode_spill(writer.buf());
         let seg = writer.finish().unwrap().unwrap();
         let mut reader = SpillBlockReader::open(seg);

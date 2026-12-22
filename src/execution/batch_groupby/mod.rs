@@ -303,7 +303,9 @@ impl BatchGroupByOperator {
                             let (num_parts, flush_bytes) = spill_cfg.unwrap();
                             let sp = match spill.as_mut() {
                                 Some(sp) => sp,
-                                None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                                None => {
+                                    spill.insert(GroupSpillPartitions::new(&self.memory, num_parts, flush_bytes, 0)?)
+                                }
                             };
                             sp.flush_state(&mut state)?;
                         }
@@ -332,7 +334,9 @@ impl BatchGroupByOperator {
                             let (num_parts, flush_bytes) = spill_cfg.unwrap();
                             let sp = match spill.as_mut() {
                                 Some(sp) => sp,
-                                None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                                None => {
+                                    spill.insert(GroupSpillPartitions::new(&self.memory, num_parts, flush_bytes, 0)?)
+                                }
                             };
                             sp.flush_state(&mut state)?;
                             state.find_or_insert(hash, &key_bytes, &defs, make_exact)?
@@ -431,7 +435,7 @@ impl BatchGroupByOperator {
                     let (num_parts, flush_bytes) = spill_cfg.unwrap();
                     let sp = match spill.as_mut() {
                         Some(sp) => sp,
-                        None => spill.insert(GroupSpillPartitions::new(num_parts, flush_bytes, 0)?),
+                        None => spill.insert(GroupSpillPartitions::new(&self.memory, num_parts, flush_bytes, 0)?),
                     };
                     sp.flush_state(&mut state)?;
                 }
@@ -496,7 +500,7 @@ impl BatchStream for BatchGroupByOperator {
                     });
                 if can_spill_output {
                     let (num_parts, flush_bytes) = choose_hash_partitions(self.memory.limit());
-                    let mut sp = GroupSpillPartitions::new(num_parts, flush_bytes, 0)?;
+                    let mut sp = GroupSpillPartitions::new(&self.memory, num_parts, flush_bytes, 0)?;
                     sp.flush_state(&mut state)?;
                     let names = state.names.clone();
                     let key_columns = state.key_columns;

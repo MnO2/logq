@@ -142,8 +142,8 @@ impl BatchDistinctOperator {
     fn transition_to_spill(&mut self, current_batch: Option<(&ColumnBatch, u32, usize)>) -> StreamResult<()> {
         let tracker = self.memory.tracker();
         let (num_parts, flush_bytes) = choose_hash_partitions(tracker.available().or_else(|| tracker.limit()));
-        let mut key_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
-        let mut row_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut key_writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
+        let mut row_writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
 
         for (key_bytes, ()) in self.seen.drain() {
             let p = (partition_hash(&key_bytes, 0) as usize) % num_parts;
@@ -178,7 +178,7 @@ impl BatchDistinctOperator {
         let key_segs = key_writer.finish()?;
         let row_segs = row_writer.finish()?;
 
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let mut runs = SpilledRuns::create(&tracker, SpillHook::from_env())?;
         for (key_seg, row_seg) in key_segs.into_iter().zip(row_segs) {
             if let Some(row_seg) = row_seg {
                 dedup_spilled_partition(key_seg, row_seg, 0, 0, &mut runs, &tracker)?;
@@ -284,7 +284,7 @@ fn dedup_spilled_partition(
         row_seg,
         seed,
         depth,
-        tracker.limit(),
+        tracker,
         |reader, s, writer, key_tracker| {
             while !reader.is_exhausted() {
                 let key = reader.bytes().map_err(spill_io_error)?;

@@ -10,6 +10,7 @@ use crate::execution::pipeline::operators::{
 };
 use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange, Refused, Turn, Worker, wait};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::probe::{Lane, Wait};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
 use crate::simd::selection::SelectionVector;
@@ -100,7 +101,10 @@ impl MorselStreamingStream {
         } else {
             (workers.saturating_mul(2)).max(4)
         };
-        let exchange = Arc::new(StreamingExchange::new(MorselWindow::new(total_morsels, window)));
+        let exchange = Arc::new(StreamingExchange::new(
+            MorselWindow::new(total_morsels, window),
+            memory.probe(),
+        ));
         let pending = (workers > 0 && total_morsels > 0).then_some(PendingStreaming {
             source,
             ops,
@@ -220,6 +224,7 @@ impl MorselStreamingStream {
         context: &WorkerContext,
     ) -> StreamResult<()> {
         let compact_divisor = if context.memory.limit().is_some() { 4 } else { 16 };
+        let _lane = context.memory.probe().enter(Lane::Morsel(morsel));
         let leaf = claimed.open(morsel, exchange.cancelled())?;
         let mut stream = wrap_chain_for_morsel(leaf, &context.ops, morsel);
         while !exchange.is_cancelled() {
@@ -237,7 +242,7 @@ impl MorselStreamingStream {
                     break;
                 }
             }
-            if !Self::push_batch(exchange, morsel, batch, reservation, context.max_batches_per_morsel) {
+            if !Self::push_batch(exchange, morsel, batch, reservation, context) {
                 break;
             }
         }
@@ -273,7 +278,10 @@ impl MorselStreamingStream {
                 match reservation.add(bytes) {
                     Err(StreamError::MemoryBudgetExceeded) => match turn.when_refused(budget) {
                         Refused::Wait => {}
-                        Refused::PassUncharged => return Ok(true),
+                        Refused::PassUncharged => {
+                            memory.probe().passed_uncharged();
+                            return Ok(true);
+                        }
                         Refused::Fail => return Err(StreamError::MemoryBudgetExceeded),
                     },
                     reserved => return reserved.map(|()| true),
@@ -288,18 +296,19 @@ impl MorselStreamingStream {
         morsel: usize,
         batch: ColumnBatch,
         reservation: MemoryReservation,
-        max_batches: usize,
+        context: &WorkerContext,
     ) -> bool {
         let mut slots = exchange.lock();
         loop {
             let Some(slot) = slots.wanted(morsel) else {
                 return false;
             };
-            if slot.batches.len() < max_batches {
+            if slot.batches.len() < context.max_batches_per_morsel {
                 exchange.update(slots, morsel, |slot| slot.batches.push_back((batch, reservation)));
                 return true;
             }
             let place = slot.push_waiter.get_or_insert_default().clone();
+            let _waits = context.memory.probe().wait(Wait::Queue);
             slots = wait(&place, slots);
         }
     }
@@ -452,6 +461,7 @@ mod tests {
     use crate::execution::field_analysis::JsonProjection;
     use crate::execution::pipeline::source::{FileInput, MorselSplit, PipelineSource};
     use crate::execution::pipeline::test_support::{PATIENCE, within_patience};
+    use crate::execution::probe::QueryProbe;
     use crate::execution::spill::MIN_HASH_SPILL_BUDGET;
     use std::io::Write;
 
@@ -621,7 +631,10 @@ mod tests {
             let feed = MorselFeed::Chunks(ChunkFeed::of_chunks(format, chunks.collect()));
             // Three morsels may be ahead of the consumer.
             let window = 3;
-            let exchange = Arc::new(StreamingExchange::new(MorselWindow::new(usize::MAX, window)));
+            let exchange = Arc::new(StreamingExchange::new(
+                MorselWindow::new(usize::MAX, window),
+                &QueryProbe::default(),
+            ));
             let (claimed, admitted) = mpsc::channel();
             let workers: Vec<_> = (0..CHUNKS)
                 .map(|_| {

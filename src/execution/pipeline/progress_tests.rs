@@ -70,7 +70,10 @@ fn waits_end_with_a_failure_the_end_of_input_and_cancellation() {
         let ends: End = |exchange| exchange.end_input(1);
         let cancels: End = |exchange| drop(exchange.cancel());
         for end in [fails, ends, cancels] {
-            let exchange = Arc::new(OrderedExchange::<u8>::new(MorselWindow::new(usize::MAX, 1)));
+            let exchange = Arc::new(OrderedExchange::<u8>::new(
+                MorselWindow::new(usize::MAX, 1),
+                &QueryProbe::default(),
+            ));
             assert_eq!(exchange.claim(), Some(0));
             let claims: Vec<_> = (0..3)
                 .map(|_| {
@@ -97,7 +100,12 @@ fn waits_end_with_a_failure_the_end_of_input_and_cancellation() {
 #[test]
 fn whoever_starts_the_workers_claims_first_morsels_without_waiting() {
     within_patience(|| {
-        let exchange = |total, width| Arc::new(OrderedExchange::<u8>::new(MorselWindow::new(total, width)));
+        let exchange = |total, width| {
+            Arc::new(OrderedExchange::<u8>::new(
+                MorselWindow::new(total, width),
+                &QueryProbe::default(),
+            ))
+        };
         // One for each worker, where the input and the window have as many.
         assert_eq!(exchange(8, 4).claim_first(4), 0..4);
         assert_eq!(exchange(3, 4).claim_first(4), 0..3);
@@ -130,7 +138,10 @@ fn whoever_starts_the_workers_claims_first_morsels_without_waiting() {
 #[test]
 fn a_consumer_does_not_wait_for_workers_that_are_gone() {
     within_patience(|| {
-        let exchange = Arc::new(OrderedExchange::<Option<u8>>::new(MorselWindow::new(4, 2)));
+        let exchange = Arc::new(OrderedExchange::<Option<u8>>::new(
+            MorselWindow::new(4, 2),
+            &QueryProbe::default(),
+        ));
         let guards = [exchange.enter(), exchange.enter()];
         let consumer = {
             let exchange = exchange.clone();

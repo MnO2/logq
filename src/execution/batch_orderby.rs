@@ -290,11 +290,17 @@ impl BatchOrderByOperator {
         let order = Arc::new(order);
         let names = self.schema.names.clone();
         let (shared_store, shared_order) = (store.clone(), order.clone());
-        let spawned = OrderedParallel::spawn(self.threads, batches, window, move |batch| {
-            let start = batch * BATCH_SIZE;
-            let end = (start + BATCH_SIZE).min(shared_order.len());
-            shared_store.gather_shared(&shared_order[start..end], &names)
-        });
+        let spawned = OrderedParallel::spawn(
+            self.memory.tracker_ref().probe(),
+            self.threads,
+            batches,
+            window,
+            move |batch| {
+                let start = batch * BATCH_SIZE;
+                let end = (start + BATCH_SIZE).min(shared_order.len());
+                shared_store.gather_shared(&shared_order[start..end], &names)
+            },
+        );
         match spawned {
             Ok(batches) => Ok(SortedRows::Parallel {
                 batches,
@@ -317,7 +323,7 @@ impl BatchOrderByOperator {
         let order = store.sorted_order(self.threads);
         let runs = match runs {
             Some(runs) => runs,
-            None => runs.insert(SpilledRuns::create(hook)?),
+            None => runs.insert(SpilledRuns::create(&self.memory.tracker(), hook)?),
         };
         let mut writer = runs.begin_run()?;
         for &position in &order {
@@ -462,7 +468,7 @@ impl BatchOrderByOperator {
             if !held.is_empty() {
                 let runs_ref = match runs {
                     Some(r) => r,
-                    None => runs.insert(SpilledRuns::create(hook)?),
+                    None => runs.insert(SpilledRuns::create(memory.tracker_ref(), hook)?),
                 };
                 let mut writer = runs_ref.begin_run()?;
                 for row in held {

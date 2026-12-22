@@ -17,6 +17,7 @@ use crate::execution::pipeline::operators::{
 };
 use crate::execution::pipeline::progress::{MorselWindow, OrderedExchange};
 use crate::execution::pipeline::source::{MorselSplit, PipelineSource};
+use crate::execution::probe::Lane;
 use crate::execution::spill::{MIN_HASH_SPILL_BUDGET, SpillSegment, choose_hash_partitions, spill_row_threshold};
 use crate::execution::types::{Aggregate, AggregateDef, NamedAggregate, StreamError, StreamResult};
 use crate::functions::FunctionRegistry;
@@ -45,6 +46,7 @@ struct AggregateContext {
 
 impl AggregateContext {
     fn aggregate(&self, exchange: &AggregateExchange, morsel: usize, claimed: ClaimedMorsel) -> WorkerMorselResult {
+        let _lane = self.memory.probe().enter(Lane::Morsel(morsel));
         let leaf = claimed.open(morsel, exchange.cancelled()).map_err(|e| (None, e))?;
         let stream = wrap_chain_for_morsel(leaf, &self.ops, morsel);
         let op = BatchGroupByOperator::new(
@@ -377,7 +379,15 @@ impl MorselAggregateStream {
          -> StreamResult<()> {
             match consumed {
                 GroupConsumeResult::Spilled(spilled_parts) => {
-                    flush_in_memory_into_collector(spill_cfg, states, merged, tail, None, spilled_collector)?;
+                    flush_in_memory_into_collector(
+                        &self.memory,
+                        spill_cfg,
+                        states,
+                        merged,
+                        tail,
+                        None,
+                        spilled_collector,
+                    )?;
                     let (part_lists, seq_base) = spilled_collector.as_mut().unwrap();
                     let base = *seq_base;
                     *seq_base = seq_base.saturating_add(spilled_parts.seq_count);
@@ -393,6 +403,7 @@ impl MorselAggregateStream {
                 GroupConsumeResult::InMemory(state) => {
                     if spilled_collector.is_some() {
                         flush_in_memory_into_collector(
+                            &self.memory,
                             spill_cfg,
                             states,
                             merged,
@@ -406,6 +417,7 @@ impl MorselAggregateStream {
                             && budget.is_some_and(|b| in_mem_bytes.saturating_add(state.reservation_bytes()) > b / 2);
                         if over_half {
                             flush_in_memory_into_collector(
+                                &self.memory,
                                 spill_cfg,
                                 states,
                                 merged,
@@ -423,6 +435,7 @@ impl MorselAggregateStream {
                             });
                         if over_half {
                             flush_in_memory_into_collector(
+                                &self.memory,
                                 spill_cfg,
                                 states,
                                 merged,
@@ -548,7 +561,10 @@ impl MorselAggregateStream {
         } else {
             workers.max(1)
         };
-        let exchange = Arc::new(AggregateExchange::new(MorselWindow::new(total_morsels, window)));
+        let exchange = Arc::new(AggregateExchange::new(
+            MorselWindow::new(total_morsels, window),
+            self.memory.probe(),
+        ));
 
         let soft_flush_bytes = if can_spill {
             budget.map(|b| (b / workers.saturating_mul(2).max(1)).max(16 * 1024))
@@ -603,6 +619,7 @@ impl MorselAggregateStream {
                         let mut merged = None;
                         let mut tail = HighCardinalityTail::new(false, false);
                         flush_in_memory_into_collector(
+                            &self.memory,
                             spill_cfg,
                             &mut empty_states,
                             &mut merged,
@@ -624,6 +641,7 @@ impl MorselAggregateStream {
                         let mut merged = None;
                         let mut tail = HighCardinalityTail::new(false, false);
                         flush_in_memory_into_collector(
+                            &self.memory,
                             spill_cfg,
                             &mut states,
                             &mut merged,
@@ -665,7 +683,15 @@ impl MorselAggregateStream {
             let mut merged = None;
             let mut tail = HighCardinalityTail::new(false, false);
             let mut collector = None;
-            flush_in_memory_into_collector(spill_cfg, &mut states, &mut merged, &mut tail, None, &mut collector)?;
+            flush_in_memory_into_collector(
+                &self.memory,
+                spill_cfg,
+                &mut states,
+                &mut merged,
+                &mut tail,
+                None,
+                &mut collector,
+            )?;
             let (part_lists, _) = collector.unwrap();
             self.open_spilled_stream(part_lists, workers)?;
             return Ok(Vec::new());
@@ -696,6 +722,7 @@ enum AggDrainOutcome {
 }
 
 fn flush_in_memory_into_collector(
+    memory: &MemoryTracker,
     spill_cfg: Option<(usize, usize)>,
     states: &mut Vec<PartialAggregateState>,
     merged: &mut Option<PartialAggregateState>,
@@ -705,7 +732,7 @@ fn flush_in_memory_into_collector(
 ) -> StreamResult<()> {
     let (num_parts, flush_bytes) = spill_cfg.expect("spill_cfg present when spilling");
     let (part_lists, seq_base) = collector.get_or_insert_with(|| (vec![Vec::new(); num_parts], 0u64));
-    let mut sp = GroupSpillPartitions::new(num_parts, flush_bytes, 0)?;
+    let mut sp = GroupSpillPartitions::new(memory, num_parts, flush_bytes, 0)?;
     for mut st in states.drain(..) {
         if st.len() > 0 {
             sp.flush_state(&mut st)?;

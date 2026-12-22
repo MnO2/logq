@@ -474,7 +474,7 @@ impl RowSetFilter {
     ) -> StreamResult<RowSetFilterState> {
         let num_parts = segments.len();
         let (_, flush_bytes) = choose_hash_partitions(tracker.available().or_else(|| tracker.limit()));
-        let mut left_writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut left_writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
         let mut key_buf = Vec::new();
         let mut seq: u64 = 0;
         let mut pending_error: Option<StreamError> = None;
@@ -515,7 +515,7 @@ impl RowSetFilter {
         drop(left_probe);
 
         let left_segs = left_writer.finish()?;
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let mut runs = SpilledRuns::create(&tracker, SpillHook::from_env())?;
         for (right_seg, left_seg) in segments.into_iter().zip(left_segs) {
             if let Some(left_seg) = left_seg {
                 eval_spilled_setop_partition::<Record>(right_seg, left_seg, mode, 0, 0, &mut runs, &tracker)?;
@@ -631,7 +631,7 @@ impl RowSetFilter {
                 continue;
             }
             let mut delta: HashMap<Vec<u8>, usize> = entries.into_iter().collect();
-            let mut writer = SpillBlockWriter::create(flush_bytes)?;
+            let mut writer = SpillBlockWriter::create(tracker, flush_bytes)?;
             let mut write_entry = |k: &[u8], count: usize| -> StreamResult<()> {
                 let buf = writer.buf();
                 put_bytes(buf, k);
@@ -1145,7 +1145,7 @@ impl DistinctStream {
     fn transition_to_spill(&mut self, overflow_record: Record) -> StreamResult<()> {
         let tracker = self.reservation.tracker();
         let (num_parts, flush_bytes) = choose_hash_partitions(tracker.available().or_else(|| tracker.limit()));
-        let mut writer = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+        let mut writer = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
 
         // Write keys already emitted to downstream first (tag 0) so every later duplicate
         // of a pre-spill row is suppressed during partition deduplication without re-emitting.
@@ -1188,7 +1188,7 @@ impl DistinctStream {
         }
         self.source.close();
 
-        let mut runs = SpilledRuns::create(SpillHook::from_env())?;
+        let mut runs = SpilledRuns::create(&tracker, SpillHook::from_env())?;
         for seg in writer.finish()?.into_iter().flatten() {
             dedup_row_distinct_partition(seg, 0, 0, &mut runs, &tracker)?;
         }
@@ -1258,7 +1258,7 @@ fn dedup_row_distinct_partition(
         return Ok(());
     }
     let (sub_segs, try_seed, try_depth) =
-        repartition_single_segment(seg, seed, depth, tracker.limit(), |reader, s, writer, key_tracker| {
+        repartition_single_segment(seg, seed, depth, tracker, |reader, s, writer, key_tracker| {
             while !reader.is_exhausted() {
                 let tag = reader.byte().map_err(spill_io_error)?;
                 match tag {

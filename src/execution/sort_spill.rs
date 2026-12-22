@@ -14,6 +14,7 @@
 use crate::common::types::Value;
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_record};
 use crate::execution::prefix_sort::{PrefixSortEncoder, compare_records};
+use crate::execution::probe::Place;
 use crate::execution::spill::{SpillBlockReader, SpillFile, SpillSegment, put_bytes};
 pub(crate) use crate::execution::spill::{encode_value, put_len, put_string};
 use crate::execution::stream::{Record, RecordStream};
@@ -250,14 +251,17 @@ impl SpillHook {
 /// The active spill file (lazily opened on first [`Self::begin_run`]) and the LZ4-compressed
 /// sorted runs written so far, in input order.
 pub(crate) struct SpilledRuns {
+    /// Of the query whose files these are.
+    tracker: MemoryTracker,
     file: Option<SpillFile>,
     runs: Vec<SpillSegment>,
     fan_in_limit: Option<usize>,
 }
 
 impl SpilledRuns {
-    pub(crate) fn create(hook: SpillHook) -> StreamResult<Self> {
+    pub(crate) fn create(memory: &MemoryTracker, hook: SpillHook) -> StreamResult<Self> {
         Ok(Self {
+            tracker: memory.clone(),
             file: None,
             runs: Vec::new(),
             fan_in_limit: hook.fan_in,
@@ -293,8 +297,9 @@ impl SpilledRuns {
     pub(crate) fn begin_run_with_flush(&mut self, flush_bytes: usize) -> StreamResult<RunWriter<'_>> {
         let file = match self.file.as_mut() {
             Some(file) => file,
-            None => self.file.insert(SpillFile::create()?),
+            None => self.file.insert(SpillFile::create(&self.tracker)?),
         };
+        file.begin(Place::Run(self.runs.len()));
         let start = file.len();
         Ok(RunWriter {
             start,
@@ -323,15 +328,17 @@ impl SpilledRuns {
         // Every run read at once has a buffer, and a pass also fills one for the merged run.
         memory.add((fan_in + 1).saturating_mul(buffer_bytes))?;
 
+        tracker.probe().merge(self.runs.len(), fan_in);
         // More runs than one merge may read: merge consecutive groups into longer runs, keeping
         // group order, until one merge can read them all (`kWayMerge_passes`).
         while self.runs.len() > fan_in {
             let old_runs = std::mem::take(&mut self.runs);
-            let mut next_file = SpillFile::create()?;
+            let mut next_file = SpillFile::create(tracker)?;
             let mut next_runs = Vec::with_capacity(old_runs.len().div_ceil(fan_in));
             let mut raw_buf = Vec::new();
             let mut comp_buf = Vec::new();
             for group in old_runs.chunks(fan_in) {
+                next_file.begin(Place::Run(next_runs.len()));
                 if let [seg] = group {
                     next_runs.push(next_file.copy_segment(seg).map_err(io_error)?);
                     continue;
@@ -355,6 +362,7 @@ impl SpilledRuns {
             }
             self.file = Some(next_file);
             self.runs = next_runs;
+            tracker.probe().merge(self.runs.len(), fan_in);
             // `old_runs` drops here, releasing the previous pass's temp file back to the OS.
         }
         memory.resize(self.runs.len().saturating_mul(buffer_bytes))?;
@@ -570,7 +578,7 @@ pub(crate) fn sort_records(
         }
         let runs = match runs {
             Some(runs) => runs,
-            None => runs.insert(SpilledRuns::create(hook)?),
+            None => runs.insert(SpilledRuns::create(memory, hook)?),
         };
         let mut writer = runs.begin_run()?;
         for record in encoder.sort(records, keys, orderings) {
@@ -704,7 +712,7 @@ pub(crate) fn top_n_records(
     let held = top_n.finish();
 
     let hook = SpillHook::from_env();
-    let mut runs = SpilledRuns::create(hook)?;
+    let mut runs = SpilledRuns::create(memory, hook)?;
     if !held.is_empty() {
         let mut writer = runs.begin_run()?;
         for record in held {
@@ -917,7 +925,7 @@ mod tests {
     #[test]
     fn every_value_survives_a_compressed_run_unchanged() {
         let values = sample_values();
-        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
+        let mut runs = SpilledRuns::create(&MemoryTracker::default(), SpillHook::default()).unwrap();
         write_run(&mut runs, &[values.clone(), vec![], values.clone()]);
         let mut reader = RunReader::open(runs.runs[0].clone());
         for expected in [&values[..], &[], &values[..]] {
@@ -937,7 +945,7 @@ mod tests {
         fields.insert("a".to_string(), Value::Missing);
         fields.insert("雪".to_string(), Value::String("x".into()));
         let record = Record::new_with_variables(fields);
-        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
+        let mut runs = SpilledRuns::create(&MemoryTracker::default(), SpillHook::default()).unwrap();
         let mut writer = runs.begin_run().unwrap();
         record.encode(writer.row());
         writer.end_row().unwrap();
@@ -996,7 +1004,8 @@ mod tests {
             expected.sort_by(by_first_column);
 
             for fan_in in [None, Some(2), Some(3)] {
-                let mut runs = SpilledRuns::create(SpillHook { run_rows: None, fan_in }).unwrap();
+                let mut runs =
+                    SpilledRuns::create(&MemoryTracker::default(), SpillHook { run_rows: None, fan_in }).unwrap();
                 for chunk in &chunks {
                     let mut sorted = chunk.clone();
                     sorted.sort_by(by_first_column);
@@ -1030,7 +1039,7 @@ mod tests {
         };
 
         let tracker = MemoryTracker::new(Some(8 * MIN_BUFFER_BYTES));
-        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
+        let mut runs = SpilledRuns::create(&MemoryTracker::default(), SpillHook::default()).unwrap();
         fill(&mut runs);
         let merge = runs
             .into_merge::<Vec<Value>>(&tracker, Box::new(by_first_column))
@@ -1043,7 +1052,7 @@ mod tests {
         assert_eq!(tracker.used(), 0, "the buffers are released with the merge");
 
         let tracker = MemoryTracker::new(Some(MIN_BUFFER_BYTES));
-        let mut runs = SpilledRuns::create(SpillHook::default()).unwrap();
+        let mut runs = SpilledRuns::create(&MemoryTracker::default(), SpillHook::default()).unwrap();
         fill(&mut runs);
         assert!(matches!(
             runs.into_merge::<Vec<Value>>(&tracker, Box::new(by_first_column)),
@@ -1054,10 +1063,13 @@ mod tests {
 
     #[test]
     fn multi_pass_merge_reclaims_previous_pass_spill_file() {
-        let mut runs = SpilledRuns::create(SpillHook {
-            run_rows: None,
-            fan_in: Some(2),
-        })
+        let mut runs = SpilledRuns::create(
+            &MemoryTracker::default(),
+            SpillHook {
+                run_rows: None,
+                fan_in: Some(2),
+            },
+        )
         .unwrap();
         for i in 0..5 {
             write_run(&mut runs, &[vec![Value::Int(5 - i)]]);
@@ -1078,7 +1090,7 @@ mod tests {
 
     #[test]
     fn damaged_runs_are_reported_not_trusted() {
-        let mut file = SpillFile::create().unwrap();
+        let mut file = SpillFile::create(&MemoryTracker::default()).unwrap();
         let mut scratch = Vec::new();
         let s0 = file.len();
         file.append_frame(&[1, 200], &mut scratch).unwrap();

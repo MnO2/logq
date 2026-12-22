@@ -354,9 +354,9 @@ impl HashJoinTable {
                                    reservation: &mut MemoryReservation|
          -> StreamResult<(SpilledRightJoinTable, CapturedPlan)> {
             let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
-            let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+            let mut writers = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
             let mut absent_writer = if retain_absent_keys {
-                Some(SpillBlockWriter::create(flush_bytes)?)
+                Some(SpillBlockWriter::create(&tracker, flush_bytes)?)
             } else {
                 None
             };
@@ -526,9 +526,9 @@ impl HashJoinTable {
             Ok(idx) => idx,
             Err(StreamError::MemoryBudgetExceeded) if total_rows > 1 => {
                 let (num_parts, flush_bytes) = choose_hash_partitions(tracker.limit());
-                let mut writers = PartitionedSpillWriter::create(num_parts, flush_bytes)?;
+                let mut writers = PartitionedSpillWriter::create(&tracker, num_parts, flush_bytes)?;
                 let mut absent_writer = if retain_absent_keys {
-                    Some(SpillBlockWriter::create(flush_bytes)?)
+                    Some(SpillBlockWriter::create(&tracker, flush_bytes)?)
                 } else {
                     None
                 };
