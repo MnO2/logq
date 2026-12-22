@@ -9891,16 +9891,19 @@ fn audit_group3_planner_parser_case_regressions() {
     );
 
     // 4.4: Chained CTEs beyond the cap and deeply nested `IN ((SELECT ...), 1)` do not stack-overflow or hang.
+    // 900 are past the cap (768), and fit into the 32,767 characters of a command line on Windows.
     let mut cte_sql = String::from("with c0 as (select id from b)");
-    for i in 1..=2000 {
+    for i in 1..=900 {
         cte_sql.push_str(&format!(", c{i} as (select id from c{})", i - 1));
     }
-    cte_sql.push_str(" select id from c2000");
+    cte_sql.push_str(" select id from c900");
     let cte_out = Command::new(env!("CARGO_BIN_EXE_logq"))
         .args(["query", "--table", &b_spec, &cte_sql])
         .output()
         .unwrap();
-    assert!(!cte_out.status.success(), "expected 2000 chained CTEs to be rejected");
+    let cte_err = String::from_utf8_lossy(&cte_out.stderr);
+    assert_eq!(cte_out.status.code(), Some(1), "900 chained CTEs: {cte_err}");
+    assert!(cte_err.contains("expression chain length exceeded"), "{cte_err}");
 
     let mut nested_in = "select id from b where id = 1".to_string();
     for _ in 0..15 {
