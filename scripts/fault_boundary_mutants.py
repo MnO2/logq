@@ -158,8 +158,8 @@ MUTANTS: Dict[str, Mutant] = {
         (
             (
                 FILES,
-                "            self.file\n                .write_all_at(self.len + 8, payload, Part::Payload, self.place)?;\n",
-                "            let done = self.file.write_all_at(self.len + 8, payload, Part::Payload, self.place);\n"
+                "            self.file.write_all_at(payload_at, payload, Part::Payload, self.place)?;\n",
+                "            let done = self.file.write_all_at(payload_at, payload, Part::Payload, self.place);\n"
                 '            if done.is_err() && crate::mutant("failed_file_stays_open") {\n'
                 "                std::mem::forget(Arc::clone(&self.file));\n            }\n            done?;\n",
             ),

@@ -177,6 +177,65 @@ fn events_of_a_set_operation_can_fail() {
     events_can_fail(QUERIES[4]);
 }
 
+/// Queries whose decoders take zeros for values: text of no length, no groups, no matches.
+const TAKES_ZEROS: [&str; 11] = [
+    "select id, s from a order by s, id",
+    "select id, s from a order by s, id limit 20",
+    "select s, count(*) as n from a group by s",
+    "select id > 11 as k, count(distinct s) as n, sum(id) as t from a group by id > 11",
+    "select distinct * from a",
+    "select * from a except select * from b",
+    "select a.id as x, b.s as y from a left join b on a.s = b.s",
+    "select a.id as x, b.s as y from a full join b on a.s = b.s",
+    "select count(distinct s) as n from a",
+    "select percentile_disc(0.5) within group (order by s asc) as m from a",
+    "select s, approx_count_distinct(id) as n from a group by s",
+];
+
+/// Each read of a query finds zeros, as where a write was lost.
+fn holes_are_reported(queries: &[&str]) {
+    let directory = tempfile::tempdir().unwrap();
+    write_tables(directory.path());
+    let hole = json!({"name": "hole", "fault": {"kind": "read", "action": "hole", "at": "each"}});
+    for sql in queries {
+        let steps = json!([{"name": "clean"}, hole]);
+        let reports = reports(&case(directory.path(), sql, 1, BUDGET, steps));
+        assert_eq!(reports[0]["error"], Value::Null, "{sql}");
+        // One for each read, and one after the last.
+        let reads = reports[0]["read"].as_u64().unwrap() as usize;
+        assert!(reads > 0 && reports.len() == reads + 2, "{sql}: {reads} reads");
+        for report in &reports[1..=reads] {
+            assert_nothing_is_left(report);
+            let error = report["error"].as_str().unwrap_or("no error");
+            assert!(
+                error.contains("corrupt spill data"),
+                "{sql}: {error}: {}",
+                report["fault"]
+            );
+            // A set operation hands on the rows that it had found, and then the error.
+            let rows = report["rows"].as_u64().unwrap();
+            assert!(rows >= report["hits"][0]["rows"].as_u64().unwrap(), "{report}");
+            let before = lines(reports[0]["stdout"].as_str().unwrap(), rows);
+            assert_eq!(report["stdout"], before, "{sql}: {}", report["fault"]);
+        }
+    }
+}
+
+#[test]
+fn a_hole_in_the_file_of_a_sort_or_a_grouping_is_no_value() {
+    holes_are_reported(&TAKES_ZEROS[..4]);
+}
+
+#[test]
+fn a_hole_in_the_file_of_a_set_operation_or_a_join_is_no_value() {
+    holes_are_reported(&TAKES_ZEROS[4..8]);
+}
+
+#[test]
+fn a_hole_in_the_file_of_an_aggregate_is_no_value() {
+    holes_are_reported(&TAKES_ZEROS[8..]);
+}
+
 #[test]
 fn a_reader_that_goes_away_leaves_nothing_behind() {
     let directory = tempfile::tempdir().unwrap();

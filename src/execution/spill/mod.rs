@@ -5,9 +5,14 @@
 //! (`tempfile::tempfile()`). Each pass or partition holds its own `Arc<File>` so dropping a
 //! finished pass or consumed partition reclaims temporary disk space immediately.
 //!
-//! Block wire format (8-byte header followed by `stored_len` payload bytes):
+//! Block wire format (12-byte header followed by `stored_len` payload bytes):
 //! - `raw_len: u32` (little-endian uncompressed byte length)
 //! - `stored_word: u32` (bit 31 = `1` if LZ4-compressed, `0` if stored raw; bits 0..30 = payload length)
+//! - `checksum: u32` (CRC-32 of the two lengths and the payload)
+//!
+//! The checksum is what tells a damaged block from another valid one. The decoders behind it check
+//! lengths and tags, and they cannot do more: zeros, which is what a lost write leaves, are a row
+//! without columns, an empty text or a group that nobody saw.
 
 mod codec;
 mod io;
@@ -30,6 +35,8 @@ use std::io as std_io;
 /// Flag set in bit 31 of `stored_word` when the payload is LZ4-compressed.
 const FLAG_COMPRESSED: u32 = 1 << 31;
 const STORED_LEN_MASK: u32 = !FLAG_COMPRESSED;
+/// Two lengths and a checksum, each of 4 bytes.
+const FRAME_HEADER_BYTES: usize = 12;
 /// Hard ceiling on a single decompressed frame so a corrupt spill file cannot OOM.
 const MAX_FRAME_BYTES: usize = 8 * 1024 * 1024;
 /// Smallest read/frame buffer a k-way merge run may receive (shared with `sort_spill.rs`).
@@ -251,6 +258,36 @@ mod tests {
         assert!(lz4_decompress(&[0x50, b'a', b'b'], 5, &mut out).is_err());
         // Length mismatch
         assert!(lz4_decompress(&[0x20, b'a', b'b'], 3, &mut out).is_err());
+    }
+
+    /// What was not written is never decoded: a changed bit would often be a valid other value.
+    #[test]
+    fn each_changed_bit_of_a_frame_is_reported() {
+        let tracker = crate::execution::memory::MemoryTracker::default();
+        let stored_raw: Vec<u8> = (0..40u8).map(|byte| byte.wrapping_mul(167)).collect();
+        let compressed = vec![7u8; 400];
+        for raw in [stored_raw, compressed] {
+            let mut file = SpillFile::create(&tracker).unwrap();
+            let start = file.len();
+            file.append_frame(&raw, &mut Vec::new()).unwrap();
+            let segment = file.finish_segment(start).unwrap();
+            let read = || {
+                let mut out = vec![0; raw.len()];
+                SpillBlockReader::open(segment.clone()).fill(&mut out).map(|()| out)
+            };
+            assert_eq!(read().unwrap(), raw);
+
+            let mut frame = vec![0; segment.total_bytes() as usize];
+            file.file().read_for_test(0, &mut frame);
+            for bit in 0..frame.len() * 8 {
+                let changed = [frame[bit / 8] ^ (1 << (bit % 8))];
+                file.file().write_for_test((bit / 8) as u64, &changed);
+                let error = read().expect_err("the frame is not the one that was written");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "bit {bit}: {error}");
+                file.file().write_for_test((bit / 8) as u64, &frame[bit / 8..=bit / 8]);
+            }
+            assert_eq!(read().unwrap(), raw);
+        }
     }
 
     #[test]

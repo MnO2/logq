@@ -1,6 +1,6 @@
 //! Framed LZ4 block compression and positional temporary-file I/O for external spill.
 
-use super::{FLAG_COMPRESSED, MAX_FRAME_BYTES, STORED_LEN_MASK, corrupt, spill_io_error};
+use super::{FLAG_COMPRESSED, FRAME_HEADER_BYTES, MAX_FRAME_BYTES, STORED_LEN_MASK, corrupt, spill_io_error};
 use crate::execution::memory::MemoryTracker;
 use crate::execution::probe::{FileProbe, Part, Place};
 use crate::execution::types::StreamResult;
@@ -163,6 +163,14 @@ pub(crate) fn lz4_compress(src: &[u8], out: &mut Vec<u8>) {
         push_ext_len(out, lit_len - 15);
     }
     out.extend_from_slice(&src[anchor..len]);
+}
+
+/// The CRC-32 of a frame as it is stored: its two lengths and its payload.
+fn frame_checksum(lengths: &[u8], payload: &[u8]) -> u32 {
+    let mut crc = flate2::Crc::new();
+    crc.update(lengths);
+    crc.update(payload);
+    crc.sum()
 }
 
 /// Decompress an LZ4 block of known uncompressed size `expected_len` into `out` (cleared first).
@@ -369,6 +377,16 @@ impl TempFile {
     fn write_all_at(&self, offset: u64, buf: &[u8], part: Part, place: Place) -> io::Result<()> {
         self.probe.write(&self.file, offset, buf, part, place)
     }
+
+    #[cfg(test)]
+    pub(super) fn read_for_test(&self, offset: u64, buf: &mut [u8]) {
+        read_exact_at_offset(&self.file, offset, buf).unwrap();
+    }
+
+    #[cfg(test)]
+    pub(super) fn write_for_test(&self, offset: u64, bytes: &[u8]) {
+        write_all_at_offset(&self.file, offset, bytes).unwrap();
+    }
 }
 
 /// One contiguous byte range `(offset, bytes)` of compressed frames inside a shared spill file.
@@ -466,14 +484,16 @@ impl SpillFile {
             } else {
                 (raw_len, chunk)
             };
-            let mut header = [0u8; 8];
+            let mut header = [0u8; FRAME_HEADER_BYTES];
             header[..4].copy_from_slice(&raw_len.to_le_bytes());
             header[4..8].copy_from_slice(&stored_word.to_le_bytes());
+            let checksum = frame_checksum(&header[..8], payload);
+            header[8..].copy_from_slice(&checksum.to_le_bytes());
 
             self.file.write_all_at(self.len, &header, Part::Header, self.place)?;
-            self.file
-                .write_all_at(self.len + 8, payload, Part::Payload, self.place)?;
-            self.len += 8 + payload.len() as u64;
+            let payload_at = self.len + FRAME_HEADER_BYTES as u64;
+            self.file.write_all_at(payload_at, payload, Part::Payload, self.place)?;
+            self.len = payload_at + payload.len() as u64;
         }
         Ok(SpillExtent {
             offset: start,
@@ -694,33 +714,38 @@ impl SpillBlockReader {
             self.position = ext.offset;
             self.end = ext.offset + ext.bytes;
         }
-        if self.end - self.position < 8 {
+        let Some(room) = (self.end - self.position).checked_sub(FRAME_HEADER_BYTES as u64) else {
             return Err(corrupt("truncated frame header"));
-        }
-        let mut header = [0u8; 8];
+        };
+        let mut header = [0u8; FRAME_HEADER_BYTES];
         self.file.read_exact_at(self.position, &mut header, Part::Header)?;
         let raw_len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
         let stored_word = u32::from_le_bytes(header[4..8].try_into().unwrap());
+        let checksum = u32::from_le_bytes(header[8..].try_into().unwrap());
         let is_compressed = (stored_word & FLAG_COMPRESSED) != 0;
         let stored_len = (stored_word & STORED_LEN_MASK) as usize;
-        if raw_len == 0 || raw_len > MAX_FRAME_BYTES || stored_len as u64 > (self.end - self.position - 8) {
+        if raw_len == 0 || raw_len > MAX_FRAME_BYTES || stored_len as u64 > room {
             return Err(corrupt("frame size out of bounds"));
         }
-
-        if is_compressed {
-            self.compressed.resize(stored_len, 0);
-            self.file
-                .read_exact_at(self.position + 8, &mut self.compressed, Part::Payload)?;
-            lz4_decompress(&self.compressed, raw_len, &mut self.buffer)?;
-        } else {
-            if stored_len != raw_len {
-                return Err(corrupt("raw frame length mismatch"));
-            }
-            self.buffer.resize(raw_len, 0);
-            self.file
-                .read_exact_at(self.position + 8, &mut self.buffer, Part::Payload)?;
+        if !is_compressed && stored_len != raw_len {
+            return Err(corrupt("raw frame length mismatch"));
         }
-        let frame_bytes = 8 + stored_len as u64;
+
+        let payload = if is_compressed {
+            &mut self.compressed
+        } else {
+            &mut self.buffer
+        };
+        payload.resize(stored_len, 0);
+        self.file
+            .read_exact_at(self.position + FRAME_HEADER_BYTES as u64, payload, Part::Payload)?;
+        if frame_checksum(&header[..8], payload) != checksum {
+            return Err(corrupt("checksum"));
+        }
+        if is_compressed {
+            lz4_decompress(&self.compressed, raw_len, &mut self.buffer)?;
+        }
+        let frame_bytes = (FRAME_HEADER_BYTES + stored_len) as u64;
         self.position += frame_bytes;
         self.remaining_bytes -= frame_bytes;
         self.at = 0;

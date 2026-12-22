@@ -121,6 +121,7 @@ fn a_transfer_that_cannot_go_on_is_an_error_and_ends_the_work() {
         (Kind::Read, Action::Fail, "injected read failure"),
         (Kind::Read, Action::Zero, "failed to fill whole buffer"),
         (Kind::Read, Action::Truncate, "failed to fill whole buffer"),
+        (Kind::Read, Action::Hole, "corrupt spill data"),
     ];
     for (kind, action, expected) in faults {
         for nth in 1..=count(&clean, kind) {
@@ -130,11 +131,16 @@ fn a_transfer_that_cannot_go_on_is_an_error_and_ends_the_work() {
                 Action::Fail => format!("temporary spill file: {expected} {nth}"),
                 _ => format!("temporary spill file: {expected}"),
             };
-            assert_eq!(error, expected);
+            // The call that looks into a hole works. Whoever reads the bytes finds out.
+            let is_silent = action == Action::Hole;
+            assert!(
+                error == expected || is_silent && error.starts_with(&expected),
+                "{error}"
+            );
             let events = recorder.events();
             let last = events.last().unwrap();
             assert_eq!((last.kind, last.nth, last.injected), (kind, nth, Some(action)));
-            assert!(matches!(&last.end, End::Failed(_)));
+            assert_eq!(matches!(&last.end, End::Failed(_)), !is_silent);
             // Only the first call was made to fail, and none came after it.
             match action {
                 Action::Fail if kind == Kind::Create => {}

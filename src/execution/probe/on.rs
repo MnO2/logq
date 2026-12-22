@@ -40,6 +40,9 @@ pub(crate) enum Action {
     Zero,
     /// The file ends in the middle of this read, and is that short from then on.
     Truncate,
+    /// The file has a hole where this read looks, as after a write that was lost: the call works, and
+    /// the bytes are zeros.
+    Hole,
     /// The budget has no room, once.
     Refuse,
 }
@@ -564,7 +567,11 @@ impl FileProbe {
             end = Some(middle);
         }
         self.transfer(file, index, injected, end, |file| {
-            read_exact_at_offset(file, offset, buffer)
+            read_exact_at_offset(file, offset, buffer)?;
+            if injected == Some(Action::Hole) {
+                buffer.fill(0);
+            }
+            Ok(())
         })
     }
 
@@ -644,8 +651,8 @@ impl SystemCalls<'_> {
             Some(Action::Interrupt) => Err(Err(io::ErrorKind::Interrupted.into())),
             Some(Action::Short) => Ok(there.div_ceil(2)),
             Some(Action::Zero) => Err(Ok(0)),
-            Some(Action::Truncate) | None if there == 0 && bytes > 0 => Err(Ok(0)),
-            Some(Action::Truncate) | None => Ok(there),
+            Some(Action::Truncate | Action::Hole) | None if there == 0 && bytes > 0 => Err(Ok(0)),
+            Some(Action::Truncate | Action::Hole) | None => Ok(there),
         }
     }
 }

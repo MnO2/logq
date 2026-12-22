@@ -685,7 +685,11 @@ a bounded number of batches ahead of the consumer (`ordered_parallel.rs`).
 
 Under `--max-memory` (at least `MIN_HASH_SPILL_BUDGET = 128 KiB`), all five stateful batch
 operators spill to LZ4-compressed anonymous temporary files (`src/execution/spill/`,
-per-pass / per-partition `Arc<File>` disk reclamation and `TypedColumnBuilder` spill drains):
+per-pass / per-partition `Arc<File>` disk reclamation and `TypedColumnBuilder` spill drains).
+Every block of such a file has a CRC-32 of its two lengths and its stored bytes (`spill/io.rs`), which
+is checked before the block is decompressed. The decoders behind it check lengths and tags only, and
+zeros pass for a row without columns, an empty text or an empty group. A block that is whole but stands
+in the wrong place is not noticed.
 
 - **External `ORDER BY` & Top-N (`sort_spill.rs`, `columnar_top_n.rs`)**: when retained rows (or
   a bounded `ColumnTopN` / `BoundedTopN` heap) no longer fit — or would leave too little budget
