@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased
+## 0.6.1 - 2026-12-22
 
 ### Bug Fixes
 
