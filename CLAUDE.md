@@ -32,8 +32,9 @@ Core CI surface:
 - `cargo clippy --all-targets -- -D warnings` (and `--all-features`)
 - `cargo test --all-features`
 - `python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'` (when benchmark scripts change)
-- `python3 scripts/architecture_harness.py` (90 architecture contracts, about 40 s; `--suite binding|progress|alignment|optimizer|positions`, `--repeat 5` for thread schedules)
+- `python3 scripts/architecture_harness.py` (109 architecture contracts, about 40 s; `--suite binding|progress|alignment|optimizer|positions|faults`, `--repeat 5` for thread schedules)
 - `./scripts/verify.sh` (`lake build` + `cargo test --all-features` with `LOGQ_REQUIRE_LEAN_MODEL=1`)
+- `python3 scripts/fault_boundary_fuzz.py --runner target/debug/examples/fault_probe --seed 42 --cases 100` (when spilling, reservations or parallel scans change; the runner is built by `cargo test --all-features`)
 - `python3 scripts/duckdb_diff_fuzz.py --queries 1500 --seed 42` (DuckDB SQL oracle + 5-pipeline differential fuzzing, when `duckdb` CLI is installed)
 
 Feature-gated probes and Criterion benchmarks require `--features bench-internals`.
@@ -48,6 +49,7 @@ When changing semantics covered by `lean/` (see `docs/verification.md`), update 
 - What an item in flight does without room in the budget is `Turn::when_refused` (`pipeline/progress.rs`). At most one batch and one chunk that a scan hands on are outside the budget, and one batch for each top-N worker, which reads its own.
 - Every wait of a parallel scan is in the table at the top of `progress.rs`, with the event that ends it. No wait has a timeout, and none is for a pipe's writer. Extend the model in `progress_tests.rs` with a new wait.
 - The consumer of a parallel scan never waits for the window, which only it moves: waiting claims are methods of `progress::Worker`, and the thread that starts workers has `claim_first` only.
+- Every temporary file and every charge of a query goes through its `MemoryTracker` (`SpillFile::create(&memory)`), which carries the probe that tests watch and let fail (`src/execution/probe/`). A default build has no switch for faults; never add a global, a thread-local or an environment variable for one.
 - A new architecture-level regression test belongs in a suite of `scripts/architecture_harness.py`.
 
 ## Execution Invariants

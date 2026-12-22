@@ -857,6 +857,177 @@ CI runs 100 cases with two masks and 13 with all eight on Linux after `cargo tes
 which has built both programs. That is 834 runs, in 3 s on an idle machine and 10 s on a busy one. One thread, JSONL and small inputs only:
 parallel scans, spilling, the other rewrites and `RIGHT`/`FULL JOIN` are not covered here.
 
+### Faults on both sides of a boundary (`scripts/fault_boundary_fuzz.py`)
+
+An operator that spills has two ways to an answer, and more ways to end without one: a disk that is
+full, a file that is cut, memory that is not there, a reader that goes away.
+[`scripts/fault_boundary_fuzz.py`](../scripts/fault_boundary_fuzz.py) runs a query on both sides of the
+number at which its strategy changes, makes one event of it fail, and looks at the process afterwards,
+while it is still there.
+
+```bash
+cargo build --locked --all-features --example fault_probe
+runner=target/debug/examples/fault_probe
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --seed 42 --cases 100 --out target/fault42 --shrink
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --seed 137 --cases 100 --out target/fault137
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --every-event --out target/fault-each   # each event of small cases
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --seed 42 --index 17
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --replay target/fault42/first.json      # after a failure
+python3 -m unittest discover -s scripts -p 'test_fault_boundary_fuzz.py'                          # the tool itself
+python3 scripts/fault_boundary_mutants.py --runner "$runner"                                      # does it find defects?
+```
+
+**Runner.** [`examples/fault_probe.rs`](../examples/fault_probe.rs) (feature `bench-internals`) reads one
+case and runs its query several times in one process, through the program's own parser, planner,
+pipelines and writer: undisturbed, with an event that fails, with a fault behind the last event,
+undisturbed again, and with a reader that goes away. It only reports. The events come from a probe that
+the query's memory tracker carries ([architecture](architecture.md#memory-budget)); a default build has
+none of it. A position (`first`, `middle`, `last`) is looked up among the events of the undisturbed run.
+Workers are never in the same order twice, so in a parallel scan the event is that of a morsel or a
+chunk. The report has the event that did fail, with its file, partition, offset or function: that a
+fault was set up counts for nothing.
+
+**Boundaries.** A case has one number that is one below, at and one above, and nothing else changes. The
+undisturbed run has to show that the strategy changed there; if not, the case fails as `boundary_lost`.
+
+| Boundary | Number | What has to be seen |
+| --- | --- | --- |
+| `rows` | a test hook (`LOGQ_SPILL_*_ROWS`, `LOGQ_SORT_RUN_ROWS`) against the rows, groups or keys | files on one side, none on the other, and none for empty tables |
+| `fan_in` | `LOGQ_SORT_FAN_IN` against the runs of a sort | one more pass and a second file with one fewer |
+| `hash_spill` | 128 KiB (`MIN_HASH_SPILL_BUDGET`), for data that do not fit | the budget's error with 131,071 bytes, files with 131,072 |
+| `reservation` | the most that the query charges, which is measured first | a charge that would reach that peak is refused with one byte less |
+| `chunked` | 2 MiB (`MIN_CHUNKED_STREAM_BUDGET`), gzip input | `ChunkedStream` in the plan, or no parallel scan |
+| `workers` | n times the budget of a worker | n workers, or n - 1 (and no parallel scan for one) |
+
+**Faults.** A file cannot be made. A write fails, is short, is interrupted or moves nothing. A read
+fails, finds the file cut, is short, is interrupted or moves nothing. A charge is refused. No disk is
+filled and no memory is used up for this. What has to follow is decided for each of them:
+
+- A file or a transfer that fails: the error of that event, after exactly the rows that were out by
+  then. A join that reads its partitions back may still return the rows before the one that failed.
+- A short or an interrupted transfer: a second call, and the same rows and the same work as before.
+- A refused charge depends on the function that asked and on what its reservation holds
+  (`after_refusal` in [`fault_boundary_model.py`](../scripts/fault_boundary_model.py)): the table goes to
+  a file, the partition is divided, the charge is asked for again or the one item that is due goes on
+  without, or the query ends with the error of the budget. The events after the refusal have to show
+  which it was. An error where the query could go on fails the case like an answer where it could not,
+  and so does a function that nobody has declared.
+- A fault behind the last event: no hit, and nothing differs.
+
+**What is left.** After every run the tracker is at 0 and nobody else holds it, no more was given back
+than was charged, every file is closed and every worker has ended, no thread waits, and the process has
+as many descriptors as before. The probe itself does not keep the tracker alive. At the end of the
+process the system has to list as many threads as at the start.
+
+**Results** (2026-12-22, Apple M4 Pro, logq 0.6.0 with this change). No case failed and every query left
+nothing behind. A pair stands for an event that failed / a fault behind the last event, which must not
+be hit:
+
+| Run | Cases | Queries | create | write | read | reserve |
+| --- | --- | --- | --- | --- | --- | --- |
+| `--seed 42 --cases 100` | 100 | 1,796 | 50 / 66 | 51 / 66 | 52 / 69 | 90 / 99 |
+| `--seed 137 --cases 100` | 100 | 1,794 | 50 / 66 | 51 / 66 | 53 / 69 | 87 / 99 |
+| `--every-event` | 18 | 3,773 | 50 / 54 | 920 / 216 | 1,070 / 270 | 455 / 54 |
+
+The other faults that were set up had no event on their side of the boundary, such as a write where
+nothing spills (57, 55 and 0); they are counted apart and are neither. Of the 90 refused charges of seed
+42, 47 ended the query, 36 were asked for again, 6 went to a file, and one was an error at a later row.
+The sweep has 262 that went to a file, 159 that ended the query and 34 that divided a partition.
+
+What the undisturbed runs of seed 42 did, below | at the number (above it was like at it, except for
+`rows` of a sort, whose hook counts the row that reaches it):
+
+| Case | Number | Below | At |
+| --- | --- | --- | --- |
+| sort, `fan_in` | fan-in 6, 6 runs | 2 files: 6 runs, 5 at a time, then 2 | 1 file, one merge of 6 |
+| sort, `reservation` | 12,288 bytes | budget error, no merge | peak 12,288, merges of 3 and 2 runs |
+| top-N, `hash_spill` | 131,072 bytes | budget error, no file | 1 file, a merge of 2 runs |
+| `GROUP BY`, `reservation` | 52,846 bytes | one charge refused, budget error | peak 52,846 |
+| `DISTINCT`, `hash_spill` | 131,072 bytes | budget error, no file | 3 files, 4 partitions merged |
+| join, `rows` | hook 13 / 14, 14 rows | 4 files | no file |
+| set operation, `workers` | 3,145,728 bytes | 2 workers | 3 workers |
+| parallel scan, `chunked` | 2,097,152 bytes | no parallel scan | `ChunkedStream` |
+
+**Does it detect bugs?** [`fault_boundary_mutants.py`](../scripts/fault_boundary_mutants.py) builds a copy
+of the source with 18 defects, one of which is active at a time. It is found if the fuzzer fails in the
+way that is declared for it, and if each case that was made smaller fails again with the defect and
+passes without it. Seed 42, 100 cases, and the sweep for `refused_group_goes_in`:
+
+| Defect | What it does | Declared failure, cases | Failed cases | Smaller ones |
+| --- | --- | --- | --- | --- |
+| `fault_never_fires` | the event that is to fail is counted, and does not fail | `missed_hit` 99 | 99 of 100 | 1 |
+| `failed_run_is_dropped` | a sort takes a run that it could not write for one that it wrote, and the rows are gone | `hidden_error` 6 | 6 of 100 | 2 |
+| `failed_read_is_the_end` | a run that cannot be read any further is taken for one that is over | `hidden_error` 2 | 2 of 100 | 1 |
+| `error_drops_rows` | a query that fails does not show the rows that came before | `wrong_prefix` 9 | 9 of 100 | 1 |
+| `one_write_is_enough` | a write is not repeated for the bytes that are left, nor after an interruption | `unexpected_error` 11 | 17 of 100 | 4 |
+| `charge_leaks` | a reservation gives back what it uses, and not what it took ahead for the next rows | `left_charge` 10 | 10 of 100 | 1 |
+| `refusal_keeps_the_charge` | a refused charge is counted all the same | `left_charge` 54 | 54 of 100 | 6 |
+| `charge_released_twice` | a reservation that takes over another leaves that one its charge, which goes back twice | `released_too_much` 2 | 2 of 100 | 1 |
+| `failed_file_stays_open` | a file that cannot be written is never closed | `left_file` 8 | 8 of 100 | 1 |
+| `workers_outlive_the_query` | nobody waits for the workers of a scan, and the last thing they do takes a while | `left_thread` 40 | 40 of 100 | 3 |
+| `due_batch_waits` | the batch that the reader waits for waits for memory, which only that reader gives back | `timeout` 4 | 4 of 100 | 1 |
+| `refused_group_goes_in` | a group for which there is no room is kept all the same | `refusal_ignored` 4 | 4 of 18 | 1 |
+| `budget_is_one_less` | a query that needs exactly its budget is refused | `boundary_lost:peak` 9 | 9 of 100 | 4 |
+| `budget_is_one_more` | a query gets one byte more than its budget | `boundary_lost:refusal` 9 | 9 of 100 | 1 |
+| `spills_above_128_kib` | a budget of exactly 128 KiB is taken for one that is too small to spill | `boundary_lost:spills` 9 | 9 of 100 | 5 |
+| `merge_reads_one_run_less` | a merge that may read as many runs as there are takes a pass more | `boundary_lost:passes` 5 | 5 of 100 | 1 |
+| `chunks_above_2_mib` | a budget of exactly 2 MiB is taken for one that is too small for chunks | `boundary_lost:source` 21 | 21 of 100 | 2 |
+| `worker_needs_a_byte_more` | a budget that is exactly enough for its workers gives one fewer | `boundary_lost:workers` 21 | 37 of 100 | 4 |
+
+All 18 were found. The build without a defect passes, as does the real one. What else goes wrong after a
+defect depends on the order of the workers, so in a parallel scan only the declared failure has to come
+back; elsewhere all of them have to. For the same reason the counts of a defect that shows in parallel
+scans, such as `due_batch_waits`, change by a few from run to run. Seed 137 finds all 18 as well.
+At first it did not find `failed_read_is_the_end`: a run has one frame unless a merge pass with little
+memory made it, and one frame is read when the run is opened. `fan_in` now has such a pass.
+
+**A counterexample.** [`tests/fixtures/fault_boundaries`](../tests/fixtures/fault_boundaries) keeps one
+of them as it was found and as it was reduced. With the defect `error_drops_rows`, a query that fails
+does not write the rows that it had already found:
+
+| | Found (seed 42, index 13) | Reduced, in 9 attempts |
+| --- | --- | --- |
+| Query | `select distinct * from a` | the same |
+| Rows, bytes of input | 21, 515 | 3, 66 |
+| Budget, row hook | 4 MiB, 17 | 256 KiB, 2 |
+| Event | write 22, payload of run 0, moves nothing | write 1, header of partition 2, moves nothing |
+| Rows before the error | 17 were out and none was written | 2 were out and none was written |
+
+Operator, boundary, kind of fault and way to fail are the same, and the fault was looked up again in the
+smaller query. Both files fail like that on the build with the defect and pass on the one without:
+
+```bash
+python3 scripts/fault_boundary_mutants.py --only error_drops_rows --build-only
+kept=tests/fixtures/fault_boundaries/error_drops_rows.min.json
+python3 scripts/fault_boundary_fuzz.py --runner target/fault-mutants/bin/error_drops_rows --replay $kept   # exit 1
+python3 scripts/fault_boundary_fuzz.py --runner "$runner" --replay $kept                                   # exit 0
+```
+
+A replay runs only the program given with `--runner`, and only cases that the model accepts: a file
+cannot name a program, a path or a variable of the environment, and its query has to be one of the list.
+
+**The black-box harness** ([`fault_boundary_harness.py`](../scripts/fault_boundary_harness.py)) stays as an
+independent check of the built program. It makes files and writes fail from outside, with a temporary
+directory that is none and with a limit on the size of files, and knows nothing of the probe:
+
+```bash
+python3 scripts/fault_boundary_harness.py target/debug/logq --seed 42 --rounds 3      # 240 checks
+python3 scripts/fault_boundary_harness.py target/debug/logq --seed 137 --rounds 10    # 660 checks
+```
+
+**Not covered.** A framer that waits for the writer of a silent pipe is left behind when its scan stops,
+with what it holds of the tracker; only the writer or the end of the process ends that wait
+(`a_silent_pipe_keeps_the_thread_that_reads_it`). Reading the input fails nowhere here, only temporary
+files do. `approx_*`, `PERCENTILE_DISC` and `FULL JOIN` have spill paths of their own that no query here
+takes. A parallel join is only refused memory: with the hook that makes it spill it is planned on one
+thread. A temporary file whose bytes are wrong, and not missing, is not among the faults either.
+
+**CI.** The two seeds and the sweep run on Linux after `cargo test --all-features`, which has built the
+runner: 7,363 queries for 75 s of CPU time on the M4 Pro, which is about 7 s, 7 s and 2 s there when
+nothing else runs, and 33 s, 24 s and 4 s beside a load of 100. The defects are not built in CI. That check takes
+some minutes for a build of the copy and 19 runs of the fuzzer, and belongs to a change of the fuzzer, of
+the probe, or of a file that a defect changes (its unit test says when a defect no longer fits).
+
 ### Metamorphic fuzzing of grouped queries (`scripts/metamorphic_fuzz.py`)
 
 All pipelines share one planner, so a name that it reads wrong is wrong in each of them and no

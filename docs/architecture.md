@@ -21,7 +21,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs` | clap commands, table specifications, thread and memory options |
-| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`), queries with single optimizer rules turned off (`optimizer_probe.rs`) |
+| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`), queries with single optimizer rules turned off (`optimizer_probe.rs`), queries with one event that fails (`fault_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
 | `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`) and the set of them that a query runs (`pushdowns.rs`), and physical conversion |
@@ -38,6 +38,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/execution/field_analysis.rs` | Required-field analysis, JSON/CSV/TSV projection, and per-alias scoped join projections |
 | `src/execution/parallel.rs` | Parallel-input eligibility, parallel framing `COUNT(*)` |
 | `src/execution/memory.rs` | Shared retained-state estimates and reservations |
+| `src/execution/probe/` | What a query does with files, memory, threads and waits, noted for tests, and the one event that a test has fail (`on.rs`); empty types in a normal build (`off.rs`) |
 | `src/execution/prefix_sort.rs` | Sort-key encoding and the row-wise bounded top-N heap (nested-path sort keys, the row pipeline) |
 | `src/execution/columnar_top_n.rs` | `ColumnTopN`: bounded top-N over column batches, typed keys compared in place, rows positioned by `(chunk, row)` |
 | `src/execution/spill/`, `columnar_sort.rs`, `sort_spill.rs`, `ordered_parallel.rs` | Zero-dependency LZ4-compressed external spill layer (`spill/{mod,io,codec,partition}.rs` with framed `SpillSegment`, per-pass disk reclamation, `TypedColumnBuilder` drains, and shared skew-safe repartitioning); columnar full sort over normalized key entries; spilled runs, their codec and k-way merge; ordered parallel production |
@@ -811,6 +812,19 @@ budget or ceiling. If that charge fails, the left-side build is dropped and the 
 built on the right input instead, so the join's own tables never exceed a budget that the
 right-side build fits. What the left table adds when every right row matches is charged
 for the life of the join and is not available to the operators above it.
+
+**Watching a query (`src/execution/probe/`).** The tracker is the one thing that every operator and
+every thread of a query has. So whatever watches a query is carried by it: each file, transfer,
+charge, wait and worker is noted with the query it belongs to, and a test names one of these events to
+fail. Two queries in one process do not see each other, and there is no global counter, variable of the
+environment or thread-local that says what fails. Spill files are therefore made with the tracker
+(`SpillFile::create(&memory)`), also where no budget is set. Transfers fail below the loops that repeat
+them, at the call to the system, so those loops are tested too. A charge says which function asks and
+what its reservation holds. A refused one leaves the total as it was, and giving memory back cannot
+fail. `cfg(any(test, feature = "bench-internals"))` chooses `on.rs`. A default build has `off.rs`, whose
+types are empty and whose calls do what the system does, and no switch, message or argument of this.
+[verification.md](verification.md#faults-on-both-sides-of-a-boundary-scriptsfault_boundary_fuzzpy) says
+how it is used.
 
 The estimate is not heap usage or an RSS cap. Scanner read windows, output
 formatting buffers, and allocation overhead sit outside it. In

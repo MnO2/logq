@@ -9,6 +9,13 @@
 
 ### Testing, Refactoring & Documentation
 
+- **A fuzzer fails one file, transfer or charge of a query on both sides of a boundary (`scripts/fault_boundary_fuzz.py`)**:
+  - 90 combinations of an operator (sort, top-N, `GROUP BY`, `DISTINCT`, join, set operation, plain parallel scan), a number at which its strategy changes (row hooks, fan-in, 128 KiB, the exact peak of the query, 2 MiB, the budget of one more worker) and a kind of event (making, writing or reading a temporary file, a charge). Each runs one below, at and one above the number, and the undisturbed run has to show that the strategy changed.
+  - After an event that fails, the rows, the error and what the operator did next are held against a contract, and the query runs once more. After every run, with the process still there, no charge, file, worker, waiter or descriptor of the query may be left.
+  - `--every-event` fails each event of 18 small queries in every way. Failing cases are saved, run again with `--replay` and made smaller with `--shrink`. `scripts/fault_boundary_mutants.py` puts 18 defects into a copy of the source, and all of them are found.
+  - No defect of the engine was found. See [verification.md](docs/verification.md#faults-on-both-sides-of-a-boundary-scriptsfault_boundary_fuzzpy).
+  - The events come from a probe that the memory tracker of a query carries (`src/execution/probe/`, feature `bench-internals`). It is empty in a default build, which has no switch for faults.
+- **`scripts/architecture_harness.py --suite faults`** runs the 19 contracts of this without the fuzzer.
 - **CI reports every test program that fails (`--no-fail-fast`)**: the tests on Windows stopped at the first one and said nothing about those after it.
 
 ## 0.6.0 - 2026-12-21
