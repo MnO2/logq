@@ -11,6 +11,7 @@
 //! - Deduplication of identical pure column projections in `Map` nodes feeding `GroupBy`.
 //! - Conjunct utilities (`extract_conjuncts`, `rebuild_conjunction`, `predicate_cost`).
 
+use super::pushdowns::{Pushdowns, Rule};
 use crate::common::unnamed_column;
 use crate::logical::types::{
     Aggregate, Expression, Formula, LogicInfixOp, LogicPrefixOp, LogicalJoinType, Named, NamedAggregate, Node, Relation,
@@ -1022,12 +1023,13 @@ pub(crate) fn push_limit_into_union_all(node: Node) -> Node {
     }
 }
 
-/// Apply all semantics-preserving logical optimizations to a query plan.
-pub(crate) fn optimize_plan(node: Node) -> Node {
+/// Apply all semantics-preserving logical optimizations to a query plan. The order matters: a
+/// condition that leaves `HAVING` can go on below a join.
+pub(crate) fn optimize_plan(node: Node, pushdowns: &Pushdowns) -> Node {
     let node = eliminate_redundant_star_maps(node, false);
-    let node = push_limit_into_union_all(node);
-    let node = push_having_below_groupby(node);
-    let node = push_filters_below_joins(node);
+    let node = pushdowns.apply(Rule::Limit, node);
+    let node = pushdowns.apply(Rule::Having, node);
+    let node = pushdowns.apply(Rule::Filters, node);
     let node = dedup_groupby_map_projections(node);
     rewrite_count_distinct(node)
 }

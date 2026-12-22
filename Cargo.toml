@@ -99,6 +99,10 @@ required-features = ["bench-internals"]
 name = "query_lifecycle_probe"
 required-features = ["bench-internals"]
 
+[[example]]
+name = "optimizer_rules"
+required-features = ["bench-internals"]
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"

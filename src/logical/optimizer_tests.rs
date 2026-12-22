@@ -400,7 +400,7 @@ fn push_having_below_groupby_composes_with_join_pushdown() {
     );
     let having = Formula::Predicate(Relation::Equal, var("k"), str_const("ok"));
 
-    let opt = optimize_plan(Node::Filter(Box::new(having), Box::new(gb)));
+    let opt = optimize_plan(Node::Filter(Box::new(having), Box::new(gb)), &Pushdowns::ALL_ON);
     match opt {
         Node::GroupBy(_, _, gb_child) => match *gb_child {
             Node::Map(_, map_src) => match *map_src {

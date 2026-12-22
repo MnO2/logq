@@ -56,9 +56,10 @@ python3 -m unittest discover -s scripts -p 'test_*.py'           # 執行器本�
 
 | 套件 | 測試數 | 防止的退化 |
 | --- | ---: | --- |
-| binding | 30 | 同名、序號、隱藏欄、錯誤作用域、巢狀查詢、volatile 運算、內部欄位外洩、調換 SELECT 順序改變意義 |
-| progress | 22 | 預算吃緊時卡住、喚醒錯誤的 worker、遺失喚醒、開啟中的 pipe、輸出前綴和首錯順序改變、重讀 stdin、查詢結束後預留未歸還 |
+| binding | 40 | 同名、序號、隱藏欄、錯誤作用域、巢狀查詢、volatile 運算、內部欄位外洩、調換 SELECT 順序改變意義 |
+| progress | 25 | 預算吃緊時卡住、喚醒錯誤的 worker、遺失喚醒、開啟中的 pipe、輸出前綴和首錯順序改變、重讀 stdin、查詢結束後預留未歸還 |
 | alignment | 12 | 位置覆蓋、私有欄位外洩、異質排序、延遲錯誤、EXCEPT 去重與 spill |
+| optimizer | 8 | 規則開關漏到別的查詢、子查詢或分支沒有沿用、全開時與正式計畫不同、誤報改寫或拒絕 |
 
 較大範圍的檢查分開執行：`scripts/verify.sh`（Lean 證明與全部測試）、`scripts/duckdb_diff_fuzz.py`（以 DuckDB 為準的隨機查詢，五條管線）。
 

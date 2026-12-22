@@ -5,4 +5,5 @@ mod binding;
 mod expr_match;
 mod optimizer;
 pub mod parser;
+pub(crate) mod pushdowns;
 pub mod types;

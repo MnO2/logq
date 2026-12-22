@@ -21,10 +21,10 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | Location | Responsibility |
 | --- | --- |
 | `src/main.rs` | clap commands, table specifications, thread and memory options |
-| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`) |
+| `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`), queries with single optimizer rules turned off (`optimizer_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`) and the set of them that a query runs (`pushdowns.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/`, `setop_schema.rs` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`), and shared generic `UniformProbe` row/batch/spill set-op schema alignment with a 2 MiB default spill cap (`setop_schema.rs`) |
@@ -201,8 +201,11 @@ the query around it can only read by name.
 item**, build its `ProjectedColumn` in `SelectList::of_scan` and `GroupedSelect::bind_select`. Both
 need no change in other clauses, in set operations or in the executor.
 
-`logical/optimizer.rs` runs five semantics-preserving logical passes (`optimize_plan`)
-after logical planning:
+`logical/optimizer.rs` runs semantics-preserving logical passes (`optimize_plan`)
+after logical planning. Passes 2 to 4 go through `Pushdowns` (`logical/pushdowns.rs`), which a query
+hands down to its subqueries and branches. Every query of the program has `Pushdowns::ALL_ON`; tests
+and `examples/optimizer_rules.rs` turn single passes off for one query and read what each of them did
+(`scripts/optimizer_error_fuzz.py`, see [`verification.md`](verification.md)).
 1. **Redundant star-projection elimination** (`eliminate_redundant_star_maps`): strips
    inner `Map([Named::Star], child)` wrappers beneath outer projections (such as
    `WITH c AS (SELECT * FROM it WHERE ...) SELECT col FROM c`) so column pruning and

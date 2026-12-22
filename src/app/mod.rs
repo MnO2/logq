@@ -9,12 +9,15 @@ use crate::common;
 use crate::execution;
 use crate::functions;
 use crate::logical;
+use crate::logical::pushdowns::Pushdowns;
 use crate::syntax;
 
 mod batch_output;
 mod diagnostics;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod lifecycle_probe;
+#[cfg(any(test, feature = "bench-internals"))]
+pub mod optimizer_probe;
 mod output;
 mod row_buffer;
 mod table_output;
@@ -126,9 +129,19 @@ fn plan_query(
     data_sources: common::types::DataSourceRegistry,
     registry: Arc<functions::FunctionRegistry>,
 ) -> AppResult<logical::types::Node> {
+    plan_query_with(query_str, query, data_sources, registry, &Pushdowns::ALL_ON)
+}
+
+fn plan_query_with(
+    query_str: &str,
+    query: syntax::ast::Query,
+    data_sources: common::types::DataSourceRegistry,
+    registry: Arc<functions::FunctionRegistry>,
+    pushdowns: &Pushdowns,
+) -> AppResult<logical::types::Node> {
     let mut table_names: Vec<String> = data_sources.keys().cloned().collect();
     table_names.sort();
-    logical::parser::parse_query_top(query, data_sources, registry.clone()).map_err(|error| {
+    logical::parser::parse_query_top(query, data_sources, registry.clone(), pushdowns).map_err(|error| {
         AppError::Planning(render_planning_error(
             query_str,
             &error,
@@ -152,7 +165,10 @@ pub fn explain_with_options(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry)?;
-    let physical_plan = node.physical();
+    print_plan(&node.physical(), threads, max_memory)
+}
+
+fn print_plan(physical_plan: &execution::types::Node, threads: usize, max_memory: Option<usize>) -> AppResult<()> {
     let variables = common::types::empty_variables();
 
     use std::io::Write;
@@ -168,7 +184,7 @@ pub fn explain_with_options(
             writeln!(stdout, "Batch fallback: {} ({})", fallback.node, fallback.reason).map_err(AppError::WriteIo)?;
         }
     }
-    for line in execution::join_build::explain_lines(&physical_plan, batch) {
+    for line in execution::join_build::explain_lines(physical_plan, batch) {
         writeln!(stdout, "{line}").map_err(AppError::WriteIo)?;
     }
     let stdin_reads = physical_plan.stdin_reads();
@@ -186,7 +202,7 @@ pub fn explain_with_options(
         writeln!(stdout, "Memory limit: {limit} bytes (retained execution state)").map_err(AppError::WriteIo)?;
     }
     writeln!(stdout, "Query Plan:").map_err(AppError::WriteIo)?;
-    for line in execution::plan_trace::render_physical_plan(&physical_plan, &variables) {
+    for line in execution::plan_trace::render_physical_plan(physical_plan, &variables) {
         writeln!(stdout, "{line}").map_err(AppError::WriteIo)?;
     }
     stdout.flush().map_err(AppError::WriteIo)?;
@@ -309,7 +325,38 @@ pub fn run_with_on_error(
 
     let registry = Arc::new(functions::register_all()?);
     let node = plan_query(query_str, q, data_sources, registry.clone())?;
-    let physical_plan = node.physical();
+    let options = RunOptions {
+        output_mode,
+        threads,
+        max_memory,
+        csv_header,
+        on_error,
+    };
+    write_result(query_str, &node.physical(), registry, options)
+}
+
+struct RunOptions {
+    output_mode: OutputMode,
+    threads: usize,
+    max_memory: Option<usize>,
+    csv_header: bool,
+    on_error: OnError,
+}
+
+/// Execute a planned query and write its result to stdout. Returns the number of skipped lines.
+fn write_result(
+    query_str: &str,
+    physical_plan: &execution::types::Node,
+    registry: Arc<functions::FunctionRegistry>,
+    options: RunOptions,
+) -> AppResult<u64> {
+    let RunOptions {
+        output_mode,
+        threads,
+        max_memory,
+        csv_header,
+        on_error,
+    } = options;
     let variables = common::types::empty_variables();
     let error_tracker = execution::datasource::ErrorTracker::new(on_error);
 
@@ -337,7 +384,7 @@ pub fn run_with_on_error(
         OutputMode::Csv => {
             // Without `--header` too: the writer keeps the rows of a result whose columns the plan
             // does not name until it has seen them all.
-            let static_cols = static_plan_columns(&physical_plan);
+            let static_cols = static_plan_columns(physical_plan);
             let stream = physical_plan
                 .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;
@@ -353,7 +400,7 @@ pub fn run_with_on_error(
             )
         }
         OutputMode::Table => {
-            let static_cols = static_plan_columns(&physical_plan);
+            let static_cols = static_plan_columns(physical_plan);
             let stream = physical_plan
                 .get_output_with_options(variables, registry, threads, max_memory, error_tracker.clone())
                 .map_err(creation_error)?;

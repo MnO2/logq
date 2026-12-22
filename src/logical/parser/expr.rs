@@ -22,6 +22,7 @@ fn empty_plan_ctx<'a>(
 ) -> PlanCtx<'a> {
     PlanCtx {
         parsing: ctx,
+        pushdowns: &crate::logical::pushdowns::Pushdowns::ALL_ON,
         names: super::binder::NameScope::Query,
         ctes,
         fixed_format: super::binder::single_source_fixed_format(&ctx.data_sources),
@@ -161,13 +162,7 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
             types::Formula::NotInSubquery(expr, Box::new(sub_node))
         }
         ast::Expression::Exists(subquery) => {
-            let sub_node = parse_query_top_with_ctes(
-                *subquery.clone(),
-                ctx.parsing.data_sources.clone(),
-                ctx.parsing.registry.clone(),
-                ctx.ctes,
-                ctx.enclosing_aliases,
-            )?;
+            let sub_node = parse_query_top_with_ctes(*subquery.clone(), ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
             types::Formula::Exists(Box::new(sub_node))
         }
         ast::Expression::Between(inner, lo, hi) => types::Formula::Between {
@@ -453,13 +448,7 @@ pub(super) fn parse_value_expression_ctx(
 }
 
 fn parse_single_column_subquery(ctx: &PlanCtx<'_>, query: ast::Query, scalar: bool) -> ParseResult<types::Node> {
-    let (node, arity) = parse_query_top_with_arity(
-        query,
-        ctx.parsing.data_sources.clone(),
-        ctx.parsing.registry.clone(),
-        ctx.ctes,
-        ctx.enclosing_aliases,
-    )?;
+    let (node, arity) = parse_query_top_with_arity(query, ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
     if let Some(columns) = arity.filter(|&columns| columns != 1) {
         return Err(if scalar {
             ParseError::ScalarSubqueryColumns(columns)

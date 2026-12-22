@@ -30,6 +30,7 @@ use self::setop::{
 
 use super::binding::{self, GroupedSelect, PrivateNames, Projection, SelectList};
 use super::expr_match::TableScope;
+use super::pushdowns::Pushdowns;
 use super::types;
 use crate::common::types as common;
 #[cfg(test)]
@@ -48,9 +49,18 @@ pub(in crate::logical::parser) struct CteBinding {
     pub(in crate::logical::parser) depth: usize,
 }
 
+/// What every block, subquery and set operation of one query is planned with.
+#[derive(Clone)]
+pub(in crate::logical::parser) struct PlanEnv<'a> {
+    data_sources: common::DataSourceRegistry,
+    registry: Arc<FunctionRegistry>,
+    pushdowns: &'a Pushdowns,
+}
+
 #[derive(Clone, Copy)]
 struct PlanCtx<'a> {
     parsing: &'a common::ParsingContext,
+    pushdowns: &'a Pushdowns,
     /// What the columns of an expression can be (see [`PlanCtx::over`]).
     names: NameScope,
     ctes: &'a HashMap<String, CteBinding>,
@@ -66,6 +76,17 @@ struct PlanCtx<'a> {
     /// Occurrence counts of each alias in this block's own `FROM` clause, so derived tables
     /// shadowing a sibling table alias still reject correlated references to that sibling.
     local_alias_counts: &'a HashMap<String, usize>,
+}
+
+impl<'a> PlanCtx<'a> {
+    /// For a subquery of the block that is planned.
+    fn env(&self) -> PlanEnv<'a> {
+        PlanEnv {
+            data_sources: self.parsing.data_sources.clone(),
+            registry: self.parsing.registry.clone(),
+            pushdowns: self.pushdowns,
+        }
+    }
 }
 
 /// Flatten a left-deep `CrossJoin` chain into its ordered leaf nodes `[t0, t1, ..., t_{n-1}]`.
@@ -180,35 +201,36 @@ pub(crate) fn parse_query_top(
     q: ast::Query,
     data_sources: common::DataSourceRegistry,
     registry: Arc<FunctionRegistry>,
+    pushdowns: &Pushdowns,
 ) -> ParseResult<types::Node> {
-    let empty_ctes = HashMap::new();
-    let empty_aliases = HashSet::new();
-    parse_query_top_with_ctes(q, data_sources, registry, &empty_ctes, &empty_aliases)
+    let env = PlanEnv {
+        data_sources,
+        registry,
+        pushdowns,
+    };
+    parse_query_top_with_ctes(q, env, &HashMap::new(), &HashSet::new())
 }
 
 pub(in crate::logical::parser) fn parse_query_top_finalized(
     q: ast::Query,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<(types::Node, DerivedSchema)> {
-    parse_query_top_finalized_with_arity(q, data_sources, registry, outer_ctes, outer_aliases)
-        .map(|(node, schema, _)| (node, schema))
+    parse_query_top_finalized_with_arity(q, env, outer_ctes, outer_aliases).map(|(node, schema, _)| (node, schema))
 }
 
 pub(in crate::logical::parser) fn parse_query_top_finalized_with_arity(
     q: ast::Query,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<(types::Node, DerivedSchema, Option<usize>)> {
+    let pushdowns = env.pushdowns;
     let mut slot_allocator = SlotAllocator::for_query(&q);
     let plan = parse_query_top_aligned(
         q,
-        data_sources,
-        registry,
+        env,
         outer_ctes,
         outer_aliases,
         SetOpContext::NONE,
@@ -222,36 +244,32 @@ pub(in crate::logical::parser) fn parse_query_top_finalized_with_arity(
         .single_column_violation()
         .or_else(|| plan.layout.positional_arity());
     let (node, derived_schema) = setop::finalize_slots(plan);
-    let optimized = super::optimizer::optimize_plan(node);
+    let optimized = super::optimizer::optimize_plan(node, pushdowns);
     let arity = positional_arity.or_else(|| post_select::output_arity(&optimized));
     Ok((optimized, derived_schema, arity))
 }
 
 pub(in crate::logical::parser) fn parse_query_top_with_arity(
     q: ast::Query,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<(types::Node, Option<usize>)> {
-    parse_query_top_finalized_with_arity(q, data_sources, registry, outer_ctes, outer_aliases)
-        .map(|(node, _, arity)| (node, arity))
+    parse_query_top_finalized_with_arity(q, env, outer_ctes, outer_aliases).map(|(node, _, arity)| (node, arity))
 }
 
 pub(in crate::logical::parser) fn parse_query_top_with_ctes(
     q: ast::Query,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
 ) -> ParseResult<types::Node> {
-    parse_query_top_finalized(q, data_sources, registry, outer_ctes, outer_aliases).map(|(node, _)| node)
+    parse_query_top_finalized(q, env, outer_ctes, outer_aliases).map(|(node, _)| node)
 }
 
 fn parse_query_top_aligned(
     q: ast::Query,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
     setop_ctx: SetOpContext,
@@ -265,13 +283,8 @@ fn parse_query_top_aligned(
                 if !local_names.insert(cte.name.clone()) {
                     return Err(ParseError::DuplicateCte(cte.name));
                 }
-                let (cte_node, derived_schema) = parse_query_top_finalized(
-                    *cte.query,
-                    data_sources.clone(),
-                    registry.clone(),
-                    &scoped_ctes,
-                    outer_aliases,
-                )?;
+                let (cte_node, derived_schema) =
+                    parse_query_top_finalized(*cte.query, env.clone(), &scoped_ctes, outer_aliases)?;
                 let depth = cte_node.depth_capped(MAX_PLAN_DEPTH + 1);
                 if depth > MAX_PLAN_DEPTH || cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
                     return Err(ParseError::PlanSizeLimitExceeded);
@@ -285,15 +298,8 @@ fn parse_query_top_aligned(
                     },
                 );
             }
-            let body_plan = parse_query_top_aligned(
-                *body,
-                data_sources,
-                registry,
-                &scoped_ctes,
-                outer_aliases,
-                setop_ctx,
-                slot_allocator,
-            )?;
+            let body_plan =
+                parse_query_top_aligned(*body, env, &scoped_ctes, outer_aliases, setop_ctx, slot_allocator)?;
             if body_plan.node.depth_capped(MAX_PLAN_DEPTH + 1) > MAX_PLAN_DEPTH
                 || body_plan.node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES
             {
@@ -301,20 +307,13 @@ fn parse_query_top_aligned(
             }
             Ok(body_plan)
         }
-        ast::Query::Select(stmt) => parse_query_with_ctes_aligned(
-            *stmt,
-            data_sources,
-            registry,
-            outer_ctes,
-            outer_aliases,
-            setop_ctx,
-            slot_allocator,
-        ),
+        ast::Query::Select(stmt) => {
+            parse_query_with_ctes_aligned(*stmt, env, outer_ctes, outer_aliases, setop_ctx, slot_allocator)
+        }
         ast::Query::SetOp { op, all, left, right } => {
             let left_plan = parse_query_top_aligned(
                 *left,
-                data_sources.clone(),
-                registry.clone(),
+                env.clone(),
                 outer_ctes,
                 outer_aliases,
                 SetOpContext::PRESERVE,
@@ -322,8 +321,7 @@ fn parse_query_top_aligned(
             )?;
             let right_plan = parse_query_top_aligned(
                 *right,
-                data_sources,
-                registry,
+                env,
                 outer_ctes,
                 outer_aliases,
                 SetOpContext::PRESERVE,
@@ -337,10 +335,10 @@ fn parse_query_top_aligned(
             limit,
             offset,
         } => {
+            let pushdowns = env.pushdowns;
             let mut inner_plan = parse_query_top_aligned(
                 *query,
-                data_sources.clone(),
-                registry.clone(),
+                env.clone(),
                 outer_ctes,
                 outer_aliases,
                 setop_ctx,
@@ -368,12 +366,13 @@ fn parse_query_top_aligned(
             let list = inner_plan.layout.select_list();
             let scope = QueryScope::for_ordered(&list, outer_aliases);
             let parsing_context = common::ParsingContext {
-                data_sources,
-                registry,
+                data_sources: env.data_sources,
+                registry: env.registry,
                 query_aliases: scope.query_aliases,
             };
             let plan_ctx = PlanCtx {
                 parsing: &parsing_context,
+                pushdowns,
                 names: NameScope::Query,
                 ctes: outer_ctes,
                 fixed_format: None,
@@ -401,7 +400,7 @@ fn parse_query_top_aligned(
                 &mut names,
             )?;
             Ok(AlignedPlan {
-                node: super::optimizer::optimize_plan(root),
+                node: super::optimizer::optimize_plan(root, pushdowns),
                 layout: inner_plan.layout,
             })
         }
@@ -550,10 +549,14 @@ pub(crate) fn parse_query(
     let empty_ctes = HashMap::new();
     let empty_aliases = HashSet::new();
     let mut slot_allocator = SlotAllocator::for_select(&query);
-    parse_query_with_ctes_aligned(
-        query,
+    let env = PlanEnv {
         data_sources,
         registry,
+        pushdowns: &Pushdowns::ALL_ON,
+    };
+    parse_query_with_ctes_aligned(
+        query,
+        env,
         &empty_ctes,
         &empty_aliases,
         SetOpContext::NONE,
@@ -608,18 +611,18 @@ fn lower_select_list(
 /// the clauses are lowered in the order in which SQL evaluates them.
 fn parse_query_with_ctes_aligned(
     mut query: ast::SelectStatement,
-    data_sources: common::DataSourceRegistry,
-    registry: Arc<FunctionRegistry>,
+    env: PlanEnv<'_>,
     ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
     setop_ctx: SetOpContext,
     slot_allocator: &mut SlotAllocator,
 ) -> ParseResult<AlignedPlan> {
+    let pushdowns = env.pushdowns;
     expand_group_by_ordinals(&mut query)?;
     let table_scope = TableScope::from_query(&query);
     select_names::name_select_items(&mut query, &table_scope);
     let table_scope_mode = single_table_scope_mode(&query);
-    let fixed_format = binder::fixed_format_for_from(&query.from_clause, &data_sources, ctes).map(str::to_string);
+    let fixed_format = binder::fixed_format_for_from(&query.from_clause, &env.data_sources, ctes).map(str::to_string);
     let fixed_schema = fixed_format
         .as_deref()
         .map(crate::execution::log_schema::LogSchema::from_format);
@@ -629,10 +632,12 @@ fn parse_query_with_ctes_aligned(
     // 1. Bind every name.
     let grouped = if binding::is_grouped(&query) {
         let mut grouped =
-            match GroupedSelect::bind_select(&query, &scope.tables, fixed_schema.as_ref(), &registry, &mut names) {
+            match GroupedSelect::bind_select(&query, &scope.tables, fixed_schema.as_ref(), &env.registry, &mut names) {
                 // An expression can also miss the GROUP BY keys because it calls no such function.
                 Err(ParseError::GroupByFieldsMismatch) => {
-                    return Err(invalid_call_in_select(&query, &registry).unwrap_or(ParseError::GroupByFieldsMismatch));
+                    return Err(
+                        invalid_call_in_select(&query, &env.registry).unwrap_or(ParseError::GroupByFieldsMismatch)
+                    );
                 }
                 bound => bound?,
             };
@@ -643,17 +648,18 @@ fn parse_query_with_ctes_aligned(
         None
     };
 
-    check_env(&data_sources, ctes, &query.from_clause)?;
+    check_env(&env.data_sources, ctes, &query.from_clause)?;
     // The first table has to have a format, also if no clause depends on it.
-    primary_file_format(&query.from_clause, &data_sources, ctes)?;
+    primary_file_format(&query.from_clause, &env.data_sources, ctes)?;
 
     let parsing_context = common::ParsingContext {
-        data_sources,
-        registry,
+        data_sources: env.data_sources,
+        registry: env.registry,
         query_aliases: scope.query_aliases,
     };
     let plan_ctx = PlanCtx {
         parsing: &parsing_context,
+        pushdowns,
         names: NameScope::Query,
         ctes,
         fixed_format: fixed_format.as_deref(),
@@ -747,7 +753,7 @@ fn parse_query_with_ctes_aligned(
         _ => OutputLayout::dynamic(),
     };
     Ok(AlignedPlan {
-        node: super::optimizer::optimize_plan(root),
+        node: super::optimizer::optimize_plan(root, pushdowns),
         layout,
     })
 }

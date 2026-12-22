@@ -509,13 +509,8 @@ fn build_table_ref_node(
                     sub_outer_aliases.remove(own_alias);
                 }
             }
-            let (sub_node, derived_schema) = super::parse_query_top_finalized(
-                *sub_query,
-                ctx.parsing.data_sources.clone(),
-                ctx.parsing.registry.clone(),
-                ctx.ctes,
-                &sub_outer_aliases,
-            )?;
+            let (sub_node, derived_schema) =
+                super::parse_query_top_finalized(*sub_query, ctx.env(), ctx.ctes, &sub_outer_aliases)?;
             let node = if scope_mode != TableScopeMode::None {
                 if let Some(alias) = table_ref.as_clause {
                     types::Node::Alias(alias, true, scope_mode == TableScopeMode::Full, Box::new(sub_node))

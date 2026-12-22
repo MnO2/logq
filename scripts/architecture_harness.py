@@ -6,6 +6,7 @@ fails or takes too long. Each suite protects one decision that has a single owne
   binding    what a name in a query means (src/logical/binding/)
   progress   what a parallel scan does next and how it ends (src/execution/pipeline/progress.rs)
   alignment  which column a position of a set operation is (src/logical/parser/setop.rs)
+  optimizer  which rules move a condition or a LIMIT, for each query alone (src/logical/pushdowns.rs)
 
 All suites are deterministic except for thread scheduling, which --repeat samples. Wider checks are
 separate: scripts/verify.sh (proofs and every test) and scripts/duckdb_diff_fuzz.py (random queries).
@@ -25,6 +26,7 @@ PROGRESS = "execution::pipeline::progress::tests::"
 CHUNKED = "execution::pipeline::chunked::"
 GROUPING = "logical::binding::grouping::tests::"
 PROJECTION = "logical::binding::projection::tests::"
+RULES = "app::optimizer_probe::tests::"
 SUITES = {
     "binding": {
         "lib": [
@@ -126,6 +128,18 @@ SUITES = {
             "union_all_limit_offset_pushdown_matches_row_oracle_and_preserves_lazy_errors",
         ],
         "join_execution": ["heterogeneous_union_in_join_and_qualified_aggregation_matches_row_oracle"],
+    },
+    "optimizer": {
+        "lib": [
+            RULES + "a_mask_is_three_digits",
+            RULES + "every_rule_can_be_turned_off_alone",
+            RULES + "a_condition_of_having_goes_below_a_join_in_two_steps",
+            RULES + "subqueries_and_branches_have_the_rules_of_their_query",
+            RULES + "a_subquery_in_an_expression_has_the_rules_of_its_query",
+            RULES + "a_rule_is_refused_only_where_it_had_something_to_rewrite",
+            RULES + "all_rules_on_is_what_the_program_plans",
+            RULES + "queries_that_are_planned_side_by_side_keep_their_own_rules",
+        ],
     },
 }
 
