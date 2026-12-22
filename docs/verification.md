@@ -859,7 +859,7 @@ python3 scripts/optimizer_error_harness.py target/debug/logq --reference "$ref" 
 ```
 
 CI runs 100 cases with two masks and 13 with all eight on Linux after `cargo test --all-features`,
-which has built both programs. That is 834 runs in 7 s. One thread, JSONL and small inputs only:
+which has built both programs. That is 834 runs, in 3 s on an idle machine and 10 s on a busy one. One thread, JSONL and small inputs only:
 parallel scans, spilling, the other rewrites and `RIGHT`/`FULL JOIN` are not covered here.
 
 ### Metamorphic fuzzing of grouped queries (`scripts/metamorphic_fuzz.py`)
