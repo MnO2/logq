@@ -17,7 +17,6 @@ if the source has changed so that a defect no longer fits. Requires Python 3.9+ 
 
 import argparse
 import json
-import shutil
 import subprocess
 import sys
 import time
@@ -25,8 +24,9 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, NamedTuple, Optional, Tuple
 
-ROOT = Path(__file__).resolve().parent.parent
-COPIED = ("Cargo.toml", "Cargo.lock", ".cargo", "src", "examples", "benches")
+import fuzz_mutants
+from fuzz_mutants import ROOT, Changed
+
 OPTIMIZER, PUSHDOWNS = "src/logical/optimizer.rs", "src/logical/pushdowns.rs"
 
 
@@ -34,7 +34,7 @@ class Mutant(NamedTuple):
     what: str
     finds: str  # the class of failure that has to be among those found
     rule: Optional[str]  # the only rule to blame, or None if the fault is in none
-    changes: Tuple[Tuple[str, str, str], ...]  # file, text, text with the defect
+    changes: Tuple[fuzz_mutants.Change, ...]
     arguments: Tuple[str, ...] = ()
 
 
@@ -265,68 +265,16 @@ MUTANTS: Dict[str, Mutant] = {
 }
 
 
-class Changed(ValueError):
-    """The source does not have the text that a defect replaces."""
-
-
 def mutated(path: str, text: str) -> str:
     """The text of a file of the copy, with every defect that belongs into it."""
-    for name, mutant in MUTANTS.items():
-        for file, right, broken in mutant.changes:
-            if file == path:
-                if text.count(right) != 1:
-                    raise Changed(f"{name}: {path} has its text {text.count(right)} times")
-                text = text.replace(right, broken)
-    if path == "src/lib.rs":
-        text += (
-            "\npub(crate) fn mutant(name: &str) -> bool {\n"
-            '    std::env::var("OPTIMIZER_MUTANT").is_ok_and(|held| held == name)\n}\n'
-        )
-    return text
-
-
-def copy_source(source: Path, copy: Path) -> None:
-    """Writes only what has changed, so that cargo builds only that."""
-    wanted = set()
-    for name in COPIED:
-        for path in sorted((source / name).rglob("*")) if (source / name).is_dir() else [source / name]:
-            if not path.is_file():
-                continue
-            relative = path.relative_to(source)
-            wanted.add(relative)
-            held = path.read_bytes()
-            if relative.suffix == ".rs":
-                held = mutated(relative.as_posix(), held.decode()).encode()
-            to = copy / relative
-            if not to.is_file() or to.read_bytes() != held:
-                to.parent.mkdir(parents=True, exist_ok=True)
-                to.write_bytes(held)
-    for path in copy.rglob("*"):
-        if path.is_file() and path.relative_to(copy) not in wanted:
-            path.unlink()
+    changes = ((name, change) for name, mutant in MUTANTS.items() for change in mutant.changes)
+    return fuzz_mutants.mutated(changes, "OPTIMIZER_MUTANT", path, text)
 
 
 def build(root: Path) -> Dict[str, Path]:
     """A runner for each defect, and `none`, which has none."""
-    mark = root / "made-by-optimizer_error_mutants"
-    if root.exists() and any(root.iterdir()) and not mark.exists():
-        raise Changed(f"{root} is not a directory of this program")
-    root.mkdir(parents=True, exist_ok=True)
-    mark.touch()
-    copy_source(ROOT, root / "source")
-    command = ["cargo", "build", "--locked", "--all-features", "--example", "optimizer_rules", "--quiet"]
-    done = subprocess.run([*command, "--target-dir", str(root / "target")], cwd=root / "source")
-    if done.returncode:
-        raise Changed("the copy does not build")
-    shutil.rmtree(root / "bin", ignore_errors=True)
-    (root / "bin").mkdir()
-    runners = {}
-    for name in ("none", *MUTANTS):
-        runners[name] = root / "bin" / name
-        binary = root / "target/debug/examples/optimizer_rules"
-        runners[name].write_text(f"#!/bin/sh\nOPTIMIZER_MUTANT={name} exec '{binary}' \"$@\"\n")
-        runners[name].chmod(0o755)
-    return runners
+    tool = "optimizer_error_mutants"
+    return fuzz_mutants.build(root, tool, "OPTIMIZER_MUTANT", MUTANTS, "optimizer_rules", mutated)
 
 
 def check(name: str, runner: Path, out: Path, seed: int) -> Tuple[bool, str]:

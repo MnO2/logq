@@ -71,6 +71,22 @@ jobs:
         with:
           name: optimizer-error-failures
           path: target/optimizer-errors
+      # `cargo test` built the runner. One file, transfer or charge of a query fails on each side of the
+      # number at which its strategy changes, and nothing of the query may be left in the process.
+      - name: Fault boundary fuzz smoke
+        id: fault_boundaries
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          fuzz="python3 scripts/fault_boundary_fuzz.py --runner target/debug/examples/fault_probe --shrink"
+          $fuzz --seed 42 --cases 100 --out target/fault-boundaries/seed42
+          $fuzz --seed 137 --cases 100 --out target/fault-boundaries/seed137
+          $fuzz --every-event --out target/fault-boundaries/every-event
+      - name: Keep the failing faults
+        if: failure() && steps.fault_boundaries.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: fault-boundary-failures
+          path: target/fault-boundaries
 
   default-features:
     name: Default features (clippy + test + python)

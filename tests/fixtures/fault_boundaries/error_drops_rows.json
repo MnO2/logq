@@ -1,0 +1,1219 @@
+{
+ "format": "logq-fault-boundary-case",
+ "version": 1,
+ "logq": "0.6.0",
+ "commit": "1a49be90a89374710308d3dce28c22b8ed5bd31e",
+ "changed": true,
+ "runner_sha256": "2ad649ef254dafd3ff0d007f6138c1a7d8b2a330553974b7182cdb6f04b8bce5",
+ "case": {
+  "seed": 42,
+  "index": 13,
+  "operator": "distinct",
+  "shape": "distinct_star",
+  "sql": "select distinct * from a",
+  "boundary": "rows",
+  "threads": 1,
+  "budget": 4194304,
+  "spill_rows": 0,
+  "worker": 0,
+  "ending": [
+   "rows",
+   3
+  ],
+  "faults": [
+   {
+    "kind": "write",
+    "action": "zero",
+    "at": "last",
+    "lane": null
+   }
+  ],
+  "tables": {
+   "a": [
+    [
+     1,
+     6,
+     "s4"
+    ],
+    [
+     2,
+     6,
+     "s4"
+    ],
+    [
+     3,
+     7,
+     "s2"
+    ],
+    [
+     4,
+     2,
+     "s3"
+    ],
+    [
+     3,
+     7,
+     "s2"
+    ],
+    [
+     1,
+     6,
+     "s4"
+    ],
+    [
+     7,
+     5,
+     "s3"
+    ],
+    [
+     8,
+     6,
+     "s3"
+    ],
+    [
+     9,
+     6,
+     "s4"
+    ],
+    [
+     10,
+     2,
+     "s0"
+    ],
+    [
+     11,
+     3,
+     "s6"
+    ],
+    [
+     3,
+     7,
+     "s2"
+    ],
+    [
+     13,
+     1,
+     "s1"
+    ],
+    [
+     14,
+     1,
+     "s3"
+    ],
+    [
+     15,
+     6,
+     "s7"
+    ],
+    [
+     16,
+     6,
+     "s8"
+    ],
+    [
+     17,
+     5,
+     "s5"
+    ],
+    [
+     18,
+     7,
+     "s0"
+    ],
+    [
+     19,
+     7,
+     "s6"
+    ],
+    [
+     20,
+     2,
+     "s8"
+    ],
+    [
+     21,
+     4,
+     "s3"
+    ]
+   ],
+   "b": []
+  }
+ },
+ "expected": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+ "failures": [
+  {
+   "side": "below",
+   "step": "fault",
+   "kind": "wrong_prefix",
+   "detail": "17 rows handed out; 0 rows for 18, the first 0 are right"
+  }
+ ],
+ "hits": {
+  "write zero": 1
+ },
+ "sides": [
+  {
+   "side": "below",
+   "budget": 4194304,
+   "settings": {
+    "LOGQ_SPILL_DISTINCT_ROWS": 17
+   },
+   "exit": 0,
+   "problem": "",
+   "stderr": "",
+   "os_threads": [
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "name": "before"
+    },
+    {
+     "name": "fault 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "last"
+     }
+    },
+    {
+     "name": "control 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "beyond"
+     }
+    },
+    {
+     "name": "after 0"
+    },
+    {
+     "name": "ending",
+     "ending": {
+      "rows": 3
+     }
+    },
+    {
+     "name": "after ending"
+    }
+   ],
+   "reports": [
+    {
+     "step": "before",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 2,
+     "written": 22,
+     "read": 22,
+     "charged": 36,
+     "refused": 0,
+     "peak": 2097150,
+     "merges": [
+      {
+       "kind": "merge",
+       "nth": 1,
+       "rows": 17,
+       "runs": 1,
+       "fan_in": 2,
+       "end": "done"
+      }
+     ],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 2,
+       "ended": 2
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "fault 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 22,
+     "fault": {
+      "kind": "write",
+      "nth": 22,
+      "action": "zero"
+     },
+     "error": "error: temporary sort file: failed to write whole buffer\n  --> query:1:1\n  |\n1 | select distinct * from a\n  | ^~~~~~ query execution failed\n  = hint: check the input data and expression types",
+     "stdout": "",
+     "rows": 17,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [
+      {
+       "kind": "write",
+       "nth": 22,
+       "rows": 17,
+       "file": 2,
+       "part": "payload",
+       "place": {
+        "run": 0
+       },
+       "offset": 8,
+       "bytes": 27,
+       "calls": 1,
+       "end": {
+        "failed": "failed to write whole buffer"
+       },
+       "injected": "zero"
+      }
+     ],
+     "after": [],
+     "is_same_work": false,
+     "created": 2,
+     "written": 22,
+     "read": 10,
+     "charged": 26,
+     "refused": 0,
+     "peak": 2210,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 2,
+       "ended": 2
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     },
+     "fingerprint": {
+      "kind": "write",
+      "nth": 22,
+      "place": {
+       "run": 0
+      },
+      "part": "payload",
+      "offset": 8,
+      "bytes": 27
+     }
+    },
+    {
+     "step": "control 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 22,
+     "fault": {
+      "kind": "write",
+      "nth": 23,
+      "action": "zero"
+     },
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 2,
+     "written": 22,
+     "read": 22,
+     "charged": 36,
+     "refused": 0,
+     "peak": 2097150,
+     "merges": [
+      {
+       "kind": "merge",
+       "nth": 1,
+       "rows": 17,
+       "runs": 1,
+       "fan_in": 2,
+       "end": "done"
+      }
+     ],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 2,
+       "ended": 2
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after 0",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 2,
+     "written": 22,
+     "read": 22,
+     "charged": 36,
+     "refused": 0,
+     "peak": 2097150,
+     "merges": [
+      {
+       "kind": "merge",
+       "nth": 1,
+       "rows": 17,
+       "runs": 1,
+       "fan_in": 2,
+       "end": "done"
+      }
+     ],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 2,
+       "ended": 2
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n",
+     "rows": 3,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": false,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 3,
+     "refused": 0,
+     "peak": 390,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 2,
+     "written": 22,
+     "read": 22,
+     "charged": 36,
+     "refused": 0,
+     "peak": 2097150,
+     "merges": [
+      {
+       "kind": "merge",
+       "nth": 1,
+       "rows": 17,
+       "runs": 1,
+       "fan_in": 2,
+       "end": "done"
+      }
+     ],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 2,
+       "ended": 2
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "side": "at",
+   "budget": 4194304,
+   "settings": {
+    "LOGQ_SPILL_DISTINCT_ROWS": 18
+   },
+   "exit": 0,
+   "problem": "",
+   "stderr": "",
+   "os_threads": [
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "name": "before"
+    },
+    {
+     "name": "fault 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "last"
+     }
+    },
+    {
+     "name": "control 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "beyond"
+     }
+    },
+    {
+     "name": "after 0"
+    },
+    {
+     "name": "ending",
+     "ending": {
+      "rows": 3
+     }
+    },
+    {
+     "name": "after ending"
+    }
+   ],
+   "reports": [
+    {
+     "step": "before",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "fault 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 0
+    },
+    {
+     "step": "control 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 0,
+     "fault": {
+      "kind": "write",
+      "nth": 1,
+      "action": "zero"
+     },
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after 0",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n",
+     "rows": 3,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": false,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 3,
+     "refused": 0,
+     "peak": 390,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "side": "above",
+   "budget": 4194304,
+   "settings": {
+    "LOGQ_SPILL_DISTINCT_ROWS": 19
+   },
+   "exit": 0,
+   "problem": "",
+   "stderr": "",
+   "os_threads": [
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "name": "before"
+    },
+    {
+     "name": "fault 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "last"
+     }
+    },
+    {
+     "name": "control 0",
+     "fault": {
+      "kind": "write",
+      "action": "zero",
+      "at": "beyond"
+     }
+    },
+    {
+     "name": "after 0"
+    },
+    {
+     "name": "ending",
+     "ending": {
+      "rows": 3
+     }
+    },
+    {
+     "name": "after ending"
+    }
+   ],
+   "reports": [
+    {
+     "step": "before",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "fault 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 0
+    },
+    {
+     "step": "control 0",
+     "threads": 1,
+     "budget": 4194304,
+     "reachable": 0,
+     "fault": {
+      "kind": "write",
+      "nth": 1,
+      "action": "zero"
+     },
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after 0",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n",
+     "rows": 3,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": false,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 3,
+     "refused": 0,
+     "peak": 390,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after ending",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "{\"id\":1,\"k\":6,\"s\":\"s4\"}\n{\"id\":2,\"k\":6,\"s\":\"s4\"}\n{\"id\":3,\"k\":7,\"s\":\"s2\"}\n{\"id\":4,\"k\":2,\"s\":\"s3\"}\n{\"id\":7,\"k\":5,\"s\":\"s3\"}\n{\"id\":8,\"k\":6,\"s\":\"s3\"}\n{\"id\":9,\"k\":6,\"s\":\"s4\"}\n{\"id\":10,\"k\":2,\"s\":\"s0\"}\n{\"id\":11,\"k\":3,\"s\":\"s6\"}\n{\"id\":13,\"k\":1,\"s\":\"s1\"}\n{\"id\":14,\"k\":1,\"s\":\"s3\"}\n{\"id\":15,\"k\":6,\"s\":\"s7\"}\n{\"id\":16,\"k\":6,\"s\":\"s8\"}\n{\"id\":17,\"k\":5,\"s\":\"s5\"}\n{\"id\":18,\"k\":7,\"s\":\"s0\"}\n{\"id\":19,\"k\":7,\"s\":\"s6\"}\n{\"id\":20,\"k\":2,\"s\":\"s8\"}\n{\"id\":21,\"k\":4,\"s\":\"s3\"}\n",
+     "rows": 18,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 18,
+     "refused": 0,
+     "peak": 2340,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "side": "empty",
+   "budget": 4194304,
+   "settings": {
+    "LOGQ_SPILL_DISTINCT_ROWS": 17
+   },
+   "exit": 0,
+   "problem": "",
+   "stderr": "",
+   "os_threads": [
+    1,
+    1
+   ],
+   "steps": [
+    {
+     "name": "before"
+    },
+    {
+     "name": "after 0"
+    }
+   ],
+   "reports": [
+    {
+     "step": "before",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "",
+     "rows": 0,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 0,
+     "refused": 0,
+     "peak": 0,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    },
+    {
+     "step": "after 0",
+     "threads": 1,
+     "budget": 4194304,
+     "error": null,
+     "stdout": "",
+     "rows": 0,
+     "operators": [
+      "row DistinctStream",
+      "\u2514\u2500 row StarRecordStream",
+      "   \u2514\u2500 batch BatchProjectOperator",
+      "      \u2514\u2500 batch JsonBatchScanOperator"
+     ],
+     "hits": [],
+     "after": [],
+     "is_same_work": true,
+     "created": 0,
+     "written": 0,
+     "read": 0,
+     "charged": 0,
+     "refused": 0,
+     "peak": 0,
+     "merges": [],
+     "passed_uncharged": 0,
+     "left": {
+      "charged": 0,
+      "trackers": 0,
+      "waiting_for_memory": 0,
+      "released_too_much": 0,
+      "files": {
+       "begun": 0,
+       "ended": 0
+      },
+      "threads": {
+       "begun": 0,
+       "ended": 0
+      },
+      "waits": {},
+      "descriptors": [
+       4,
+       4
+      ]
+     }
+    }
+   ]
+  }
+ ]
+}

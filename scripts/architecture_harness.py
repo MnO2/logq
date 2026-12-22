@@ -8,6 +8,7 @@ fails or takes too long. Each suite protects one decision that has a single owne
   alignment  which column a position of a set operation is (src/logical/parser/setop.rs)
   optimizer  which rules move a condition or a LIMIT, for each query alone (src/logical/pushdowns.rs)
   positions  where the query writes the operation that failed (src/common/position.rs)
+  faults     what a query gives back when a file or the budget fails it (src/execution/probe/)
 
 All suites are deterministic except for thread scheduling, which --repeat samples. Wider checks are
 separate: scripts/verify.sh (proofs and every test) and scripts/duckdb_diff_fuzz.py (random queries).
@@ -29,6 +30,8 @@ GROUPING = "logical::binding::grouping::tests::"
 PROJECTION = "logical::binding::projection::tests::"
 RULES = "app::optimizer_probe::tests::"
 POSITION = "common::position::tests::"
+PROBE = "execution::probe::tests::"
+FAULTS = "app::fault_probe::tests::"
 SUITES = {
     "binding": {
         "lib": [
@@ -152,6 +155,29 @@ SUITES = {
             "an_error_marks_the_operation_that_failed_among_others_like_it",
             "of_two_failing_aggregates_the_earlier_row_decides",
             "a_place_is_counted_in_the_query_as_it_was_typed",
+        ],
+    },
+    "faults": {
+        "lib": [
+            PROBE + "a_clean_run_notes_each_transfer_and_gives_the_file_back",
+            PROBE + "a_short_or_an_interrupted_transfer_goes_on_where_it_stopped",
+            PROBE + "a_transfer_that_cannot_go_on_is_an_error_and_ends_the_work",
+            PROBE + "a_file_that_was_cut_stays_short_and_others_do_not",
+            PROBE + "a_fault_after_the_last_event_changes_nothing",
+            PROBE + "queries_that_run_at_the_same_time_do_not_see_each_other",
+            PROBE + "a_charge_fits_up_to_the_last_byte",
+            PROBE + "an_injected_refusal_leaves_every_charge_as_it_was",
+            PROBE + "memory_is_given_back_whatever_is_refused",
+            PROBE + "a_release_ends_the_wait_of_whoever_was_refused",
+            PROBE + "a_file_is_open_until_its_last_segment_is_gone",
+            FAULTS + "events_of_a_sort_can_fail",
+            FAULTS + "events_of_a_grouping_can_fail",
+            FAULTS + "events_of_distinct_can_fail",
+            FAULTS + "events_of_a_join_can_fail",
+            FAULTS + "events_of_a_set_operation_can_fail",
+            FAULTS + "a_reader_that_goes_away_leaves_nothing_behind",
+            FAULTS + "a_parallel_scan_goes_on_after_a_refusal",
+            FAULTS + "a_fault_in_one_query_does_not_reach_another",
         ],
     },
 }
