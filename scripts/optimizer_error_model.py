@@ -978,7 +978,7 @@ class _Draw:
         return Product(Col(table, "id"), self.rng.randint(2, 5), next(self.sites))
 
     def another_test(self, table, name) -> Cond:
-        """A second thing that can fail. Mostly with another message, so that the first error is known."""
+        """A second thing that can fail, sometimes with the same message at another place."""
         return self.test_of_product(table) if self.maybe(0.7) else self.test_of_cast(table, name)
 
     def safe(self, table, depth=1) -> Cond:

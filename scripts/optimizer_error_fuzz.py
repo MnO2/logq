@@ -17,10 +17,8 @@ below joins. 111 is what logq does; --cli target/debug/logq checks that too, byt
 these three off and nothing else: the other rewrites, the keys that the parser finds for hash joins and
 the executor are the same in every mask, so only the answer watches over them.
 
-There is one known defect of logq that the answers keep: a plan has no positions, so of two CASTs, or
-of two products, the first in the text is reported, also where the second one failed. A case that is
-wrong in this and in nothing else, and in every run alike, is counted as a known defect. The first is
-written as known.json, and --strict makes them failures.
+An error is its message and the place that it marks in the query, so of two CASTs, or of two products,
+the one that failed has to be marked.
 
 A case depends on its seed and index only. With --out, each failing case is written as case-N.json, the
 first of them also as first.json, and --shrink adds a smaller case that fails in the same way
@@ -58,8 +56,6 @@ CLI = "cli"  # stands in the place of a mask for a run of logq itself
 OFF = "000"
 ONE_BY_ONE = ("000", "100", "110", "111")  # one rule more each time, in the order in which they run
 MAX_PRINTED = 10
-FIRST_ALIKE = "position_of_the_first_alike"  # the known defect, as a kind of failure
-KNOWN = "known_defect"
 
 
 @dataclass(frozen=True)
@@ -99,12 +95,8 @@ class Outcome:
     blamed: Tuple[str, ...] = ()  # rules that change what is seen when they alone are turned over
 
     @property
-    def known(self) -> bool:
-        return self.classes == (KNOWN,)
-
-    @property
     def failed(self) -> bool:
-        return bool(self.classes) and not self.known
+        return bool(self.failures or self.classes)
 
 
 # --- Execution ---------------------------------------------------------------------------------
@@ -237,13 +229,6 @@ def judge_output(stdout: bytes, expected: bytes) -> Optional[str]:
     return "wrong_order" if Counter(map(repr, rows)) == Counter(map(repr, wanted)) else "wrong_value"
 
 
-def names_the_first_alike(error: str, sql: str, answer: Answer) -> bool:
-    """Whether the kind of error is right and its position that of the first such operation in the query."""
-    kind = answer.error.split(":")[0]
-    first = {"cast": sql.find("cast(") + 1, "overflow": sql.find(" * ") + 2, "sum": sql.find("sum(") + 1}
-    return kind in first and error == f"{kind}:{first[kind]}"
-
-
 def judge(run: Run, sql: str, answer: Answer) -> Tuple[str, ...]:
     """Everything that is wrong with one execution. Nothing if it shows the answer."""
     if run.problem:
@@ -258,8 +243,6 @@ def judge(run: Run, sql: str, answer: Answer) -> Tuple[str, ...]:
     error = error_of(run, sql)
     if bool(error) != bool(run.exit):
         found.append("exit_and_error_differ")
-    elif error != answer.error and names_the_first_alike(error, sql, answer):
-        found.append(FIRST_ALIKE)
     elif error != answer.error:
         found.append("missing_error" if not error else "wrong_error" if answer.error else "unexpected_error")
     return tuple(kind for kind in found if kind)
@@ -337,7 +320,7 @@ def evaluate(task: Task, modes: Sequence[str], masks: Sequence[str], execute: Ca
     wrong = False
     for (mode, mask), run in runs.items():
         kinds = judge(run, task.sql, task.answer)
-        wrong = wrong or (mask != CLI and bool(set(kinds) - {FIRST_ALIKE}))
+        wrong = wrong or (mask != CLI and bool(kinds))
         if mask != CLI and not set(kinds) & set(BROKEN):
             kinds += judge_rules(run, mask, task.rules[mask], runs.get((mode, OFF)))
         if kinds:
@@ -357,8 +340,6 @@ def evaluate(task: Task, modes: Sequence[str], masks: Sequence[str], execute: Ca
             plans = [(runs[mode, mask].trace or {}).get("plan") for mask in (CLI, "111")]
             if not same or plans[0] != plans[1]:
                 classes.append("cli_difference")
-    if failures and not classes:
-        classes.append(KNOWN)
     blamed = [
         rule
         for at, rule in enumerate(RULES)
@@ -535,14 +516,12 @@ def fuzz(args, execute: Runner) -> int:
     wanted = args.scenarios or (names if args.index is None else [names[args.index % len(names)]])
     output = Output(args.out, (FORMAT, SUMMARY))
     stats = {
-        name: dict(
-            cases=0, executions=0, no_error=0, expected_errors=0, redraws=0, failed=0, known=0, seconds=0.0
-        )
+        name: dict(cases=0, executions=0, no_error=0, expected_errors=0, redraws=0, failed=0, seconds=0.0)
         for name in wanted
     }
     rules = {rule: Counter() for rule in RULES}
     shapes, covered, classes, blamed = set(), Counter(), Counter(), Counter()
-    composed, failed, known, ungenerated, reduced = [], [], [], [], set()
+    composed, failed, ungenerated, reduced = [], [], [], set()
     start = time.monotonic()
     for index in indices:
         name = names[index % len(names)]
@@ -578,13 +557,7 @@ def fuzz(args, execute: Runner) -> int:
             )
         if _is_composed(case, args.masks) and not outcome.failed:
             composed.append(index)
-        if outcome.known:
-            if not known:
-                output.write("known.json", artifact(case, task, outcome, args))
-                print(f"KNOWN DEFECT {name} seed={args.seed} index={index}\n{describe(task, outcome)}")
-            known.append(index)
-            numbers["known"] += 1
-        if not (outcome.failed or (outcome.known and args.strict)):
+        if not outcome.failed:
             continue
         failed.append(index)
         numbers["failed"] += 1
@@ -612,7 +585,6 @@ def fuzz(args, execute: Runner) -> int:
         print(
             f"{name}: {numbers['cases']} cases, {numbers['executions']} executions, {numbers['no_error']} without "
             f"and {numbers['expected_errors']} with an expected error, {numbers['failed']} failed, "
-            f"{numbers['known']} with the known defect, "
             f"{numbers['seconds']:.2f}s"
         )
     cases = sum(numbers["cases"] for numbers in stats.values())
@@ -624,7 +596,7 @@ def fuzz(args, execute: Runner) -> int:
         )
     print(f"HAVING gave a join its condition in {len(composed)} cases: {composed[:10]}")
     print(
-        f"{cases} cases, {executions} executions, {len(failed)} failed cases, {len(known)} with the known defect, "
+        f"{cases} cases, {executions} executions, {len(failed)} failed cases, "
         f"{len(shapes)} structures, "
         f"{elapsed:.2f}s (seed {args.seed}, modes {','.join(args.modes)}, masks {','.join(args.masks)})"
     )
@@ -656,7 +628,6 @@ def fuzz(args, execute: Runner) -> int:
             "seconds": round(elapsed, 3),
             "structures": len(shapes),
             "failed": failed,
-            "known_defect": known,
             "failure_classes": dict(classes),
             "blamed": dict(blamed),
             "not_generated": ungenerated,
@@ -709,11 +680,8 @@ def replay(args, execute: Runner) -> int:
     outcome = evaluate(task, modes, masks, execute)
     label = " ".join(f"{name}={held[name]}" for name in ("scenario", "seed", "index") if name in held)
     print(f"{label} modes={','.join(modes)} masks={','.join(masks)}\n{describe(task, outcome)}")
-    if not outcome.classes:
+    if not outcome.failed:
         print("passes now")
-        return 0
-    if outcome.known and not args.strict:
-        print("passes now, but for the known defect")
         return 0
 
     def of(found):
@@ -761,7 +729,6 @@ def parse_arguments(argv):
     parser.add_argument(
         "--shrink-attempts", type=int, default=400, help="cases tried for each (default: 400)"
     )
-    parser.add_argument("--strict", action="store_true", help="the known defect is a failure too")
     parser.add_argument("--timeout", type=float, default=10, help="seconds for one query (default: 10)")
     parser.add_argument("--jobs", type=int, default=4, help="runs of one case at a time (default: 4)")
     args = parser.parse_args(argv)

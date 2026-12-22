@@ -227,6 +227,20 @@ MUTANTS: Dict[str, Mutant] = {
             ),
         ),
     ),
+    "marks_the_first_cast": Mutant(
+        "of two CASTs the first in the text is marked, whichever failed",
+        "common_error",
+        None,
+        (
+            (
+                "src/app/diagnostics.rs",
+                "    let offset = position.offset_in(query).unwrap_or(0);\n",
+                "    let offset = position.offset_in(query).unwrap_or(0);\n"
+                '    let offset = if crate::mutant("marks_the_first_cast") && query[offset..].starts_with("cast(") {\n'
+                '        query.find("cast(").unwrap()\n    } else {\n        offset\n    };\n',
+            ),
+        ),
+    ),
     "error_drops_rows": Mutant(
         "a query that fails does not show the rows that came before",
         "common_error",

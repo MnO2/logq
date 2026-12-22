@@ -68,8 +68,9 @@ differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 
 Parts of logq that Lean does not model have contracts of their own: which column a name means
 (`src/logical/binding/`), how a parallel scan goes on and ends
-(`src/execution/pipeline/progress.rs`), and that a query is planned with its own set of rules
-(`src/logical/pushdowns.rs`). They are tests by name, listed in four suites:
+(`src/execution/pipeline/progress.rs`), that a query is planned with its own set of rules
+(`src/logical/pushdowns.rs`), and that an error marks what failed (`src/common/position.rs`). They are
+tests by name, listed in five suites:
 
 ```bash
 python3 scripts/architecture_harness.py                      # all suites, about 40 s
@@ -806,23 +807,16 @@ the same.
 In 3 cases of each seed (5, 44 and 96), `HAVING` gives its condition to the `WHERE` below the grouping
 and the join rule takes it on from there: `filters` is `idle` under `001` and `rewrote` under `011`.
 
-**One known defect.** A plan keeps no positions, so logq finds the column of an error by looking for
-the operation in the text ([`diagnostics.rs`](../src/app/diagnostics.rs)). Of two `CAST`s it always
-marks the first, also where the second one failed:
-
-```bash
-printf '{"s":"1","u":"x"}\n' > /tmp/a.jsonl
-target/debug/logq query --table a:jsonl=/tmp/a.jsonl 'select cast(s as int) as z from a where cast(u as int) <> 0'
-# marks column 8, cast(s as int); column 41, cast(u as int), is the one that fails
-```
-
-The answers keep the right column. A case that is wrong in this alone, and in every run alike, counts
-as `known_defect` and not as failed (2 and 1 of the 100 cases above); `--strict` makes it a failure.
-Two errors with different messages are told apart, and most queries with two faults have those. But a
-rule that swapped two `CAST`s without changing a row could not be seen, neither here nor by a user.
+**The place of an error.** The fuzzer found that logq marked the first of two `CAST`s, also where the
+second one failed: a plan kept no positions, and the column was looked for in the text of the query.
+Every run was wrong alike, so only the answer showed it. Operations carry their position now
+([architecture](architecture.md#where-an-error-is-marked)), and the column of the answer has to be met
+like the rest of it. So two `CAST`s that fail with the same message are told apart, and a rule that
+swapped them would be seen. The build before the change fails 2 and 1 of the 100 cases above;
+`first_cast_marked.min.json` below is one of them, reduced to a line of input.
 
 **Does it detect bugs?** [`optimizer_error_mutants.py`](../scripts/optimizer_error_mutants.py) builds a
-copy of the source with 15 defects, one of which is active at a time. The program itself has none of
+copy of the source with 16 defects, one of which is active at a time. The program itself has none of
 them. All are found with 100 cases of seed 42, 137, 7 or 2026, and where one rule is at fault, it alone
 is blamed.
 
@@ -835,6 +829,7 @@ is blamed.
 | a rule panics; hangs; does nothing | 7 `panic`; 2 of 9 `timeout`; 25 `plan` |
 | the mask is ignored; is ignored and the trace denies it | 100; 39 `plan` |
 | `AND` starts at its right side; `LIMIT` reads on; an error drops the rows before it | 20; 14; 30, `common_error` |
+| of two `CAST`s the first is marked | 2, `common_error` |
 
 [`tests/fixtures/optimizer_errors`](../tests/fixtures/optimizer_errors) keeps a case of the first
 defect as it was found (8 lines, 263 bytes of input, 96 characters of SQL) and reduced (3 lines, 37

@@ -22,7 +22,7 @@ from unittest import mock
 import optimizer_error_fuzz as fuzz
 import optimizer_error_model as model
 import optimizer_error_mutants as mutants
-from optimizer_error_fuzz import CLI, FIRST_ALIKE, Failure, Outcome, Run, Task
+from optimizer_error_fuzz import CLI, Failure, Outcome, Run, Task
 from optimizer_error_model import (
     MASKS,
     RULES,
@@ -658,24 +658,29 @@ class Judge(unittest.TestCase):
         self.assertEqual({f.kinds for f in found.failures}, {("no_trace",)})
         self.assertTrue(found.failed)
 
-    # The known defect.
+    # Two CASTs, of which the second one fails.
 
-    def test_the_first_of_two_casts_is_reported(self):
+    def test_the_first_of_two_casts_is_marked(self):
         found = self.outcome(lambda task, mode, mask, run: failing(run, "cast:8"), cli=True)
-        self.assertEqual({f.kinds for f in found.failures}, {(FIRST_ALIKE,)})
-        self.assertEqual((found.classes, found.known, found.failed), (("known_defect",), True, False))
+        self.assertEqual({f.kinds for f in found.failures}, {("wrong_error",)})
+        self.assertEqual((found.classes, found.failed), (("common_error",), True))
 
-    def test_the_known_defect_hides_nothing(self):
-        for fault in (
-            lambda task, mode, mask, run: failing(run_with(run, stdout=b""), "cast:8"),  # rows are lost too
-            lambda task, mode, mask, run: failing(run, "cast:8") if mask == "111" else run,  # one rule only
-            lambda task, mode, mask, run: failing(run, "cast:8") if mode == "row" else run,  # one reader only
-            lambda task, mode, mask, run: failing(run, "cast:9"),  # neither of them
-            lambda task, mode, mask, run: failing(run, "overflow:8"),
-            lambda task, mode, mask, run: run_with(failing(run, "cast:8"), trace=None),
+    def test_where_the_first_of_two_casts_is_marked(self):
+        for fault, classes in (
+            (lambda task, mode, mask, run: failing(run_with(run, stdout=b""), "cast:8"), ("common_error",)),
+            (
+                lambda task, mode, mask, run: failing(run, "cast:8") if mask == "111" else run,
+                ("rule_difference",),
+            ),
+            (
+                lambda task, mode, mask, run: failing(run, "cast:8") if mode == "row" else run,
+                ("mode_difference",),
+            ),
+            (lambda task, mode, mask, run: failing(run, "cast:9"), ("common_error",)),
+            (lambda task, mode, mask, run: failing(run, "overflow:8"), ("common_error",)),
         ):
             found = self.outcome(fault)
-            self.assertEqual((found.known, found.failed), (False, True), found)
+            self.assertEqual((found.classes, found.failed), (classes, True), found)
 
 
 def run_with(run, **changes) -> Run:
@@ -787,7 +792,7 @@ class Tool(unittest.TestCase):
         self.assertEqual(code, 0, printed)
         summary = self.held("summary.json")
         self.assertEqual((summary["cases"], summary["executions"]), (100, 400))
-        self.assertEqual((summary["failed"], summary["not_covered"], summary["known_defect"]), ([], [], []))
+        self.assertEqual((summary["failed"], summary["not_covered"]), ([], []))
         self.assertGreater(len(summary["having_then_join"]), 0)
         self.assertEqual([path.name for path in self.out.iterdir()], ["summary.json"])
 
@@ -857,7 +862,7 @@ class Tool(unittest.TestCase):
         for name in ("version", "commit", "changed", "modes", "masks", "plan_differences", "classes"):
             self.assertIn(name, held)
 
-    def test_the_known_defect_is_counted_and_with_strict_it_fails(self):
+    def test_a_logq_that_always_marks_the_first_cast_fails(self):
         def fault(task, mode, mask, run):
             kind, _, at = task.answer.error.partition(":")
             first = task.sql.find("cast(") + 1
@@ -866,15 +871,12 @@ class Tool(unittest.TestCase):
             return replace(run, stderr=stderr_of(f"cast:{first}", task.sql, mode))
 
         code, printed = self.main("--out", self.out, fault=fault)
-        self.assertEqual(code, 0, printed)
-        self.assertGreater(len(self.held("summary.json")["known_defect"]), 0)
-        self.assertEqual(self.held("known.json")["classes"], ["known_defect"])
-        self.assertIn("KNOWN DEFECT", printed)
-        known = self.out / "known.json"
-        self.assertIn("but for the known defect", self.main("--replay", known, fault=fault)[1])
-        self.assertEqual(self.main("--replay", known, "--strict", fault=fault)[0], 1)
-        self.assertTrue(self.main("--replay", known, "--strict")[1].endswith("passes now\n"))
-        self.assertEqual(self.main("--strict", fault=fault)[0], 1)
+        self.assertEqual(code, 1, printed)
+        self.assertEqual(list(self.held("summary.json")["failure_classes"]), ["common_error"])
+        first = self.out / "first.json"
+        self.assertEqual(self.held("first.json")["classes"], ["common_error"])
+        self.assertIn("fails as recorded", self.main("--replay", first, fault=fault)[1])
+        self.assertTrue(self.main("--replay", first)[1].endswith("passes now\n"))
 
     def test_files_of_others_are_left_alone(self):
         self.out.mkdir()
