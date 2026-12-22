@@ -13,6 +13,7 @@
 //! - Built once per query into an immutable `Arc<SemiJoinSet>` so `BatchFilterOperator`,
 //!   `BatchExpressionOperator`, and parallel morsel workers probe it lock-free.
 
+use crate::common::position::Position;
 use crate::common::types::{Value, Variables, f64_to_exact_i64};
 use crate::execution::batch::{BatchToRowAdapter, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_value};
@@ -291,8 +292,10 @@ fn static_output_arity(node: &Node) -> Option<usize> {
     }
 }
 
-fn invalid_subquery_arity() -> CreateStreamError {
-    CreateStreamError::Stream(Box::new(StreamError::Expression(ExpressionError::InvalidArguments)))
+fn invalid_subquery_arity(position: Position) -> CreateStreamError {
+    CreateStreamError::Stream(Box::new(StreamError::Expression(
+        ExpressionError::InvalidArguments.at(position),
+    )))
 }
 
 #[inline]
@@ -329,9 +332,11 @@ fn for_each_active(selection: &crate::simd::selection::SelectionVector, len: usi
 }
 
 impl SemiJoinSet {
-    /// Materialize a single-column subquery into a shared [`SemiJoinSet`].
+    /// Materialize a single-column subquery into a shared [`SemiJoinSet`]. The query writes its
+    /// `IN` at `position`.
     pub(crate) fn build(
         subquery: &Node,
+        position: Position,
         variables: &Variables,
         registry: &Arc<FunctionRegistry>,
         threads: usize,
@@ -340,7 +345,7 @@ impl SemiJoinSet {
     ) -> CreateStreamResult<Arc<Self>> {
         if let Some(arity) = static_output_arity(subquery) {
             if arity != 1 {
-                return Err(invalid_subquery_arity());
+                return Err(invalid_subquery_arity(position));
             }
         }
 
@@ -366,7 +371,7 @@ impl SemiJoinSet {
                     // header schema, which in mixed-width `BatchUnionOperator` mirrors only the
                     // left branch) so batch and row execution agree symmetrically.
                     if batch.columns.len() != 1 {
-                        return Err(invalid_subquery_arity());
+                        return Err(invalid_subquery_arity(position));
                     }
                     let col = &batch.columns[0];
                     match col {
@@ -440,7 +445,7 @@ impl SemiJoinSet {
                 while let Some(record) = rows.next().map_err(|e| CreateStreamError::Stream(Box::new(e)))? {
                     let vars = record.to_variables();
                     if vars.len() != 1 {
-                        return Err(invalid_subquery_arity());
+                        return Err(invalid_subquery_arity(position));
                     }
                     let val = vars.values().next().cloned().unwrap_or(Value::Missing);
                     builder.insert_value(val);
@@ -501,16 +506,19 @@ impl SemiJoinSet {
     /// row, the single value of its one row otherwise. It is not correlated, so it runs with the
     /// query's variables, never an outer row's. A second row, a SELECT list of several
     /// expressions, or a `SELECT *` row with several fields is an error (SQL's cardinality
-    /// rule); only two rows are read, so later rows are not evaluated.
+    /// rule); only two rows are read, so later rows are not evaluated. The query writes it at
+    /// `position`.
     pub(crate) fn eval_scalar(
         subquery: &Node,
+        position: Position,
         variables: &Variables,
         registry: &Arc<FunctionRegistry>,
         threads: usize,
         memory: &MemoryTracker,
         error_tracker: &crate::execution::datasource::ErrorTracker,
     ) -> CreateStreamResult<Value> {
-        let fail = |error: ExpressionError| CreateStreamError::Stream(Box::new(StreamError::Expression(error)));
+        let fail =
+            |error: ExpressionError| CreateStreamError::Stream(Box::new(StreamError::Expression(error.at(position))));
         if static_output_arity(subquery).is_some_and(|arity| arity != 1) {
             return Err(fail(ExpressionError::SubqueryColumns));
         }

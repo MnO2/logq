@@ -516,7 +516,7 @@ fn single_table_scope_mode(query: &ast::SelectStatement) -> from::TableScopeMode
 /// arguments.
 fn invalid_call_in_select(query: &ast::SelectStatement, registry: &FunctionRegistry) -> Option<ParseError> {
     fn find(expression: &ast::Expression, registry: &FunctionRegistry) -> Option<ParseError> {
-        if let ast::Expression::FuncCall(name, arguments, _) = expression {
+        if let ast::Expression::FuncCall(name, arguments, _, _) = expression {
             if !is_aggregate_name(name) {
                 if let Err(error) = registry.validate(name, arguments.len()) {
                     return Some(ParseError::from(error));

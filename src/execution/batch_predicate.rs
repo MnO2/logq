@@ -307,7 +307,7 @@ fn evaluate_truth(
                 unknown: inner.unknown,
             })
         }
-        Formula::Predicate(relation, left, right) => {
+        Formula::Predicate(relation, left, right, _) => {
             if let Expression::Variable(path) = left.as_ref() {
                 if let (Some(index), Some(value)) = (
                     resolve_direct_column(&batch.names, scopes, path),
@@ -356,10 +356,10 @@ fn evaluate_truth(
             }
             evaluate_scalar_truth(formula, batch, scopes, variables, registry, active)
         }
-        Formula::Like(expr, pattern)
-        | Formula::NotLike(expr, pattern)
-        | Formula::ILike(expr, pattern)
-        | Formula::NotILike(expr, pattern) => {
+        Formula::Like(expr, pattern, _)
+        | Formula::NotLike(expr, pattern, _)
+        | Formula::ILike(expr, pattern, _)
+        | Formula::NotILike(expr, pattern, _) => {
             let is_not_like = matches!(formula, Formula::NotLike(..) | Formula::NotILike(..));
             let case_insensitive = matches!(formula, Formula::ILike(..) | Formula::NotILike(..));
             let ctx = PredicateCtx {

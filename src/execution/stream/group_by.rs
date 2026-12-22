@@ -213,13 +213,16 @@ impl GroupByStream {
                 } else {
                     0
                 };
+                let failed = |error: StreamError| def.failed(error);
                 match &def.extraction {
                     ExtractionStrategy::Expression(expr) => {
                         let val = expr.expression_value_in_env(env, &self.registry)?;
                         if is_slot_spilled {
-                            ungrouped_spill.as_mut().unwrap().push_value(i, &val)?;
+                            ungrouped_spill.as_mut().unwrap().push_value(i, &val).map_err(failed)?;
                         } else {
-                            state.accumulators[i].accumulate(&val)?;
+                            state.accumulators[i]
+                                .accumulate(&val)
+                                .map_err(|error| def.failed(error))?;
                         }
                     }
                     ExtractionStrategy::ColumnLookup(col_name) => {
@@ -229,9 +232,11 @@ impl GroupByStream {
                             .or_else(|| common::types::scoped_get_env(variables, record.bare_scopes(), scope, col_name))
                             .unwrap_or(&missing);
                         if is_slot_spilled {
-                            ungrouped_spill.as_mut().unwrap().push_value(i, val)?;
+                            ungrouped_spill.as_mut().unwrap().push_value(i, val).map_err(failed)?;
                         } else {
-                            state.accumulators[i].accumulate(val)?;
+                            state.accumulators[i]
+                                .accumulate(val)
+                                .map_err(|error| def.failed(error))?;
                         }
                     }
                     ExtractionStrategy::RecordCapture => {

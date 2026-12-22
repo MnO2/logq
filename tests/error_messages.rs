@@ -703,6 +703,99 @@ fn rejected_calls_name_the_function_and_mark_it() {
     }
 }
 
+/// The operation that fails is marked, not the first one of its kind in the query. In each query
+/// `[]` stands around the place that must be marked. `u` is text and `s` is a number in text.
+#[test]
+fn an_error_marks_the_operation_that_failed_among_others_like_it() {
+    let rows = "{\"id\":1,\"n\":5,\"s\":\"1\",\"u\":\"x\",\"big\":9223372036854775807}\n\
+                {\"id\":2,\"n\":5,\"s\":\"2\",\"u\":\"y\",\"big\":9223372036854775807}\n";
+    for sql in [
+        // CAST, in every clause.
+        "select cast(s as int) as z from it where [cast](u as int) <> 0",
+        "select cast(s as int) as z, [cast](u as int) as y from it",
+        "select [cast](u as int) as z, cast(s as int) as y from it",
+        "select id from it where cast(s as int) in (1, 2) and [cast](u as int) in (1, 2)",
+        "select id from it where id = 9 or cast(s as int) = 9 or [cast](u as int) = 9",
+        "select cast(s as int) as z from it order by [cast](u as int)",
+        "select cast(s as int) as z, count(*) as c from it group by cast(s as int), [cast](u as int)",
+        "select max(cast(s as int)) as z, max([cast](u as int)) as y from it",
+        "select id from it group by id having max(cast(id as varchar)) = '1' or [cast]('x' as int) = 1",
+        "select case when cast(s as int) = 9 then 1 else [cast](u as int) end as z from it",
+        "select cast(cast(id as varchar) as int) as z, cast([cast](u as int) as varchar) as y from it",
+        "select coalesce(cast(null as int), [cast](u as int)) as z from it",
+        "select x.id from it as x join it as y on cast(x.s as int) = [cast](y.u as int)",
+        "select x.id from it as x join it as y on x.id = y.id and cast(x.s as int) < [cast](y.u as int)",
+        "select x.id from it as x left join it as y on cast(x.s as int) + [cast](y.u as int) > 0",
+        "select z from (select id, cast(s as int) as z from it) as d where [cast](cast(d.id as varchar) || 'x' as int) = 1",
+        "with c as (select cast(s as int) as z from it) select [cast](cast(z as varchar) || 'x' as int) as y from c",
+        "select cast(s as int) as z from it union all select [cast](u as int) as z from it",
+        "select cast(s as int) as z from it where id in (select [cast](u as int) as q from it)",
+        "select (select max(cast(s as int)) as m from it) as z, (select [cast](u as int) as m from it) as y from it",
+        // Calls and operators.
+        "select abs(n) as z, [abs](u) as y from it",
+        "select ABS(n) as z from it where [Abs](u) = 1",
+        "select n + 1 as z, u [+] 1 as y from it",
+        "select n + 1 + 2 as z, n + 1 [+] u as y from it",
+        "select n * 2 as z, big [*] 2 as y from it",
+        "select n - -n as z, [-]u as y from it",
+        "select date_trunc('day', '2024-01-15T08:15:30Z') as z, [date_trunc]('day', u) as y from it",
+        // Comparisons and LIKE, beside a CAST that is right.
+        "select cast(id as varchar) as z from it where id > 0 and u [<] 5",
+        "select cast(id as varchar) as z from it where u like 'x' and id [like] 'x'",
+        "select cast(id as varchar) as z from it where u not like 'q' and id [not] like 'x'",
+        "select cast(id as varchar) as z from it where id between 1 and 2 and u [between] 1 and 2",
+        "select cast(id as varchar) as z from it where id + 0 between 1 and 2 and u || '' not [between] 1 and 2",
+        // Aggregates.
+        "select sum(n) as z, [sum](u) as y from it",
+        "select sum(n) as z, [avg](u) as y from it group by id",
+        "select sum(distinct n) as z, [sum](distinct u) as y from it",
+        "select sum(n) as z from it having [sum](u) > 0",
+        "select approx_percentile(0.5) within group (order by n) as z, \
+         [approx_percentile](0.5) within group (order by u) as y from it",
+        // Scalar subqueries.
+        "select (select 1 as o from it limit 1) as z, [(]select id from it) as y from it",
+        // The columns of a subquery behind IN.
+        "select cast(s as int) as z from it where id in (select 1 as o from it) and s [in] (select * from it)",
+        "select cast(s as int) as z from it where id in (select 1 as o from it) or s [not] in (select * from it)",
+    ] {
+        let sql = sql.replace("not [between]", "[not] between");
+        let (before, rest) = sql.split_once('[').unwrap();
+        let (at, after) = rest.split_once(']').unwrap();
+        let sql = format!("{before}{at}{after}");
+        let error = runtime_error(rows, &sql);
+        let column = before.chars().count() + 1;
+        assert!(error.contains(&format!("--> query:1:{column}\n")), "{sql}: {error}");
+        assert!(marked(&error, &sql).starts_with(at), "{sql}: {error}");
+    }
+}
+
+/// Of two aggregates that fail, the one that fails in the earlier row is marked, and in one row the
+/// first of them, also where a batch is added to one aggregate after the other.
+#[test]
+fn of_two_failing_aggregates_the_earlier_row_decides() {
+    for (rows, column) in [
+        ("{\"a\":1,\"b\":1}\n{\"a\":1,\"b\":\"x\"}\n{\"a\":\"x\",\"b\":1}\n", 21),
+        ("{\"a\":1,\"b\":1}\n{\"a\":\"x\",\"b\":1}\n{\"a\":1,\"b\":\"x\"}\n", 8),
+        ("{\"a\":\"x\",\"b\":\"x\"}\n", 8),
+    ] {
+        for tail in ["", " group by 1 = 1", " where a is not null"] {
+            let sql = format!("select sum(a) as p, avg(b) as q from it{tail}");
+            let error = runtime_error(rows, &sql);
+            assert!(error.contains(&format!("--> query:1:{column}\n")), "{sql}: {error}");
+        }
+    }
+}
+
+/// Positions are of the query as it was typed: lines, comments and characters of several bytes.
+#[test]
+fn a_place_is_counted_in_the_query_as_it_was_typed() {
+    let error = runtime_error(
+        "{\"s\":\"1\",\"u\":\"x\"}\n",
+        "select cast(s as int) as z, -- cast(u as int)\n  'ä cast(' as t, /* é */ cast(u as int) as y\nfrom it",
+    );
+    assert!(error.contains("--> query:2:27\n"), "{error}");
+}
+
 /// The arguments shown are the failing row's, so every pipeline must write a log field alike.
 #[test]
 fn rejected_log_fields_are_shown_alike_on_every_pipeline() {

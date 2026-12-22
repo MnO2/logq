@@ -177,7 +177,7 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
             format_path(path)
         }
         Expression::Logic(formula) => format_formula(formula, vars),
-        Expression::Function(name, args) => {
+        Expression::Function(name, args, _) => {
             let formatted: Vec<String> = args.iter().map(|a| format_named(a, vars)).collect();
             match (name.as_str(), formatted.as_slice()) {
                 ("Plus", [l, r]) => format!("({l} + {r})"),
@@ -204,8 +204,8 @@ fn format_expr(expr: &Expression, vars: &Variables) -> String {
             s.push_str(" END");
             s
         }
-        Expression::Cast(inner, ty) => format!("CAST({} AS {ty:?})", format_expr(inner, vars)),
-        Expression::Subquery(_) => "(SUBQUERY)".to_string(),
+        Expression::Cast(inner, ty, _) => format!("CAST({} AS {ty:?})", format_expr(inner, vars)),
+        Expression::Subquery(_, _) => "(SUBQUERY)".to_string(),
         Expression::Coalesce(exprs) => format!(
             "COALESCE({})",
             exprs
@@ -242,7 +242,7 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
         Formula::And(l, r) => format!("({} AND {})", format_formula(l, vars), format_formula(r, vars)),
         Formula::Or(l, r) => format!("({} OR {})", format_formula(l, vars), format_formula(r, vars)),
         Formula::Not(inner) => format!("NOT ({})", format_formula(inner, vars)),
-        Formula::Predicate(rel, l, r) => format!(
+        Formula::Predicate(rel, l, r, _) => format!(
             "{} {} {}",
             format_expr(l, vars),
             format_relation(rel),
@@ -255,10 +255,10 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
         Formula::IsNotMissing(e) => format!("{} IS NOT MISSING", format_expr(e, vars)),
         Formula::SlotGroupIs(gid) => format!("slot_group = g{}", gid.get()),
         Formula::ExpressionPredicate(e) => format_expr(e, vars),
-        Formula::Like(e, p) => format!("{} LIKE {}", format_expr(e, vars), format_expr(p, vars)),
-        Formula::NotLike(e, p) => format!("{} NOT LIKE {}", format_expr(e, vars), format_expr(p, vars)),
-        Formula::ILike(e, p) => format!("{} ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
-        Formula::NotILike(e, p) => format!("{} NOT ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::Like(e, p, _) => format!("{} LIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::NotLike(e, p, _) => format!("{} NOT LIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::ILike(e, p, _) => format!("{} ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
+        Formula::NotILike(e, p, _) => format!("{} NOT ILIKE {}", format_expr(e, vars), format_expr(p, vars)),
         Formula::In(e, list) => format!(
             "{} IN ({})",
             format_expr(e, vars),
@@ -269,8 +269,8 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
             format_expr(e, vars),
             list.iter().map(|v| format_expr(v, vars)).collect::<Vec<_>>().join(", ")
         ),
-        Formula::InSubquery(e, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
-        Formula::NotInSubquery(e, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::InSubquery(e, _, _) => format!("{} IN (SUBQUERY)", format_expr(e, vars)),
+        Formula::NotInSubquery(e, _, _) => format!("{} NOT IN (SUBQUERY)", format_expr(e, vars)),
         Formula::Exists(_) => "EXISTS (SUBQUERY)".to_string(),
         Formula::InSet { expr, negated, .. } => format!(
             "{} {} (<materialized set>)",
@@ -282,6 +282,7 @@ fn format_formula(formula: &Formula, vars: &Variables) -> String {
             lower,
             upper,
             negated,
+            position: _,
         } => format!(
             "{} {}BETWEEN {} AND {}",
             format_expr(expr, vars),

@@ -28,13 +28,13 @@ impl Node {
             match e {
                 Expression::Constant(_) | Expression::Variable(_) => 0,
                 Expression::Logic(f) => formula(f),
-                Expression::Function(_, args) => args.iter().map(named).sum(),
+                Expression::Function(_, args, _) => args.iter().map(named).sum(),
                 Expression::Branch(branches, otherwise) => {
                     branches.iter().map(|(f, e)| formula(f) + expression(e)).sum::<usize>()
                         + otherwise.as_deref().map_or(0, expression)
                 }
-                Expression::Cast(inner, _) => expression(inner),
-                Expression::Subquery(sub) => sub.stdin_reads(),
+                Expression::Cast(inner, _, _) => expression(inner),
+                Expression::Subquery(sub, _) => sub.stdin_reads(),
                 Expression::Coalesce(exprs) => exprs.iter().map(expression).sum(),
                 Expression::NullIf(l, r) => expression(l) + expression(r),
                 Expression::SimpleCase {
@@ -56,11 +56,11 @@ impl Node {
                 Formula::Constant(_) | Formula::SlotGroupIs(_) => 0,
                 Formula::And(l, r) | Formula::Or(l, r) => formula(l) + formula(r),
                 Formula::Not(inner) => formula(inner),
-                Formula::Predicate(_, l, r)
-                | Formula::Like(l, r)
-                | Formula::NotLike(l, r)
-                | Formula::ILike(l, r)
-                | Formula::NotILike(l, r) => expression(l) + expression(r),
+                Formula::Predicate(_, l, r, _)
+                | Formula::Like(l, r, _)
+                | Formula::NotLike(l, r, _)
+                | Formula::ILike(l, r, _)
+                | Formula::NotILike(l, r, _) => expression(l) + expression(r),
                 Formula::IsNull(e)
                 | Formula::IsNotNull(e)
                 | Formula::IsMissing(e)
@@ -69,7 +69,7 @@ impl Node {
                 Formula::In(e, list) | Formula::NotIn(e, list) => {
                     expression(e) + list.iter().map(expression).sum::<usize>()
                 }
-                Formula::InSubquery(e, sub) | Formula::NotInSubquery(e, sub) => expression(e) + sub.stdin_reads(),
+                Formula::InSubquery(e, sub, _) | Formula::NotInSubquery(e, sub, _) => expression(e) + sub.stdin_reads(),
                 Formula::Exists(sub) => sub.stdin_reads(),
                 Formula::InSet { expr, .. } => expression(expr),
                 Formula::Between { expr, lower, upper, .. } => expression(expr) + expression(lower) + expression(upper),
@@ -135,9 +135,11 @@ impl Node {
             match e {
                 Expression::Constant(_) | Expression::Variable(_) => e.clone(),
                 Expression::Logic(f) => Expression::Logic(Box::new(rewrite_formula(f, path))),
-                Expression::Function(name, args) => {
-                    Expression::Function(name.clone(), args.iter().map(|a| rewrite_named(a, path)).collect())
-                }
+                Expression::Function(name, args, position) => Expression::Function(
+                    name.clone(),
+                    args.iter().map(|a| rewrite_named(a, path)).collect(),
+                    *position,
+                ),
                 Expression::Branch(branches, otherwise) => Expression::Branch(
                     branches
                         .iter()
@@ -145,8 +147,12 @@ impl Node {
                         .collect(),
                     otherwise.as_deref().map(|o| Box::new(rewrite_expr(o, path))),
                 ),
-                Expression::Cast(inner, ty) => Expression::Cast(Box::new(rewrite_expr(inner, path)), ty.clone()),
-                Expression::Subquery(sub) => Expression::Subquery(Box::new(sub.with_stdin_rewritten_to_spool(path))),
+                Expression::Cast(inner, ty, position) => {
+                    Expression::Cast(Box::new(rewrite_expr(inner, path)), ty.clone(), *position)
+                }
+                Expression::Subquery(sub, position) => {
+                    Expression::Subquery(Box::new(sub.with_stdin_rewritten_to_spool(path)), *position)
+                }
                 Expression::Coalesce(exprs) => {
                     Expression::Coalesce(exprs.iter().map(|x| rewrite_expr(x, path)).collect())
                 }
@@ -178,26 +184,37 @@ impl Node {
                     Formula::Or(Box::new(rewrite_formula(l, path)), Box::new(rewrite_formula(r, path)))
                 }
                 Formula::Not(inner) => Formula::Not(Box::new(rewrite_formula(inner, path))),
-                Formula::Predicate(rel, l, r) => Formula::Predicate(
+                Formula::Predicate(rel, l, r, position) => Formula::Predicate(
                     rel.clone(),
                     Box::new(rewrite_expr(l, path)),
                     Box::new(rewrite_expr(r, path)),
+                    *position,
                 ),
                 Formula::IsNull(e) => Formula::IsNull(Box::new(rewrite_expr(e, path))),
                 Formula::IsNotNull(e) => Formula::IsNotNull(Box::new(rewrite_expr(e, path))),
                 Formula::IsMissing(e) => Formula::IsMissing(Box::new(rewrite_expr(e, path))),
                 Formula::IsNotMissing(e) => Formula::IsNotMissing(Box::new(rewrite_expr(e, path))),
                 Formula::ExpressionPredicate(e) => Formula::ExpressionPredicate(Box::new(rewrite_expr(e, path))),
-                Formula::Like(l, r) => Formula::Like(Box::new(rewrite_expr(l, path)), Box::new(rewrite_expr(r, path))),
-                Formula::NotLike(l, r) => {
-                    Formula::NotLike(Box::new(rewrite_expr(l, path)), Box::new(rewrite_expr(r, path)))
-                }
-                Formula::ILike(l, r) => {
-                    Formula::ILike(Box::new(rewrite_expr(l, path)), Box::new(rewrite_expr(r, path)))
-                }
-                Formula::NotILike(l, r) => {
-                    Formula::NotILike(Box::new(rewrite_expr(l, path)), Box::new(rewrite_expr(r, path)))
-                }
+                Formula::Like(l, r, position) => Formula::Like(
+                    Box::new(rewrite_expr(l, path)),
+                    Box::new(rewrite_expr(r, path)),
+                    *position,
+                ),
+                Formula::NotLike(l, r, position) => Formula::NotLike(
+                    Box::new(rewrite_expr(l, path)),
+                    Box::new(rewrite_expr(r, path)),
+                    *position,
+                ),
+                Formula::ILike(l, r, position) => Formula::ILike(
+                    Box::new(rewrite_expr(l, path)),
+                    Box::new(rewrite_expr(r, path)),
+                    *position,
+                ),
+                Formula::NotILike(l, r, position) => Formula::NotILike(
+                    Box::new(rewrite_expr(l, path)),
+                    Box::new(rewrite_expr(r, path)),
+                    *position,
+                ),
                 Formula::In(e, list) => Formula::In(
                     Box::new(rewrite_expr(e, path)),
                     list.iter().map(|x| rewrite_expr(x, path)).collect(),
@@ -206,13 +223,15 @@ impl Node {
                     Box::new(rewrite_expr(e, path)),
                     list.iter().map(|x| rewrite_expr(x, path)).collect(),
                 ),
-                Formula::InSubquery(e, sub) => Formula::InSubquery(
+                Formula::InSubquery(e, sub, position) => Formula::InSubquery(
                     Box::new(rewrite_expr(e, path)),
                     Box::new(sub.with_stdin_rewritten_to_spool(path)),
+                    *position,
                 ),
-                Formula::NotInSubquery(e, sub) => Formula::NotInSubquery(
+                Formula::NotInSubquery(e, sub, position) => Formula::NotInSubquery(
                     Box::new(rewrite_expr(e, path)),
                     Box::new(sub.with_stdin_rewritten_to_spool(path)),
+                    *position,
                 ),
                 Formula::Exists(sub) => Formula::Exists(Box::new(sub.with_stdin_rewritten_to_spool(path))),
                 Formula::InSet { expr, set, negated } => Formula::InSet {
@@ -225,11 +244,13 @@ impl Node {
                     lower,
                     upper,
                     negated,
+                    position,
                 } => Formula::Between {
                     expr: Box::new(rewrite_expr(expr, path)),
                     lower: Box::new(rewrite_expr(lower, path)),
                     upper: Box::new(rewrite_expr(upper, path)),
                     negated: *negated,
+                    position: *position,
                 },
             }
         }
@@ -255,6 +276,7 @@ impl Node {
             NamedAggregate {
                 aggregate,
                 name_opt: a.name_opt.clone(),
+                position: a.position,
             }
         }
 

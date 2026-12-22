@@ -1,6 +1,7 @@
 //! Query syntax parsing helpers and diagnostic rendering for syntax, planning, and runtime errors.
 
 use super::{AppError, AppResult};
+use crate::common::position::Position;
 use crate::execution;
 use crate::functions;
 use crate::logical;
@@ -426,117 +427,6 @@ fn subquery_offset(query: &str) -> usize {
     0
 }
 
-fn expression_offset(query: &str) -> usize {
-    let spans = sql_code_spans(query);
-    for &(start, end) in &spans {
-        let slice = &query[start..end];
-        let lowered = slice.to_ascii_lowercase();
-        if lowered.len() == slice.len() {
-            for (rel, _) in lowered.match_indices("cast") {
-                let abs = start + rel;
-                let abs_end = abs + 4;
-                if is_word_boundary(query, abs, abs_end) && query[abs_end..].trim_start().starts_with('(') {
-                    return abs;
-                }
-            }
-        }
-    }
-    ["||", "+", "-", "*", "/", "%"]
-        .into_iter()
-        .filter_map(|operator| operator_offsets(query, operator).into_iter().next())
-        .min()
-        .unwrap_or(0)
-}
-
-/// Where the query uses `operator`, leaving out the `*` of `SELECT *`, `table.*` and `COUNT(*)`
-/// and the sign of an exponent (`1e-5`).
-fn operator_offsets(query: &str, operator: &str) -> Vec<usize> {
-    sql_code_spans(query)
-        .into_iter()
-        .flat_map(|(start, end)| {
-            query[start..end]
-                .match_indices(operator)
-                .map(move |(rel, _)| start + rel)
-        })
-        .filter(|&at| {
-            let before = query[..at].trim_end();
-            match operator {
-                "*" => {
-                    let after = query[at + 1..].trim_start();
-                    !(before.ends_with(['.', '('])
-                        || after.starts_with(')')
-                        || matches!(last_word(before).to_ascii_lowercase().as_str(), "select" | "distinct"))
-                }
-                "+" | "-" => {
-                    let word = last_word(&query[..at]);
-                    !(word.starts_with(|c: char| c.is_ascii_digit()) && word.ends_with(['e', 'E']))
-                }
-                _ => true,
-            }
-        })
-        .collect()
-}
-
-/// The identifier characters `text` ends with.
-fn last_word(text: &str) -> &str {
-    &text[text.trim_end_matches(is_ident_char).len()..]
-}
-
-/// Whether the operator at `at` has a left operand: `a - 1`, not `select -1` or `(-1`.
-fn follows_operand(query: &str, at: usize) -> bool {
-    const BEFORE_OPERAND: [&str; 20] = [
-        "select", "distinct", "where", "and", "or", "not", "by", "on", "when", "then", "else", "case", "in", "like",
-        "ilike", "between", "having", "value", "limit", "offset",
-    ];
-    let before = query[..at].trim_end();
-    match before.chars().next_back() {
-        Some(')' | ']' | '\'' | '"') => true,
-        Some(c) if is_ident_char(c) => {
-            let word = last_word(before).to_ascii_lowercase();
-            !BEFORE_OPERAND.contains(&word.as_str())
-        }
-        _ => false,
-    }
-}
-
-/// Where a failing call is written. The plan keeps no positions, so this is the first call of the
-/// function, or the first use of the operator with as many operands.
-fn call_offset(query: &str, call: &execution::types::CallError) -> usize {
-    let offset = match call.operator() {
-        Some(operator) => {
-            let offsets = operator_offsets(query, operator);
-            let binary = call.arguments.len() == 2;
-            offsets
-                .iter()
-                .find(|&&at| follows_operand(query, at) == binary)
-                .or(offsets.first())
-                .copied()
-        }
-        None => called_offset(query, &call.function),
-    };
-    offset.unwrap_or_else(|| expression_offset(query))
-}
-
-/// The first call of an aggregate that rejects non-numeric input (`AggregateError::InvalidType`),
-/// searching only SQL code spans (skipping comments and string literals).
-fn aggregate_offset(query: &str) -> usize {
-    let spans = sql_code_spans(query);
-    let mut best: Option<usize> = None;
-    for &(start, end) in &spans {
-        let lowered_slice = query[start..end].to_ascii_lowercase();
-        for name in ["sum", "avg", "approx_percentile"] {
-            for (rel, _) in lowered_slice.match_indices(name) {
-                let abs = start + rel;
-                let abs_end = abs + name.len();
-                if is_word_boundary(query, abs, abs_end) && query[abs_end..].trim_start().starts_with('(') {
-                    best = Some(best.map_or(abs, |cur| cur.min(abs)));
-                }
-            }
-        }
-    }
-    best.unwrap_or(0)
-}
-
 pub(super) fn render_runtime_error(query: &str, error: execution::types::StreamError) -> AppError {
     use execution::types::{AggregateError, CreateStreamError, ExpressionError, StreamError};
 
@@ -555,21 +445,24 @@ pub(super) fn render_runtime_error(query: &str, error: execution::types::StreamE
     ) {
         return AppError::Runtime(format!("error: {error}"));
     }
-    if matches!(error, StreamError::Aggregate(AggregateError::InvalidType)) {
+    let expression = expression_error(&error);
+    let (position, aggregate) = match &error {
+        StreamError::Aggregate(AggregateError::At(position, cause)) => (*position, Some(cause.as_ref())),
+        StreamError::Aggregate(cause) => (Position::UNKNOWN, Some(cause)),
+        _ => (expression.map_or(Position::UNKNOWN, ExpressionError::position), None),
+    };
+    // An operation without a position is not guessed at: the start of the query is marked.
+    let offset = position.offset_in(query).unwrap_or(0);
+    if matches!(aggregate, Some(AggregateError::InvalidType)) {
         return AppError::Runtime(crate::diagnostic::render(
             query,
-            aggregate_offset(query),
+            offset,
             &error.to_string(),
             "aggregate input is not a number",
             Some("SUM, AVG and approx_percentile take numeric arguments"),
         ));
     }
-    let expression = expression_error(&error);
-    let offset = match expression {
-        Some(ExpressionError::Call(call)) => call_offset(query, call),
-        _ => expression_offset(query),
-    };
-    let (offset, label, hint) = match expression.map(ExpressionError::cause) {
+    let (label, hint) = match expression.map(ExpressionError::cause) {
         Some(
             ExpressionError::InvalidArguments
             | ExpressionError::ParseTimeInterval(_)
@@ -577,29 +470,21 @@ pub(super) fn render_runtime_error(query: &str, error: execution::types::StreamE
             | ExpressionError::TimeIntervalZero
             | ExpressionError::ParseDatePart(_),
         ) => (
-            offset,
             "invalid expression arguments",
             Some("check the operand and function argument types"),
         ),
-        Some(ExpressionError::TypeMismatch) => (
-            offset,
-            "expression type mismatch",
-            Some("check the value and target types"),
-        ),
+        Some(ExpressionError::TypeMismatch) => ("expression type mismatch", Some("check the value and target types")),
         Some(ExpressionError::NumericOverflow) => (
-            offset,
             "integer overflow",
             Some("integer results must fit in the signed 64-bit range"),
         ),
-        Some(ExpressionError::UnknownFunction) => (offset, "unknown function", Some("check the function name")),
-        Some(ExpressionError::KeyNotFound) => (offset, "unknown column", Some("check the column name")),
+        Some(ExpressionError::UnknownFunction) => ("unknown function", Some("check the function name")),
+        Some(ExpressionError::KeyNotFound) => ("unknown column", Some("check the column name")),
         Some(ExpressionError::SubqueryMultipleRows | ExpressionError::SubqueryColumns) => (
-            subquery_offset(query),
             "scalar subquery",
             Some("a scalar subquery must return at most one row and exactly one column"),
         ),
         _ => (
-            0,
             "query execution failed",
             Some("check the input data and expression types"),
         ),

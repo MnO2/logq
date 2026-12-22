@@ -2,6 +2,7 @@
 //! morsel pipeline's parallel aggregation, Top-N and DISTINCT, and time-bucket GROUP BY.
 
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::{DataSource, Value, Variables};
 use crate::common::unnamed_column;
 use crate::execution::batch::{BatchSchema, BatchStream, ColumnType};
@@ -20,6 +21,7 @@ pub(super) struct TimeBucketGroupByParams<'a> {
     pub(super) timestamp_column: String,
     pub(super) bucket_interval: String,
     pub(super) bucket_alias: String,
+    pub(super) position: Position,
     pub(super) map_source: &'a Node,
 }
 
@@ -290,7 +292,7 @@ impl Node {
 
         // Find the time_bucket() call in the Map's named list that aliases to key_name
         for named in named_list {
-            if let Named::Expression(Expression::Function(func_name, args), Some(alias)) = named {
+            if let Named::Expression(Expression::Function(func_name, args, position), Some(alias)) = named {
                 if func_name == "time_bucket" && alias == &key_name && args.len() == 2 {
                     // Extract interval string from first argument
                     let interval = match &args[0] {
@@ -332,6 +334,7 @@ impl Node {
                         timestamp_column: ts_col,
                         bucket_interval: interval,
                         bucket_alias: key_name,
+                        position: *position,
                         map_source,
                     });
                 }

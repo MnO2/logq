@@ -59,7 +59,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
 
         Formula::Constant(_) | Formula::SlotGroupIs(_) => 0,
 
-        Formula::Predicate(_, left, right) => {
+        Formula::Predicate(_, left, right, _) => {
             if involves_function(left) || involves_function(right) {
                 100
             } else {
@@ -67,10 +67,10 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
             }
         }
 
-        Formula::Like(_, _) | Formula::NotLike(_, _) | Formula::ILike(_, _) | Formula::NotILike(_, _) => 50,
+        Formula::Like(_, _, _) | Formula::NotLike(_, _, _) | Formula::ILike(_, _, _) | Formula::NotILike(_, _, _) => 50,
 
         Formula::In(_, _) | Formula::NotIn(_, _) => 40,
-        Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => 80,
+        Formula::InSubquery(_, _, _) | Formula::NotInSubquery(_, _, _) | Formula::Exists(_) => 80,
 
         Formula::PrefixOperator(_, inner) => predicate_cost(inner),
 
@@ -83,7 +83,7 @@ pub(crate) fn predicate_cost(formula: &Formula) -> u32 {
 
 #[cfg(test)]
 fn involves_function(expr: &Expression) -> bool {
-    matches!(expr, Expression::Function(_, _))
+    matches!(expr, Expression::Function(_, _, _))
 }
 
 /// Reorder AND conjuncts by ascending cost. Non-AND formulas are returned unchanged.
@@ -124,7 +124,7 @@ pub(crate) fn is_error_free_formula(formula: &Formula) -> bool {
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             is_error_free_expr(e)
         }
-        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => {
+        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r, _) => {
             is_error_free_expr(l) && is_error_free_expr(r)
         }
         Formula::In(e, list) | Formula::NotIn(e, list) => is_error_free_expr(e) && list.iter().all(is_error_free_expr),
@@ -172,11 +172,11 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             collect_expr(e, out);
         }
-        Formula::Predicate(_, l, r)
-        | Formula::Like(l, r)
-        | Formula::NotLike(l, r)
-        | Formula::ILike(l, r)
-        | Formula::NotILike(l, r) => {
+        Formula::Predicate(_, l, r, _)
+        | Formula::Like(l, r, _)
+        | Formula::NotLike(l, r, _)
+        | Formula::ILike(l, r, _)
+        | Formula::NotILike(l, r, _) => {
             collect_expr(l, out);
             collect_expr(r, out);
         }
@@ -192,7 +192,7 @@ fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) 
             collect_formula_paths(r, out);
         }
         Formula::ExpressionPredicate(e) => collect_expr(e, out),
-        Formula::InSubquery(e, _) | Formula::NotInSubquery(e, _) => collect_expr(e, out),
+        Formula::InSubquery(e, _, _) | Formula::NotInSubquery(e, _, _) => collect_expr(e, out),
         Formula::Exists(_) => {}
         Formula::Between { expr, lower, upper, .. } => {
             collect_expr(expr, out);
@@ -275,7 +275,7 @@ fn semi_filter_for_pure_conjunct(conjunct: &Formula) -> Option<Formula> {
         )
     };
     let col_path: &PathExpr = match conjunct {
-        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => match (l.as_ref(), r.as_ref()) {
+        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r, _) => match (l.as_ref(), r.as_ref()) {
             (Expression::Variable(p), c) if is_non_null_const(c) => p,
             (c, Expression::Variable(p)) if is_non_null_const(c) => p,
             _ => return None,
@@ -491,11 +491,12 @@ pub(crate) fn rewrite_count_distinct(node: Node) -> Node {
             pair_keys.push(column);
             let counts = aggregates
                 .into_iter()
-                .map(|named| match named.aggregate {
-                    Aggregate::CountDistinct(argument) => {
-                        NamedAggregate::new(Aggregate::Count(argument), named.name_opt)
-                    }
-                    other => NamedAggregate::new(other, named.name_opt),
+                .map(|named| NamedAggregate {
+                    aggregate: match named.aggregate {
+                        Aggregate::CountDistinct(argument) => Aggregate::Count(argument),
+                        other => other,
+                    },
+                    ..named
                 })
                 .collect();
             Node::GroupBy(keys, counts, Box::new(Node::GroupBy(pair_keys, Vec::new(), child)))
@@ -700,10 +701,11 @@ fn rewrite_having_formula(formula: Formula, key_map: &HashMap<String, PathExpr>)
         Formula::IsNotNull(e) => Formula::IsNotNull(Box::new(rewrite_having_expr(*e, key_map))),
         Formula::IsMissing(e) => Formula::IsMissing(Box::new(rewrite_having_expr(*e, key_map))),
         Formula::IsNotMissing(e) => Formula::IsNotMissing(Box::new(rewrite_having_expr(*e, key_map))),
-        Formula::Predicate(rel, l, r) => Formula::Predicate(
+        Formula::Predicate(rel, l, r, position) => Formula::Predicate(
             rel,
             Box::new(rewrite_having_expr(*l, key_map)),
             Box::new(rewrite_having_expr(*r, key_map)),
+            position,
         ),
         Formula::In(e, list) => Formula::In(
             Box::new(rewrite_having_expr(*e, key_map)),
@@ -862,7 +864,7 @@ fn is_error_free_having_formula(formula: &Formula, int_cols: &HashSet<String>) -
         return true;
     }
     match formula {
-        Formula::Predicate(_, l, r) => {
+        Formula::Predicate(_, l, r, _) => {
             is_guaranteed_numeric_or_absent(l, int_cols) && is_guaranteed_numeric_or_absent(r, int_cols)
         }
         Formula::Between { expr, lower, upper, .. } => {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::execution::batch::{BatchSchema, ColumnType};
 use crate::execution::memory::estimate_batch;
 use crate::execution::types::{Aggregate, CountAggregate, Expression, Named, NamedAggregate, StreamResult};
@@ -29,6 +30,7 @@ fn make_operator(timestamps: Vec<Value>, interval: &str) -> BatchStreamingGroupB
         "timestamp".into(),
         interval.into(),
         "bucket".into(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("n".into()),
@@ -187,7 +189,11 @@ fn streaming_aggregates_preserve_scope_nulls_and_complex_expressions() {
             Aggregate::Sum(
                 SumAggregate::new(),
                 Named::Expression(
-                    Expression::Function("plus".into(), vec![variable("bytes"), variable("fallback")]),
+                    Expression::Function(
+                        "plus".into(),
+                        vec![variable("bytes"), variable("fallback")],
+                        Position::UNKNOWN,
+                    ),
                     None,
                 ),
             ),
@@ -202,6 +208,7 @@ fn streaming_aggregates_preserve_scope_nulls_and_complex_expressions() {
         "timestamp".into(),
         "5m".into(),
         "bucket".into(),
+        Position::UNKNOWN,
         aggregates,
         variables,
         Arc::new(crate::functions::register_all().unwrap()),
@@ -275,6 +282,7 @@ fn rows_before_a_failing_bucket_are_grouped_before_its_error() {
             "timestamp".into(),
             "5 minutes".into(),
             "bucket".into(),
+            Position::UNKNOWN,
             vec![NamedAggregate::new(
                 Aggregate::Sum(
                     SumAggregate::new(),
@@ -318,6 +326,7 @@ fn test_streaming_groupby_constructs() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -375,6 +384,7 @@ fn test_streaming_groupby_single_batch_two_buckets() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -441,6 +451,7 @@ fn test_streaming_groupby_cross_batch_bucket() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -479,6 +490,7 @@ fn test_streaming_groupby_empty_input() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -520,6 +532,7 @@ fn test_streaming_groupby_single_bucket() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -579,6 +592,7 @@ fn test_streaming_groupby_with_sum_aggregate() {
         "timestamp".to_string(),
         "5 minutes".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![
             NamedAggregate::new(
                 Aggregate::Count(CountAggregate::new(), Named::Star),
@@ -642,6 +656,7 @@ fn test_streaming_groupby_many_buckets() {
         "timestamp".to_string(),
         "1 second".to_string(),
         "bucket".to_string(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::Count(CountAggregate::new(), Named::Star),
             Some("cnt".to_string()),
@@ -701,6 +716,7 @@ fn streaming_group_as_budget_fails_before_reading_another_batch() {
         "timestamp".into(),
         "1 minute".into(),
         "bucket".into(),
+        Position::UNKNOWN,
         vec![NamedAggregate::new(
             Aggregate::GroupAs(crate::execution::types::GroupAsAggregate::new(), Named::Star),
             Some("rows".into()),

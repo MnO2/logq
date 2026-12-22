@@ -374,7 +374,7 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
             out.path(path_expr);
         }
         Expression::Constant(_) => {}
-        Expression::Function(_, args) => {
+        Expression::Function(_, args, _) => {
             for arg in args {
                 collect_named_fields(arg, out);
             }
@@ -388,13 +388,13 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
                 collect_expr_fields(expr, out);
             }
         }
-        Expression::Cast(inner, _) => {
+        Expression::Cast(inner, _, _) => {
             collect_expr_fields(inner, out);
         }
         Expression::Logic(formula) => {
             collect_formula_fields(formula, out);
         }
-        Expression::Subquery(_) => {
+        Expression::Subquery(_, _) => {
             // A subquery is not correlated (it is evaluated once, before the outer query, over
             // its own FROM), so it reads no field of the outer row.
         }
@@ -428,7 +428,7 @@ fn collect_expr_fields(expr: &Expression, out: &mut impl FieldCollector) {
 fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
     match formula {
         Formula::Constant(_) => {}
-        Formula::Predicate(_, left, right) => {
+        Formula::Predicate(_, left, right, _) => {
             collect_expr_fields(left, out);
             collect_expr_fields(right, out);
         }
@@ -446,10 +446,10 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
         | Formula::ExpressionPredicate(e) => {
             collect_expr_fields(e, out);
         }
-        Formula::Like(left, right)
-        | Formula::NotLike(left, right)
-        | Formula::ILike(left, right)
-        | Formula::NotILike(left, right) => {
+        Formula::Like(left, right, _)
+        | Formula::NotLike(left, right, _)
+        | Formula::ILike(left, right, _)
+        | Formula::NotILike(left, right, _) => {
             collect_expr_fields(left, out);
             collect_expr_fields(right, out);
         }
@@ -459,7 +459,7 @@ fn collect_formula_fields(formula: &Formula, out: &mut impl FieldCollector) {
                 collect_expr_fields(item, out);
             }
         }
-        Formula::InSubquery(expr, _) | Formula::NotInSubquery(expr, _) | Formula::InSet { expr, .. } => {
+        Formula::InSubquery(expr, _, _) | Formula::NotInSubquery(expr, _, _) | Formula::InSet { expr, .. } => {
             // Subqueries have their own independent projections; only the outer probe expression
             // reads fields from the outer table.
             collect_expr_fields(expr, out);
@@ -1012,6 +1012,7 @@ pub(crate) fn extract_scoped_projections(node: &Node) -> Option<ScopedProjection
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
     use crate::common::types::{DataSource, Value};
     use crate::execution::types::{Expression, Formula, Named, Node, Relation};
     use crate::syntax::ast::{PathExpr, PathSegment};
@@ -1046,6 +1047,7 @@ mod tests {
             Relation::Equal,
             Box::new(var("elb_status_code")),
             Box::new(str_const("200")),
+            Position::UNKNOWN,
         );
         let schema = elb_schema();
         let fields = extract_fields_from_formula(&formula, &schema);
@@ -1060,11 +1062,13 @@ mod tests {
                 Relation::Equal,
                 Box::new(var("elb_status_code")),
                 Box::new(str_const("200")),
+                Position::UNKNOWN,
             )),
             Box::new(Formula::Predicate(
                 Relation::MoreThan,
                 Box::new(var("request_processing_time")),
                 Box::new(str_const("0.5")),
+                Position::UNKNOWN,
             )),
         );
         let schema = elb_schema();
@@ -1117,6 +1121,7 @@ mod tests {
                     Relation::Equal,
                     Box::new(var("elb_status_code")),
                     Box::new(str_const("200")),
+                    Position::UNKNOWN,
                 )),
             )),
         );
@@ -1137,7 +1142,11 @@ mod tests {
 
     #[test]
     fn test_like_extracts_field() {
-        let formula = Formula::Like(Box::new(var("request")), Box::new(str_const("%GET%")));
+        let formula = Formula::Like(
+            Box::new(var("request")),
+            Box::new(str_const("%GET%")),
+            Position::UNKNOWN,
+        );
         let schema = elb_schema();
         let fields = extract_fields_from_formula(&formula, &schema);
         assert_eq!(fields.len(), 1);
@@ -1150,6 +1159,7 @@ mod tests {
             Relation::Equal,
             Box::new(var("nonexistent_field")),
             Box::new(str_const("200")),
+            Position::UNKNOWN,
         );
         let schema = elb_schema();
         let fields = extract_fields_from_formula(&formula, &schema);

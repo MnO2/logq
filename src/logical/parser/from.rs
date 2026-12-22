@@ -4,6 +4,7 @@ use super::error::{ParseError, ParseResult};
 use super::expr::parse_logic_ctx;
 use super::setop::DerivedSchema;
 use super::{CteBinding, PlanCtx};
+use crate::common::position::Position;
 use crate::common::types as common;
 use crate::logical::types;
 use crate::syntax::ast::{self, FromClause, JoinType, PathExpr, PathSegment, TableReference};
@@ -314,14 +315,14 @@ fn is_ast_error_free_conjunct(expr: &ast::Expression) -> bool {
         | ast::Expression::IsNotNull(e)
         | ast::Expression::IsMissing(e)
         | ast::Expression::IsNotMissing(e) => is_ast_error_free_operand(e),
-        ast::Expression::BinaryOperator(ast::BinaryOperator::Equal | ast::BinaryOperator::NotEqual, l, r) => {
+        ast::Expression::BinaryOperator(ast::BinaryOperator::Equal | ast::BinaryOperator::NotEqual, l, r, _) => {
             is_ast_error_free_operand(l) && is_ast_error_free_operand(r)
         }
         ast::Expression::In(e, list) | ast::Expression::NotIn(e, list) => {
             is_ast_error_free_operand(e) && list.iter().all(is_ast_error_free_operand)
         }
-        ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner) => is_ast_error_free_conjunct(inner),
-        ast::Expression::BinaryOperator(ast::BinaryOperator::And | ast::BinaryOperator::Or, l, r) => {
+        ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner, _) => is_ast_error_free_conjunct(inner),
+        ast::Expression::BinaryOperator(ast::BinaryOperator::And | ast::BinaryOperator::Or, l, r, _) => {
             is_ast_error_free_conjunct(l) && is_ast_error_free_conjunct(r)
         }
         _ => false,
@@ -429,7 +430,7 @@ pub(super) fn extract_equi_predicates_from_ast(
 
 fn flatten_and_conjuncts(expr: &ast::Expression) -> Vec<&ast::Expression> {
     match expr {
-        ast::Expression::BinaryOperator(ast::BinaryOperator::And, left, right) => {
+        ast::Expression::BinaryOperator(ast::BinaryOperator::And, left, right, _) => {
             let mut result = flatten_and_conjuncts(left);
             result.extend(flatten_and_conjuncts(right));
             result
@@ -443,7 +444,7 @@ fn try_extract_equi_pair(
     left_aliases: &HashSet<String>,
     right_alias: &str,
 ) -> Option<(ast::PathExpr, ast::PathExpr)> {
-    if let ast::Expression::BinaryOperator(ast::BinaryOperator::Equal, left, right) = expr {
+    if let ast::Expression::BinaryOperator(ast::BinaryOperator::Equal, left, right, _) = expr {
         if let (ast::Expression::Column(left_path), ast::Expression::Column(right_path)) =
             (left.as_ref(), right.as_ref())
         {
@@ -478,7 +479,12 @@ fn fold_balanced_and(mut conjuncts: Vec<ast::Expression>) -> ast::Expression {
     let right_vec = conjuncts.split_off(len / 2);
     let left = fold_balanced_and(conjuncts);
     let right = fold_balanced_and(right_vec);
-    ast::Expression::BinaryOperator(ast::BinaryOperator::And, Box::new(left), Box::new(right))
+    ast::Expression::BinaryOperator(
+        ast::BinaryOperator::And,
+        Box::new(left),
+        Box::new(right),
+        Position::UNKNOWN,
+    )
 }
 
 fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> {
@@ -707,7 +713,7 @@ pub(super) fn build_from_node(
                                         )
                                     })
                                     .collect();
-                                ast::Expression::FuncCall("coalesce".to_string(), args, None)
+                                ast::Expression::FuncCall("coalesce".to_string(), args, None, Position::UNKNOWN)
                             };
                             let right_expr = ast::Expression::Column(PathExpr::new(vec![
                                 PathSegment::AttrName(ra.to_string()),
@@ -717,6 +723,7 @@ pub(super) fn build_from_node(
                                 ast::BinaryOperator::Equal,
                                 Box::new(left_expr),
                                 Box::new(right_expr),
+                                Position::UNKNOWN,
                             ));
                         }
                         synthesized_using = fold_balanced_and(eqs);

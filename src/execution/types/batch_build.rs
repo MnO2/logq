@@ -673,6 +673,7 @@ impl Node {
                         params.timestamp_column,
                         params.bucket_interval,
                         params.bucket_alias,
+                        params.position,
                         aggregates.clone(),
                         ctx.variables.clone(),
                         ctx.registry.clone(),

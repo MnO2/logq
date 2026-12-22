@@ -4,6 +4,7 @@
 #[cfg(test)]
 use super::accumulator::{DEFAULT_COMPRESSION, FLUSH_THRESHOLD, TDigest};
 use super::*;
+use crate::common::position::Position;
 #[cfg(test)]
 use crate::common::types::Tuple;
 use crate::common::types::Value;
@@ -26,6 +27,9 @@ pub enum AggregateError {
     NumericOverflow,
     #[error("percentile must be between 0 and 1")]
     InvalidPercentile,
+    /// An error with the place in the query of the aggregate that raised it.
+    #[error("{1}")]
+    At(Position, Box<AggregateError>),
 }
 
 pub(crate) fn validate_percentile(percentile: f64) -> AggregateResult<()> {
@@ -89,11 +93,21 @@ pub(crate) fn cardinality_value(count: impl TryInto<i64>) -> AggregateResult<Val
 pub struct NamedAggregate {
     pub(crate) aggregate: Aggregate,
     pub(crate) name_opt: Option<String>,
+    pub(crate) position: Position,
 }
 
 impl NamedAggregate {
     pub(crate) fn new(aggregate: Aggregate, name_opt: Option<String>) -> Self {
-        NamedAggregate { aggregate, name_opt }
+        NamedAggregate {
+            aggregate,
+            name_opt,
+            position: Position::UNKNOWN,
+        }
+    }
+
+    /// This aggregate as the query writes it at `position`.
+    pub(crate) fn at(self, position: Position) -> Self {
+        NamedAggregate { position, ..self }
     }
 }
 

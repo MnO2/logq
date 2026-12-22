@@ -1,5 +1,6 @@
 //! Types shared by every layer of the engine.
 
+pub mod position;
 pub mod types;
 
 /// The name of an output column that the query does not name: `_N`, its position counted from 1

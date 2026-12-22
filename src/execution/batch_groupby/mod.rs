@@ -264,7 +264,8 @@ impl BatchGroupByOperator {
                     &sources,
                     &batch,
                     &mut state.reservation,
-                )?;
+                )
+                .map_err(|error| first_rejected(error, &defs, &sources, &batch))?;
                 continue;
             }
             let needs_row = sources.iter().any(|source| !source.is_direct())
@@ -345,19 +346,22 @@ impl BatchGroupByOperator {
                 let mut need_ungrouped_spill = false;
                 let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
                 for (slot, (accumulator, source)) in accumulators.iter_mut().zip(&sources).enumerate() {
+                    let failed = |error: StreamError| defs[slot].failed(error);
                     if let Some(us) = ungrouped_spill.as_mut() {
                         if us.is_spilled_slot(slot) {
                             match source {
                                 InputSource::None => {}
-                                InputSource::Column(index) => us.push_column(slot, &batch.columns[*index], row)?,
-                                InputSource::Value(value) => us.push_value(slot, value)?,
+                                InputSource::Column(index) => {
+                                    us.push_column(slot, &batch.columns[*index], row).map_err(failed)?
+                                }
+                                InputSource::Value(value) => us.push_value(slot, value).map_err(failed)?,
                                 InputSource::Expression(expression) => {
                                     let v = expression.expression_value_impl(
                                         &row_vars,
                                         Some(&self.variables),
                                         &self.registry,
                                     )?;
-                                    us.push_value(slot, &v)?;
+                                    us.push_value(slot, &v).map_err(failed)?;
                                 }
                                 InputSource::RecordCapture => {}
                             }
@@ -371,11 +375,17 @@ impl BatchGroupByOperator {
                     };
                     match source {
                         InputSource::None => accumulator.accumulate_row()?,
-                        InputSource::Column(index) => accumulate_column(accumulator, &batch.columns[*index], row)?,
-                        InputSource::Value(value) => accumulator.accumulate(value)?,
-                        InputSource::Expression(expression) => accumulator.accumulate(
-                            &expression.expression_value_impl(&row_vars, Some(&self.variables), &self.registry)?,
-                        )?,
+                        InputSource::Column(index) => {
+                            accumulate_column(accumulator, &batch.columns[*index], row).map_err(failed)?
+                        }
+                        InputSource::Value(value) => {
+                            accumulator.accumulate(value).map_err(|error| failed(error.into()))?
+                        }
+                        InputSource::Expression(expression) => {
+                            let value =
+                                expression.expression_value_impl(&row_vars, Some(&self.variables), &self.registry)?;
+                            accumulator.accumulate(&value).map_err(|error| failed(error.into()))?
+                        }
                         InputSource::RecordCapture => {
                             let mut captured = Variables::default();
                             for (k, v) in row_vars.iter() {
@@ -705,6 +715,38 @@ fn fill_row(batch: &ColumnBatch, row: usize, variables: &mut Variables) {
             variables.insert(name.clone(), value);
         }
     }
+}
+
+/// `error` of `accumulate_ungrouped`, or if it is of a value that an aggregate rejects, the error of
+/// the first such row, and in that row of the first such aggregate. The whole batch is added to one
+/// aggregate after the other, so the error met can be of a later row. Whether an aggregate takes a
+/// value depends on nothing but the value.
+#[cold]
+fn first_rejected(
+    error: StreamError,
+    defs: &[AggregateDef],
+    sources: &[InputSource<'_>],
+    batch: &ColumnBatch,
+) -> StreamError {
+    use crate::execution::types::AggregateError;
+    if !matches!(error, StreamError::Aggregate(AggregateError::InvalidType)) {
+        return error;
+    }
+    let selected = batch.selection.to_bitmap(batch.len);
+    let mut states: Vec<_> = defs.iter().map(|def| AccumulatorState::new(&def.kind)).collect();
+    for row in (0..batch.len).filter(|row| selected.is_set(*row)) {
+        for ((state, source), def) in states.iter_mut().zip(sources).zip(defs) {
+            let added = match source {
+                InputSource::Column(index) => accumulate_column(state, &batch.columns[*index], row),
+                InputSource::Value(value) => state.accumulate(value).map_err(StreamError::from),
+                _ => Ok(()),
+            };
+            if let Err(error @ StreamError::Aggregate(AggregateError::InvalidType)) = added {
+                return def.failed(error);
+            }
+        }
+    }
+    error
 }
 
 fn accumulate_ungrouped(
@@ -1052,12 +1094,19 @@ fn accumulate_column_present(state: &mut AccumulatorState, column: &TypedColumn,
     Ok(())
 }
 
+/// The aggregates of a batch whose input is a column or a value.
+struct DirectInputs<'a> {
+    defs: &'a [AggregateDef],
+    sources: &'a [InputSource<'a>],
+    /// Whether the column of a source has a value in each row.
+    all_present: smallvec::SmallVec<[bool; 8]>,
+}
+
 #[inline]
 fn accumulate_direct_sources(
     state: &mut PartialAggregateState,
     group_index: usize,
-    sources: &[InputSource<'_>],
-    source_all_present: &[bool],
+    inputs: &DirectInputs<'_>,
     batch: &ColumnBatch,
     row: usize,
     charge_enabled: bool,
@@ -1067,34 +1116,42 @@ fn accumulate_direct_sources(
         return Ok(());
     }
     let accumulators = &mut state.accumulators[group_index * stride..(group_index + 1) * stride];
+    let DirectInputs {
+        defs,
+        sources,
+        all_present,
+    } = inputs;
+    let present = all_present.iter().zip(*defs);
     if !charge_enabled {
-        for ((accumulator, source), &all_present) in accumulators.iter_mut().zip(sources).zip(source_all_present) {
+        for ((accumulator, source), (&all_present, def)) in accumulators.iter_mut().zip(*sources).zip(present) {
             match source {
                 InputSource::None => accumulator.accumulate_row()?,
                 InputSource::Column(index) => {
                     if all_present {
-                        accumulate_column_present(accumulator, &batch.columns[*index], row)?;
+                        accumulate_column_present(accumulator, &batch.columns[*index], row)
                     } else {
-                        accumulate_column(accumulator, &batch.columns[*index], row)?;
+                        accumulate_column(accumulator, &batch.columns[*index], row)
                     }
+                    .map_err(|error| def.failed(error))?;
                 }
-                InputSource::Value(value) => accumulator.accumulate(value)?,
+                InputSource::Value(value) => accumulator.accumulate(value).map_err(|error| def.failed(error))?,
                 _ => unreachable!("fast batch checked direct sources"),
             }
         }
     } else {
-        for ((accumulator, source), &all_present) in accumulators.iter_mut().zip(sources).zip(source_all_present) {
+        for ((accumulator, source), (&all_present, def)) in accumulators.iter_mut().zip(*sources).zip(present) {
             let previous = estimate_accumulator(accumulator);
             match source {
                 InputSource::None => accumulator.accumulate_row()?,
                 InputSource::Column(index) => {
                     if all_present {
-                        accumulate_column_present(accumulator, &batch.columns[*index], row)?;
+                        accumulate_column_present(accumulator, &batch.columns[*index], row)
                     } else {
-                        accumulate_column(accumulator, &batch.columns[*index], row)?;
+                        accumulate_column(accumulator, &batch.columns[*index], row)
                     }
+                    .map_err(|error| def.failed(error))?;
                 }
-                InputSource::Value(value) => accumulator.accumulate(value)?,
+                InputSource::Value(value) => accumulator.accumulate(value).map_err(|error| def.failed(error))?,
                 _ => unreachable!("fast batch checked direct sources"),
             }
             update_charge(&mut state.reservation, accumulator, previous)?;
@@ -1140,13 +1197,17 @@ fn try_consume_single_key_fast_batch(
     } else {
         None
     };
-    let source_all_present: smallvec::SmallVec<[bool; 8]> = sources
-        .iter()
-        .map(|src| match src {
-            InputSource::Column(index) => batch.columns[*index].all_present(batch.len),
-            _ => false,
-        })
-        .collect();
+    let inputs = DirectInputs {
+        defs,
+        sources,
+        all_present: sources
+            .iter()
+            .map(|src| match src {
+                InputSource::Column(index) => batch.columns[*index].all_present(batch.len),
+                _ => false,
+            })
+            .collect(),
+    };
     let dense = matches!(batch.selection, SelectionVector::All);
 
     match key_col {
@@ -1172,7 +1233,7 @@ fn try_consume_single_key_fast_batch(
                 } else {
                     for (row, &k) in data.iter().take(batch.len).enumerate() {
                         let g = state.find_or_insert_i64(k, defs)?;
-                        accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                        accumulate_direct_sources(state, g, &inputs, batch, row, charge_enabled)?;
                     }
                 }
             } else {
@@ -1182,7 +1243,7 @@ fn try_consume_single_key_fast_batch(
                         continue;
                     }
                     let g = state.find_or_insert_i64(k, defs)?;
-                    accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                    accumulate_direct_sources(state, g, &inputs, batch, row, charge_enabled)?;
                 }
             }
             Ok(true)
@@ -1200,7 +1261,7 @@ fn try_consume_single_key_fast_batch(
                     if single_count_star {
                         state.accumulators[g].accumulate_row()?;
                     } else {
-                        accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                        accumulate_direct_sources(state, g, &inputs, batch, row, charge_enabled)?;
                     }
                 }
             } else {
@@ -1216,7 +1277,7 @@ fn try_consume_single_key_fast_batch(
                         let lossy = String::from_utf8_lossy(raw);
                         state.find_or_insert_utf8(lossy.as_bytes(), defs)?
                     };
-                    accumulate_direct_sources(state, g, sources, &source_all_present, batch, row, charge_enabled)?;
+                    accumulate_direct_sources(state, g, &inputs, batch, row, charge_enabled)?;
                 }
             }
             Ok(true)
@@ -1248,15 +1309,7 @@ fn try_consume_single_key_fast_batch(
                     if single_count_star {
                         state.accumulators[g as usize].accumulate_row()?;
                     } else {
-                        accumulate_direct_sources(
-                            state,
-                            g as usize,
-                            sources,
-                            &source_all_present,
-                            batch,
-                            row,
-                            charge_enabled,
-                        )?;
+                        accumulate_direct_sources(state, g as usize, &inputs, batch, row, charge_enabled)?;
                     }
                 }
             } else {
@@ -1278,15 +1331,7 @@ fn try_consume_single_key_fast_batch(
                         g = idx as u32;
                         dict_groups[code] = g;
                     }
-                    accumulate_direct_sources(
-                        state,
-                        g as usize,
-                        sources,
-                        &source_all_present,
-                        batch,
-                        row,
-                        charge_enabled,
-                    )?;
+                    accumulate_direct_sources(state, g as usize, &inputs, batch, row, charge_enabled)?;
                 }
             }
             Ok(true)

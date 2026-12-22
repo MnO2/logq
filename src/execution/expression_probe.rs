@@ -1,4 +1,5 @@
 //! Bounded, benchmark-only comparison of a fixed built-in Plus expression.
+use crate::common::position::Position;
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnBatch, ColumnType, TypedColumn};
 use crate::execution::batch_expression::BoundExpression;
@@ -53,6 +54,7 @@ pub fn profile_expressions(config: ExpressionProbeConfig) -> ProbeResult<Express
                 Named::Expression(expression, None),
                 Named::Expression(Expression::Constant(Value::Float(OrderedFloat(0.5))), None),
             ],
+            Position::UNKNOWN,
         );
     }
     let mut bound = BoundExpression::bind(&expression, &schema, &Variables::new(), &registry);
@@ -144,6 +146,7 @@ fn profile_float_arithmetic(config: ExpressionProbeConfig) -> ProbeResult<Expres
             expression = Expression::Function(
                 name.into(),
                 vec![Named::Expression(expression, None), Named::Expression(right, None)],
+                Position::UNKNOWN,
             );
             scalar_steps.push((registry.resolve(name).expect("registered arithmetic fixture"), column));
         }
@@ -579,6 +582,7 @@ mod tests {
                 ),
                 Named::Expression(Expression::Constant(Value::Float(OrderedFloat(0.5))), None),
             ],
+            Position::UNKNOWN,
         );
         let mut bound = BoundExpression::bind(
             &expression,

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::{Value, Variables};
 use crate::execution::stream::{Record, RecordStream};
 use crate::execution::types::{self, Expression, Named};
@@ -49,7 +50,7 @@ fn test_filter_stream() {
     let left = Box::new(types::Expression::Variable(path_expr_host));
     let right = Box::new(types::Expression::Variable(path_expr_const));
     let rel = types::Relation::Equal;
-    let predicate = types::Formula::Predicate(rel, left, right);
+    let predicate = types::Formula::Predicate(rel, left, right, Position::UNKNOWN);
 
     let mut variables: Variables = Variables::default();
     variables.insert("const".to_string(), Value::String("example.com".to_string().into()));
@@ -737,6 +738,7 @@ fn test_row_grace_hash_join_skew_upstream_errors_and_post_error_exhaustion() {
         Relation::MoreThan,
         Box::new(Expression::Variable(path("x"))),
         Box::new(Expression::Variable(path("y"))),
+        Position::UNKNOWN,
     );
     let mut err_left = std::collections::VecDeque::new();
     err_left.push_back(Ok(record_from_pairs(vec![("k", Value::Int(1)), ("x", Value::Int(10))])));
@@ -958,6 +960,7 @@ fn hash_join_residual_reads_outer_variables_in_memory_and_spilled() {
         Relation::MoreThan,
         Box::new(Expression::Variable(path("x"))),
         Box::new(Expression::Variable(path("threshold"))),
+        Position::UNKNOWN,
     );
 
     let pad = "z".repeat(1200);
@@ -1238,8 +1241,8 @@ fn a_pair_of_rows_reads_like_the_merged_row() {
                 // A comparison with a constant looks the column up by itself.
                 let two = || Box::new(Expression::Constant(Value::Int(2)));
                 for formula in [
-                    Formula::Predicate(Relation::Equal, Box::new(variable.clone()), two()),
-                    Formula::Predicate(Relation::Equal, two(), Box::new(variable)),
+                    Formula::Predicate(Relation::Equal, Box::new(variable.clone()), two(), Position::UNKNOWN),
+                    Formula::Predicate(Relation::Equal, two(), Box::new(variable), Position::UNKNOWN),
                 ] {
                     let expected = formula.evaluate_in_env(whole, &registry).unwrap();
                     assert_eq!(formula.evaluate_in_env(pair, &registry).unwrap(), expected, "{path:?}");

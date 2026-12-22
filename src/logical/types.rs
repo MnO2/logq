@@ -1,6 +1,7 @@
 //! The logical plan (`Node`, `Expression`, `Formula`) and its conversion into the physical
 //! plan of `execution::types`. Literals become constants, so JSON fields cannot shadow them.
 
+use crate::common::position::Position;
 use crate::common::types as common;
 use crate::common::types::{DataSource, VariableName};
 use crate::execution::types as execution;
@@ -351,11 +352,11 @@ pub(crate) enum Expression {
     Constant(common::Value),
     Variable(ast::PathExpr),
     Logic(Box<Formula>),
-    Function(String, Vec<Named>),
+    Function(String, Vec<Named>, Position),
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
-    Cast(Box<Expression>, ast::CastType),
+    Cast(Box<Expression>, ast::CastType, Position),
     /// Non-correlated scalar subquery materialized to a single value.
-    Subquery(Box<Node>),
+    Subquery(Box<Node>, Position),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     SimpleCase {
@@ -371,11 +372,12 @@ impl Expression {
             Expression::Constant(value) => Box::new(execution::Expression::Constant(value.clone())),
             Expression::Variable(name) => Box::new(execution::Expression::Variable(name.clone())),
             Expression::Logic(formula) => Box::new(execution::Expression::Logic(formula.physical())),
-            Expression::Function(name, arguments) => {
+            Expression::Function(name, arguments, position) => {
                 let physical_args = arguments.iter().map(|a| *a.physical()).collect();
                 Box::new(execution::Expression::Function(
                     name.to_ascii_lowercase(),
                     physical_args,
+                    *position,
                 ))
             }
             Expression::Branch(branches, else_expr) => {
@@ -388,10 +390,14 @@ impl Expression {
                     else_expr.as_deref().map(Expression::physical),
                 ))
             }
-            Expression::Cast(inner, cast_type) => {
-                Box::new(execution::Expression::Cast(inner.physical(), cast_type.clone()))
+            Expression::Cast(inner, cast_type, position) => Box::new(execution::Expression::Cast(
+                inner.physical(),
+                cast_type.clone(),
+                *position,
+            )),
+            Expression::Subquery(node, position) => {
+                Box::new(execution::Expression::Subquery(node.physical(), *position))
             }
-            Expression::Subquery(node) => Box::new(execution::Expression::Subquery(node.physical())),
             Expression::Coalesce(exprs) => {
                 let physical_exprs = exprs.iter().map(|e| *e.physical()).collect();
                 Box::new(execution::Expression::Coalesce(physical_exprs))
@@ -416,9 +422,9 @@ impl Expression {
     /// EXISTS subqueries (which own independent scopes).
     pub(crate) fn map_children(self, f: &mut impl FnMut(Expression) -> Expression) -> Expression {
         match self {
-            Expression::Constant(_) | Expression::Variable(_) | Expression::Subquery(_) => self,
+            Expression::Constant(_) | Expression::Variable(_) | Expression::Subquery(_, _) => self,
             Expression::Logic(formula) => Expression::Logic(Box::new(formula.map_exprs(f))),
-            Expression::Function(name, args) => Expression::Function(
+            Expression::Function(name, args, position) => Expression::Function(
                 name,
                 args.into_iter()
                     .map(|arg| match arg {
@@ -427,6 +433,7 @@ impl Expression {
                         other => other,
                     })
                     .collect(),
+                position,
             ),
             Expression::Branch(branches, otherwise) => Expression::Branch(
                 branches
@@ -435,7 +442,7 @@ impl Expression {
                     .collect(),
                 otherwise.map(|e| Box::new(f(*e))),
             ),
-            Expression::Cast(inner, ty) => Expression::Cast(Box::new(f(*inner)), ty),
+            Expression::Cast(inner, ty, position) => Expression::Cast(Box::new(f(*inner)), ty, position),
             Expression::Coalesce(exprs) => Expression::Coalesce(exprs.into_iter().map(&mut *f).collect()),
             Expression::NullIf(l, r) => Expression::NullIf(Box::new(f(*l)), Box::new(f(*r))),
             Expression::SimpleCase {
@@ -455,9 +462,9 @@ impl Expression {
     pub(crate) fn is_deterministic(&self, registry: &crate::functions::FunctionRegistry) -> bool {
         match self {
             Expression::Constant(_) | Expression::Variable(_) => true,
-            Expression::Subquery(_) => false,
+            Expression::Subquery(_, _) => false,
             Expression::Logic(formula) => formula.is_deterministic(registry),
-            Expression::Function(name, args) => {
+            Expression::Function(name, args, _) => {
                 registry.is_deterministic(name)
                     && args.iter().all(|arg| match arg {
                         Named::Expression(e, _) | Named::Hidden(e, _) => e.is_deterministic(registry),
@@ -474,7 +481,7 @@ impl Expression {
                     .all(|(cond, val)| cond.is_deterministic(registry) && val.is_deterministic(registry))
                     && otherwise.as_deref().is_none_or(|e| e.is_deterministic(registry))
             }
-            Expression::Cast(inner, _) => inner.is_deterministic(registry),
+            Expression::Cast(inner, _, _) => inner.is_deterministic(registry),
             Expression::Coalesce(exprs) => exprs.iter().all(|e| e.is_deterministic(registry)),
             Expression::NullIf(l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
             Expression::SimpleCase {
@@ -497,26 +504,27 @@ pub(crate) enum Formula {
     InfixOperator(LogicInfixOp, Box<Formula>, Box<Formula>),
     PrefixOperator(LogicPrefixOp, Box<Formula>),
     Constant(bool),
-    Predicate(Relation, Box<Expression>, Box<Expression>),
+    Predicate(Relation, Box<Expression>, Box<Expression>, Position),
     IsNull(Box<Expression>),
     IsNotNull(Box<Expression>),
     IsMissing(Box<Expression>),
     IsNotMissing(Box<Expression>),
     ExpressionPredicate(Box<Expression>),
-    Like(Box<Expression>, Box<Expression>),
-    NotLike(Box<Expression>, Box<Expression>),
-    ILike(Box<Expression>, Box<Expression>),
-    NotILike(Box<Expression>, Box<Expression>),
+    Like(Box<Expression>, Box<Expression>, Position),
+    NotLike(Box<Expression>, Box<Expression>, Position),
+    ILike(Box<Expression>, Box<Expression>, Position),
+    NotILike(Box<Expression>, Box<Expression>, Position),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
-    InSubquery(Box<Expression>, Box<Node>),
-    NotInSubquery(Box<Expression>, Box<Node>),
+    InSubquery(Box<Expression>, Box<Node>, Position),
+    NotInSubquery(Box<Expression>, Box<Node>, Position),
     Exists(Box<Node>),
     Between {
         expr: Box<Expression>,
         lower: Box<Expression>,
         upper: Box<Expression>,
         negated: bool,
+        position: Position,
     },
     /// True iff the current record's out-of-band `slot_group` equals this [`common::SlotGroupId`].
     SlotGroupIs(common::SlotGroupId),
@@ -544,24 +552,35 @@ impl Formula {
             }
             Formula::PrefixOperator(LogicPrefixOp::Not, child) => Box::new(execution::Formula::Not(child.physical())),
             Formula::Constant(b) => Box::new(execution::Formula::Constant(*b)),
-            Formula::Predicate(relation, left_expr, right_expr) => Box::new(execution::Formula::Predicate(
+            Formula::Predicate(relation, left_expr, right_expr, position) => Box::new(execution::Formula::Predicate(
                 relation.physical(),
                 left_expr.physical(),
                 right_expr.physical(),
+                *position,
             )),
             Formula::IsNull(expr) => Box::new(execution::Formula::IsNull(expr.physical())),
             Formula::IsNotNull(expr) => Box::new(execution::Formula::IsNotNull(expr.physical())),
             Formula::IsMissing(expr) => Box::new(execution::Formula::IsMissing(expr.physical())),
             Formula::IsNotMissing(expr) => Box::new(execution::Formula::IsNotMissing(expr.physical())),
             Formula::ExpressionPredicate(expr) => Box::new(execution::Formula::ExpressionPredicate(expr.physical())),
-            Formula::Like(expr, pattern) => Box::new(execution::Formula::Like(expr.physical(), pattern.physical())),
-            Formula::NotLike(expr, pattern) => {
-                Box::new(execution::Formula::NotLike(expr.physical(), pattern.physical()))
+            Formula::Like(expr, pattern, position) => {
+                Box::new(execution::Formula::Like(expr.physical(), pattern.physical(), *position))
             }
-            Formula::ILike(expr, pattern) => Box::new(execution::Formula::ILike(expr.physical(), pattern.physical())),
-            Formula::NotILike(expr, pattern) => {
-                Box::new(execution::Formula::NotILike(expr.physical(), pattern.physical()))
-            }
+            Formula::NotLike(expr, pattern, position) => Box::new(execution::Formula::NotLike(
+                expr.physical(),
+                pattern.physical(),
+                *position,
+            )),
+            Formula::ILike(expr, pattern, position) => Box::new(execution::Formula::ILike(
+                expr.physical(),
+                pattern.physical(),
+                *position,
+            )),
+            Formula::NotILike(expr, pattern, position) => Box::new(execution::Formula::NotILike(
+                expr.physical(),
+                pattern.physical(),
+                *position,
+            )),
             Formula::In(expr, list) => Box::new(execution::Formula::In(
                 expr.physical(),
                 list.iter().map(|item| *item.physical()).collect(),
@@ -570,23 +589,29 @@ impl Formula {
                 expr.physical(),
                 list.iter().map(|item| *item.physical()).collect(),
             )),
-            Formula::InSubquery(expr, subquery) => {
-                Box::new(execution::Formula::InSubquery(expr.physical(), subquery.physical()))
-            }
-            Formula::NotInSubquery(expr, subquery) => {
-                Box::new(execution::Formula::NotInSubquery(expr.physical(), subquery.physical()))
-            }
+            Formula::InSubquery(expr, subquery, position) => Box::new(execution::Formula::InSubquery(
+                expr.physical(),
+                subquery.physical(),
+                *position,
+            )),
+            Formula::NotInSubquery(expr, subquery, position) => Box::new(execution::Formula::NotInSubquery(
+                expr.physical(),
+                subquery.physical(),
+                *position,
+            )),
             Formula::Exists(subquery) => Box::new(execution::Formula::Exists(subquery.physical())),
             Formula::Between {
                 expr,
                 lower,
                 upper,
                 negated,
+                position,
             } => Box::new(execution::Formula::Between {
                 expr: expr.physical(),
                 lower: lower.physical(),
                 upper: upper.physical(),
                 negated: *negated,
+                position: *position,
             }),
             Formula::SlotGroupIs(gid) => Box::new(execution::Formula::SlotGroupIs(*gid)),
         }
@@ -598,14 +623,14 @@ impl Formula {
     pub(crate) fn is_deterministic(&self, registry: &crate::functions::FunctionRegistry) -> bool {
         match self {
             Formula::Constant(_) | Formula::SlotGroupIs(_) => true,
-            Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => false,
+            Formula::InSubquery(_, _, _) | Formula::NotInSubquery(_, _, _) | Formula::Exists(_) => false,
             Formula::InfixOperator(_, l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
             Formula::PrefixOperator(_, inner) => inner.is_deterministic(registry),
-            Formula::Predicate(_, l, r)
-            | Formula::Like(l, r)
-            | Formula::NotLike(l, r)
-            | Formula::ILike(l, r)
-            | Formula::NotILike(l, r) => l.is_deterministic(registry) && r.is_deterministic(registry),
+            Formula::Predicate(_, l, r, _)
+            | Formula::Like(l, r, _)
+            | Formula::NotLike(l, r, _)
+            | Formula::ILike(l, r, _)
+            | Formula::NotILike(l, r, _) => l.is_deterministic(registry) && r.is_deterministic(registry),
             Formula::IsNull(e)
             | Formula::IsNotNull(e)
             | Formula::IsMissing(e)
@@ -626,30 +651,34 @@ impl Formula {
                 Formula::InfixOperator(op, Box::new(l.map_exprs(f)), Box::new(r.map_exprs(f)))
             }
             Formula::PrefixOperator(op, inner) => Formula::PrefixOperator(op, Box::new(inner.map_exprs(f))),
-            Formula::Predicate(rel, l, r) => Formula::Predicate(rel, Box::new(f(*l)), Box::new(f(*r))),
+            Formula::Predicate(rel, l, r, position) => {
+                Formula::Predicate(rel, Box::new(f(*l)), Box::new(f(*r)), position)
+            }
             Formula::IsNull(e) => Formula::IsNull(Box::new(f(*e))),
             Formula::IsNotNull(e) => Formula::IsNotNull(Box::new(f(*e))),
             Formula::IsMissing(e) => Formula::IsMissing(Box::new(f(*e))),
             Formula::IsNotMissing(e) => Formula::IsNotMissing(Box::new(f(*e))),
             Formula::ExpressionPredicate(e) => Formula::ExpressionPredicate(Box::new(f(*e))),
-            Formula::Like(e, p) => Formula::Like(Box::new(f(*e)), Box::new(f(*p))),
-            Formula::NotLike(e, p) => Formula::NotLike(Box::new(f(*e)), Box::new(f(*p))),
-            Formula::ILike(e, p) => Formula::ILike(Box::new(f(*e)), Box::new(f(*p))),
-            Formula::NotILike(e, p) => Formula::NotILike(Box::new(f(*e)), Box::new(f(*p))),
+            Formula::Like(e, p, position) => Formula::Like(Box::new(f(*e)), Box::new(f(*p)), position),
+            Formula::NotLike(e, p, position) => Formula::NotLike(Box::new(f(*e)), Box::new(f(*p)), position),
+            Formula::ILike(e, p, position) => Formula::ILike(Box::new(f(*e)), Box::new(f(*p)), position),
+            Formula::NotILike(e, p, position) => Formula::NotILike(Box::new(f(*e)), Box::new(f(*p)), position),
             Formula::In(e, list) => Formula::In(Box::new(f(*e)), list.into_iter().map(&mut *f).collect()),
             Formula::NotIn(e, list) => Formula::NotIn(Box::new(f(*e)), list.into_iter().map(&mut *f).collect()),
-            Formula::InSubquery(e, sub) => Formula::InSubquery(Box::new(f(*e)), sub),
-            Formula::NotInSubquery(e, sub) => Formula::NotInSubquery(Box::new(f(*e)), sub),
+            Formula::InSubquery(e, sub, position) => Formula::InSubquery(Box::new(f(*e)), sub, position),
+            Formula::NotInSubquery(e, sub, position) => Formula::NotInSubquery(Box::new(f(*e)), sub, position),
             Formula::Between {
                 expr,
                 lower,
                 upper,
                 negated,
+                position,
             } => Formula::Between {
                 expr: Box::new(f(*expr)),
                 lower: Box::new(f(*lower)),
                 upper: Box::new(f(*upper)),
                 negated,
+                position,
             },
             other @ (Formula::Constant(_) | Formula::Exists(_) | Formula::SlotGroupIs(_)) => other,
         }
@@ -660,15 +689,25 @@ impl Formula {
 pub(crate) struct NamedAggregate {
     pub(crate) aggregate: Aggregate,
     pub(crate) name_opt: Option<String>,
+    pub(crate) position: Position,
 }
 
 impl NamedAggregate {
     pub(crate) fn new(aggregate: Aggregate, name_opt: Option<String>) -> Self {
-        NamedAggregate { aggregate, name_opt }
+        NamedAggregate {
+            aggregate,
+            name_opt,
+            position: Position::UNKNOWN,
+        }
+    }
+
+    /// This aggregate as the query writes it at `position`.
+    pub(crate) fn at(self, position: Position) -> Self {
+        NamedAggregate { position, ..self }
     }
 
     pub(crate) fn physical(&self) -> execution::NamedAggregate {
-        execution::NamedAggregate::new(self.aggregate.physical(), self.name_opt.clone())
+        execution::NamedAggregate::new(self.aggregate.physical(), self.name_opt.clone()).at(self.position)
     }
 }
 
@@ -828,6 +867,7 @@ mod test {
             Relation::Equal,
             Box::new(Expression::Variable(path_expr_a.clone())),
             Box::new(Expression::Constant(common::Value::Int(1))),
+            Position::UNKNOWN,
         );
 
         let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -859,6 +899,7 @@ mod test {
             execution::Relation::Equal,
             Box::new(execution::Expression::Variable(path_expr_a.clone())),
             Box::new(execution::Expression::Constant(common::Value::Int(1))),
+            Position::UNKNOWN,
         );
 
         let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -900,6 +941,7 @@ mod test {
             Relation::Equal,
             Box::new(Expression::Variable(path_expr_a.clone())),
             Box::new(Expression::Constant(common::Value::Int(1))),
+            Position::UNKNOWN,
         );
 
         let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -950,6 +992,7 @@ mod test {
             execution::Relation::Equal,
             Box::new(execution::Expression::Variable(path_expr_a.clone())),
             Box::new(execution::Expression::Constant(common::Value::Int(1))),
+            Position::UNKNOWN,
         );
 
         let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);

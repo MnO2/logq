@@ -114,6 +114,7 @@ fn bench_execution_tier_b(c: &mut Criterion) {
                                 "col_i".to_string(),
                             )]))),
                             Box::new(Expression::Constant(Value::Int(500))),
+                            Default::default(),
                         );
                         let variables = ctypes::Variables::default();
                         let mut stream = FilterStream::new(formula, variables, Box::new(source), reg.clone());

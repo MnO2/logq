@@ -32,7 +32,7 @@ Core CI surface:
 - `cargo clippy --all-targets -- -D warnings` (and `--all-features`)
 - `cargo test --all-features`
 - `python3 -m unittest discover -s scripts/bench_e2e -p 'test_*.py'` (when benchmark scripts change)
-- `python3 scripts/architecture_harness.py` (85 architecture contracts, about 40 s; `--suite binding|progress|alignment|optimizer`, `--repeat 5` for thread schedules)
+- `python3 scripts/architecture_harness.py` (90 architecture contracts, about 40 s; `--suite binding|progress|alignment|optimizer|positions`, `--repeat 5` for thread schedules)
 - `./scripts/verify.sh` (`lake build` + `cargo test --all-features` with `LOGQ_REQUIRE_LEAN_MODEL=1`)
 - `python3 scripts/duckdb_diff_fuzz.py --queries 1500 --seed 42` (DuckDB SQL oracle + 5-pipeline differential fuzzing, when `duckdb` CLI is installed)
 
@@ -44,6 +44,7 @@ When changing semantics covered by `lean/` (see `docs/verification.md`), update 
 - A name is looked up once, as the query writes it, and becomes an identity (`ProjectionId`, `KeyId`). Never rewrite a name and look it up again, and never derive a block's output columns outside `logical/binding/`. `Bound` expressions are lowered as they are.
 - Where a clause looks a name up is a row in `Clause::tiers` (`binding/grouping.rs`), not a condition in the clause's code.
 - A column that the planner adds gets its name from `PrivateNames`, or is out of band (`Record::hidden`) beside rows whose fields are unknown. It never reaches a result.
+- An operation carries the `Position` where the query writes it (`src/common/position.rs`), and its error takes it along (`ExpressionError::at`, `AggregateDef::failed`). Hand it on when a plan is rebuilt; `Position::UNKNOWN` is for operations that the query does not write. Diagnostics never search the query's text for a runtime error.
 - What an item in flight does without room in the budget is `Turn::when_refused` (`pipeline/progress.rs`). At most one batch and one chunk that a scan hands on are outside the budget, and one batch for each top-N worker, which reads its own.
 - Every wait of a parallel scan is in the table at the top of `progress.rs`, with the event that ends it. No wait has a timeout, and none is for a pipe's writer. Extend the model in `progress_tests.rs` with a new wait.
 - The consumer of a parallel scan never waits for the window, which only it moves: waiting claims are methods of `progress::Worker`, and the thread that starts workers has `claim_first` only.

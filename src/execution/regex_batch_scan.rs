@@ -339,7 +339,7 @@ fn compile_clause(
     single_alias: Option<&(String, bool)>,
 ) -> Option<RegexClause> {
     match formula {
-        Formula::Predicate(op, lhs, rhs) => {
+        Formula::Predicate(op, lhs, rhs, _) => {
             let (field, effective_op, constant) = match (lhs.as_ref(), rhs.as_ref()) {
                 (Expression::Variable(path), Expression::Constant(val)) => (
                     resolve_regex_field(format, path, variables, single_alias)?,
@@ -377,10 +377,10 @@ fn compile_clause(
                 _ => None,
             }
         }
-        Formula::Like(lhs, rhs)
-        | Formula::NotLike(lhs, rhs)
-        | Formula::ILike(lhs, rhs)
-        | Formula::NotILike(lhs, rhs) => {
+        Formula::Like(lhs, rhs, _)
+        | Formula::NotLike(lhs, rhs, _)
+        | Formula::ILike(lhs, rhs, _)
+        | Formula::NotILike(lhs, rhs, _) => {
             let negated = matches!(formula, Formula::NotLike(..) | Formula::NotILike(..));
             let case_insensitive = matches!(formula, Formula::ILike(..) | Formula::NotILike(..));
             let (Expression::Variable(path), Expression::Constant(Value::String(pattern))) =

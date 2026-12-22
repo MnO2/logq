@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::{Binding, DataSource, Value};
 use crate::logical::types::{Expression, Formula, LogicInfixOp, Relation};
 use crate::syntax::ast::{CastType, PathExpr, PathSegment};
@@ -40,15 +41,15 @@ fn aliased_source(alias: &str) -> Box<Node> {
 
 #[test]
 fn test_extract_conjuncts_single() {
-    let f = Formula::Predicate(Relation::Equal, var("a"), int_const(1));
+    let f = Formula::Predicate(Relation::Equal, var("a"), int_const(1), Position::UNKNOWN);
     let conjuncts = extract_conjuncts(f);
     assert_eq!(conjuncts.len(), 1);
 }
 
 #[test]
 fn test_extract_conjuncts_nested_and() {
-    let a = Formula::Predicate(Relation::Equal, var("a"), int_const(1));
-    let b = Formula::Predicate(Relation::MoreThan, var("b"), int_const(2));
+    let a = Formula::Predicate(Relation::Equal, var("a"), int_const(1), Position::UNKNOWN);
+    let b = Formula::Predicate(Relation::MoreThan, var("b"), int_const(2), Position::UNKNOWN);
     let c = Formula::IsNull(var("c"));
     let and_bc = Formula::InfixOperator(LogicInfixOp::And, Box::new(b), Box::new(c));
     let and_abc = Formula::InfixOperator(LogicInfixOp::And, Box::new(a), Box::new(and_bc));
@@ -79,7 +80,7 @@ fn test_rebuild_conjunction_single() {
 
 #[test]
 fn test_reorder_puts_isnull_before_predicate() {
-    let expensive = Formula::Like(var("user_agent"), str_const("%bot%"));
+    let expensive = Formula::Like(var("user_agent"), str_const("%bot%"), Position::UNKNOWN);
     let cheap = Formula::IsNull(var("a"));
     let and_expr = Formula::InfixOperator(LogicInfixOp::And, Box::new(expensive), Box::new(cheap));
     let reordered = reorder_and_conjuncts(and_expr);
@@ -94,11 +95,13 @@ fn error_free_classifier_accepts_pure_and_rejects_fallible_predicates() {
         Relation::Equal,
         scoped_var("a", "status"),
         int_const(500),
+        Position::UNKNOWN,
     )));
     assert!(is_error_free_formula(&Formula::Predicate(
         Relation::NotEqual,
         scoped_var("b", "tier"),
         str_const("ok"),
+        Position::UNKNOWN,
     )));
     assert!(is_error_free_formula(&Formula::IsMissing(scoped_var("b", "tier"))));
     assert!(is_error_free_formula(&Formula::In(
@@ -110,15 +113,18 @@ fn error_free_classifier_accepts_pure_and_rejects_fallible_predicates() {
         Relation::MoreThan,
         scoped_var("a", "latency"),
         int_const(100),
+        Position::UNKNOWN,
     )));
     assert!(!is_error_free_formula(&Formula::Like(
         scoped_var("a", "msg"),
         str_const("%err%"),
+        Position::UNKNOWN,
     )));
     assert!(!is_error_free_formula(&Formula::Predicate(
         Relation::Equal,
-        Box::new(Expression::Cast(scoped_var("a", "s"), CastType::Int)),
+        Box::new(Expression::Cast(scoped_var("a", "s"), CastType::Int, Position::UNKNOWN)),
         int_const(1),
+        Position::UNKNOWN,
     )));
 }
 
@@ -134,8 +140,18 @@ fn push_filters_below_inner_and_left_join_respects_join_type_and_purity() {
             PathSegment::AttrName("id".into()),
         ]),
     )];
-    let left_pred = Formula::Predicate(Relation::Equal, scoped_var("a", "status"), int_const(500));
-    let right_pred = Formula::Predicate(Relation::Equal, scoped_var("b", "tier"), str_const("err"));
+    let left_pred = Formula::Predicate(
+        Relation::Equal,
+        scoped_var("a", "status"),
+        int_const(500),
+        Position::UNKNOWN,
+    );
+    let right_pred = Formula::Predicate(
+        Relation::Equal,
+        scoped_var("b", "tier"),
+        str_const("err"),
+        Position::UNKNOWN,
+    );
     let both = Formula::InfixOperator(
         LogicInfixOp::And,
         Box::new(left_pred.clone()),
@@ -204,6 +220,7 @@ fn push_filters_below_inner_and_left_join_respects_join_type_and_purity() {
             Relation::MoreThan,
             scoped_var("a", "x"),
             int_const(5),
+            Position::UNKNOWN,
         )),
         Box::new(right_pred),
     );
@@ -238,8 +255,8 @@ fn push_having_below_groupby_pushes_pure_key_predicates_for_total_aggregates() {
         ],
         Box::new(map_node),
     );
-    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
-    let agg_pred = Formula::Predicate(Relation::Equal, var("c"), int_const(2));
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"), Position::UNKNOWN);
+    let agg_pred = Formula::Predicate(Relation::Equal, var("c"), int_const(2), Position::UNKNOWN);
     let having = Formula::InfixOperator(
         LogicInfixOp::And,
         Box::new(key_pred.clone()),
@@ -270,7 +287,7 @@ fn push_having_below_groupby_pushes_pure_key_predicates_for_total_aggregates() {
 #[test]
 fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
     let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
-    let existing_where = Formula::Predicate(Relation::MoreThan, var("x"), int_const(0));
+    let existing_where = Formula::Predicate(Relation::MoreThan, var("x"), int_const(0), Position::UNKNOWN);
     let map_node = Node::Map(
         vec![Named::Expression(*var("k"), Some("k".into()))],
         Box::new(Node::Filter(Box::new(existing_where.clone()), aliased_source("it"))),
@@ -280,7 +297,7 @@ fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
         vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
         Box::new(map_node),
     );
-    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"), Position::UNKNOWN);
 
     let opt = push_having_below_groupby(Node::Filter(Box::new(key_pred.clone()), Box::new(gb)));
     match opt {
@@ -305,8 +322,22 @@ fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
 /// that table, not every pair of rows, under the same rules as for `HashJoin`.
 #[test]
 fn push_filters_below_cross_join_as_below_an_inner_join_without_keys() {
-    let equal = |alias: &str, value: i64| Formula::Predicate(Relation::Equal, scoped_var(alias, "v"), int_const(value));
-    let less = || Formula::Predicate(Relation::LessThan, scoped_var("a", "k"), scoped_var("b", "k"));
+    let equal = |alias: &str, value: i64| {
+        Formula::Predicate(
+            Relation::Equal,
+            scoped_var(alias, "v"),
+            int_const(value),
+            Position::UNKNOWN,
+        )
+    };
+    let less = || {
+        Formula::Predicate(
+            Relation::LessThan,
+            scoped_var("a", "k"),
+            scoped_var("b", "k"),
+            Position::UNKNOWN,
+        )
+    };
     let or_null = |formula: Formula, alias: &str| {
         let is_null = Formula::IsNull(scoped_var(alias, "v"));
         Formula::InfixOperator(LogicInfixOp::Or, Box::new(formula), Box::new(is_null))
@@ -338,7 +369,7 @@ fn push_filters_below_cross_join_as_below_an_inner_join_without_keys() {
     let once = pushed(all(), cross(cross(table("c"), table("a")), table("b")));
     assert_eq!(push_filters_below_joins(once.clone()), once);
     // Behind it, an equality must not hide its error. A name without a table can be of either side.
-    let bare = Formula::Predicate(Relation::Equal, var("v"), int_const(1));
+    let bare = Formula::Predicate(Relation::Equal, var("v"), int_const(1), Position::UNKNOWN);
     for conjuncts in [vec![less(), equal("a", 1)], vec![bare], vec![Formula::Constant(true)]] {
         let plan = filter(rebuild_conjunction(conjuncts), cross(table("a"), table("b")));
         assert_eq!(push_filters_below_joins(plan.clone()), plan);
@@ -398,7 +429,7 @@ fn push_having_below_groupby_composes_with_join_pushdown() {
         vec![NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()))],
         Box::new(map_node),
     );
-    let having = Formula::Predicate(Relation::Equal, var("k"), str_const("ok"));
+    let having = Formula::Predicate(Relation::Equal, var("k"), str_const("ok"), Position::UNKNOWN);
 
     let opt = optimize_plan(Node::Filter(Box::new(having), Box::new(gb)), &Pushdowns::ALL_ON);
     match opt {
@@ -422,7 +453,7 @@ fn push_having_below_groupby_composes_with_join_pushdown() {
 #[test]
 fn push_having_below_groupby_refuses_unsound_cases() {
     let key_path = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
-    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"));
+    let key_pred = Formula::Predicate(Relation::Equal, var("k"), str_const("a"), Position::UNKNOWN);
 
     // 1. Ungrouped aggregate (`keys = []`) must NOT push HAVING (`having_pushdown_ungrouped_unsound`).
     let ungrouped = Node::Filter(
@@ -461,7 +492,12 @@ fn push_having_below_groupby_refuses_unsound_cases() {
         Box::new(Formula::InfixOperator(
             LogicInfixOp::And,
             Box::new(key_pred.clone()),
-            Box::new(Formula::Predicate(Relation::MoreThan, var("m"), int_const(1))),
+            Box::new(Formula::Predicate(
+                Relation::MoreThan,
+                var("m"),
+                int_const(1),
+                Position::UNKNOWN,
+            )),
         )),
         Box::new(Node::GroupBy(
             vec![key_path.clone()],
@@ -495,7 +531,12 @@ fn push_having_below_groupby_refuses_unsound_cases() {
         Box::new(Formula::InfixOperator(
             LogicInfixOp::And,
             Box::new(key_pred.clone()),
-            Box::new(Formula::Predicate(Relation::MoreThan, var("c"), int_const(1))),
+            Box::new(Formula::Predicate(
+                Relation::MoreThan,
+                var("c"),
+                int_const(1),
+                Position::UNKNOWN,
+            )),
         )),
         Box::new(Node::GroupBy(
             vec![key_path.clone()],
@@ -508,7 +549,10 @@ fn push_having_below_groupby_refuses_unsound_cases() {
     );
     match push_having_below_groupby(count_having) {
         Node::Filter(rem, child) => {
-            assert_eq!(*rem, Formula::Predicate(Relation::MoreThan, var("c"), int_const(1)));
+            assert_eq!(
+                *rem,
+                Formula::Predicate(Relation::MoreThan, var("c"), int_const(1), Position::UNKNOWN)
+            );
             match *child {
                 Node::GroupBy(_, _, gb_child) => match *gb_child {
                     Node::Map(_, map_src) => assert!(matches!(*map_src, Node::Filter(..))),
@@ -532,7 +576,10 @@ fn push_having_below_groupby_refuses_unsound_cases() {
             Box::new(Node::Map(
                 vec![
                     Named::Expression(*var("k"), Some("k".into())),
-                    Named::Expression(Expression::Cast(var("x"), CastType::Int), Some("x_int".into())),
+                    Named::Expression(
+                        Expression::Cast(var("x"), CastType::Int, Position::UNKNOWN),
+                        Some("x_int".into()),
+                    ),
                 ],
                 aliased_source("it"),
             )),
@@ -638,7 +685,12 @@ fn push_limit_into_union_all_pushes_limit_and_offset_and_refuses_distinct_or_fil
     let filtered = Node::Limit(
         3,
         Box::new(Node::Filter(
-            Box::new(Formula::Predicate(Relation::Equal, var("x"), int_const(1))),
+            Box::new(Formula::Predicate(
+                Relation::Equal,
+                var("x"),
+                int_const(1),
+                Position::UNKNOWN,
+            )),
             Box::new(Node::Union(
                 aliased_source("a"),
                 aliased_source("b"),
@@ -855,6 +907,7 @@ fn rebuild_conjunction_produces_balanced_tree_for_8000_conjuncts() {
                 Relation::Equal,
                 var("k"),
                 Box::new(Expression::Constant(crate::common::types::Value::Int(i))),
+                Position::UNKNOWN,
             )
         })
         .collect();

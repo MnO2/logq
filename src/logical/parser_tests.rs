@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::syntax::ast::{FromClause, PathSegment, SelectClause};
 use std::sync::Arc;
 
@@ -8,6 +9,7 @@ fn test_parse_logic_expression() {
         ast::BinaryOperator::And,
         Box::new(ast::Expression::Value(ast::Value::Boolean(true))),
         Box::new(ast::Expression::Value(ast::Value::Boolean(false))),
+        Position::UNKNOWN,
     );
 
     let parsing_context = ParsingContext {
@@ -32,6 +34,7 @@ fn test_parse_logic_expression() {
     let before = ast::Expression::UnaryOperator(
         ast::UnaryOperator::Not,
         Box::new(ast::Expression::Value(ast::Value::Boolean(false))),
+        Position::UNKNOWN,
     );
 
     let expected = Box::new(types::Expression::Logic(Box::new(types::Formula::PrefixOperator(
@@ -61,8 +64,10 @@ fn test_parse_value_expression() {
             ast::BinaryOperator::Plus,
             Box::new(ast::Expression::Value(ast::Value::Integral(1))),
             Box::new(ast::Expression::Value(ast::Value::Integral(2))),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
 
     let expected = Box::new(types::Expression::Function(
@@ -75,11 +80,13 @@ fn test_parse_value_expression() {
                         types::Named::Expression(types::Expression::Constant(common::Value::Int(1)), None),
                         types::Named::Expression(types::Expression::Constant(common::Value::Int(2)), None),
                     ],
+                    Position::UNKNOWN,
                 ),
                 None,
             ),
             types::Named::Expression(types::Expression::Constant(common::Value::Int(3)), None),
         ],
+        Position::UNKNOWN,
     ));
 
     let parsing_context = ParsingContext {
@@ -108,6 +115,7 @@ fn test_parse_aggregate() {
                 None,
             )],
             None,
+            Position::UNKNOWN,
         )),
         None,
     );
@@ -136,12 +144,14 @@ fn test_parse_condition() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     );
 
     let expected = Box::new(types::Formula::Predicate(
         types::Relation::Equal,
         Box::new(types::Expression::Variable(path_expr.clone())),
         Box::new(types::Expression::Constant(common::Value::Int(1))),
+        Position::UNKNOWN,
     ));
 
     let parsing_context = ParsingContext {
@@ -172,6 +182,7 @@ fn test_parse_query_with_simple_select_where_with_bindings() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![
@@ -195,6 +206,7 @@ fn test_parse_query_with_simple_select_where_with_bindings() {
         types::Relation::Equal,
         Box::new(types::Expression::Variable(path_expr_a.clone())),
         Box::new(types::Expression::Constant(common::Value::Int(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("a".to_string())]);
@@ -246,6 +258,7 @@ fn test_parse_query_with_simple_select_where_no_from_clause_bindings() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -264,6 +277,7 @@ fn test_parse_query_with_simple_select_where_no_from_clause_bindings() {
         types::Relation::Equal,
         Box::new(types::Expression::Variable(path_expr_a.clone())),
         Box::new(types::Expression::Constant(common::Value::Int(1))),
+        Position::UNKNOWN,
     ));
 
     let expected = types::Node::Map(
@@ -304,6 +318,7 @@ fn test_parse_query_with_group_by() {
                     None,
                 )],
                 None,
+                Position::UNKNOWN,
             )),
             None,
         ),
@@ -314,6 +329,7 @@ fn test_parse_query_with_group_by() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
     let group_by_ref = ast::GroupByReference::new(ast::Expression::Column(path_expr_b.clone()), None);
     let group_by_expr = ast::GroupByExpression::new(vec![group_by_ref], None);
@@ -333,6 +349,7 @@ fn test_parse_query_with_group_by() {
         types::Relation::Equal,
         Box::new(types::Expression::Variable(path_expr_a.clone())),
         Box::new(types::Expression::Constant(common::Value::Int(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -404,6 +421,7 @@ fn test_parse_query_group_by_without_aggregate() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let group_by_ref = ast::GroupByReference::new(ast::Expression::Column(path_expr_b.clone()), None);
@@ -449,6 +467,7 @@ fn test_parse_query_group_by_mismatch_fields() {
                     None,
                 )],
                 None,
+                Position::UNKNOWN,
             )),
             None,
         ),
@@ -491,6 +510,7 @@ fn test_parse_logic_func_call_in_boolean_context() {
             None,
         )],
         None,
+        Position::UNKNOWN,
     );
 
     let parsing_context = ParsingContext {
@@ -509,7 +529,7 @@ fn test_parse_logic_func_call_in_boolean_context() {
     let formula = result.unwrap();
     match *formula {
         types::Formula::ExpressionPredicate(ref expr) => match &**expr {
-            types::Expression::Function(name, _) => {
+            types::Expression::Function(name, _, _) => {
                 assert_eq!(name, "upper");
             }
             _ => panic!("Expected Function expression"),
@@ -560,6 +580,7 @@ fn test_parse_logic_case_when_in_boolean_context() {
                 ast::BinaryOperator::Equal,
                 Box::new(ast::Expression::Column(path_expr_a.clone())),
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+                Position::UNKNOWN,
             ),
             ast::Expression::Value(ast::Value::Boolean(true)),
         )],
@@ -633,6 +654,7 @@ fn test_parse_query_select_value_expression() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -654,6 +676,7 @@ fn test_parse_query_select_value_expression() {
         types::Relation::Equal,
         Box::new(types::Expression::Variable(path_expr_a.clone())),
         Box::new(types::Expression::Constant(common::Value::Int(1))),
+        Position::UNKNOWN,
     ));
 
     // SELECT VALUE a should produce Map(Filter(DataSource))
@@ -857,6 +880,7 @@ fn test_parse_query_left_join_with_equi_predicate_produces_hash_join() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_ax.clone())),
         Box::new(ast::Expression::Column(path_expr_bx.clone())),
+        Position::UNKNOWN,
     );
 
     let from_clause = FromClause::Join {
@@ -952,6 +976,7 @@ fn test_parse_query_left_join_non_equi_falls_back_to_left_join() {
         ast::BinaryOperator::MoreThan,
         Box::new(ast::Expression::Column(path_expr_ax.clone())),
         Box::new(ast::Expression::Column(path_expr_bx.clone())),
+        Position::UNKNOWN,
     );
 
     let from_clause = FromClause::Join {
@@ -1007,6 +1032,7 @@ fn test_equi_predicate_extraction_simple() {
             ast::PathSegment::AttrName("b".to_string()),
             ast::PathSegment::AttrName("id".to_string()),
         ]))),
+        Position::UNKNOWN,
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
     let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
@@ -1027,6 +1053,7 @@ fn test_equi_predicate_extraction_with_residual() {
             ast::PathSegment::AttrName("b".to_string()),
             ast::PathSegment::AttrName("id".to_string()),
         ]))),
+        Position::UNKNOWN,
     );
     let non_equi = ast::Expression::BinaryOperator(
         ast::BinaryOperator::NotEqual,
@@ -1035,8 +1062,14 @@ fn test_equi_predicate_extraction_with_residual() {
             ast::PathSegment::AttrName("x".to_string()),
         ]))),
         Box::new(ast::Expression::Value(ast::Value::Integral(10))),
+        Position::UNKNOWN,
     );
-    let expr = ast::Expression::BinaryOperator(ast::BinaryOperator::And, Box::new(equi), Box::new(non_equi));
+    let expr = ast::Expression::BinaryOperator(
+        ast::BinaryOperator::And,
+        Box::new(equi),
+        Box::new(non_equi),
+        Position::UNKNOWN,
+    );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
     let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
     assert_eq!(equi_keys.len(), 1);
@@ -1058,6 +1091,7 @@ fn test_equi_predicate_extraction_guards_fallible_trailing_residual() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(a_id.clone())),
         Box::new(ast::Expression::Column(b_id.clone())),
+        Position::UNKNOWN,
     );
     let fallible_gt = ast::Expression::BinaryOperator(
         ast::BinaryOperator::MoreThan,
@@ -1066,6 +1100,7 @@ fn test_equi_predicate_extraction_guards_fallible_trailing_residual() {
             ast::PathSegment::AttrName("x".to_string()),
         ]))),
         Box::new(ast::Expression::Value(ast::Value::Integral(10))),
+        Position::UNKNOWN,
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
 
@@ -1076,6 +1111,7 @@ fn test_equi_predicate_extraction_guards_fallible_trailing_residual() {
         ast::BinaryOperator::And,
         Box::new(equi.clone()),
         Box::new(fallible_gt.clone()),
+        Position::UNKNOWN,
     );
     let (keys, residual, needs_absent) = extract_equi_predicates_from_ast(&unguarded, &left_aliases, "b", false);
     assert!(keys.is_empty());
@@ -1098,8 +1134,11 @@ fn test_equi_predicate_extraction_guards_fallible_trailing_residual() {
                 ast::BinaryOperator::And,
                 Box::new(ast::Expression::IsNotNull(Box::new(ast::Expression::Column(b_id)))),
                 Box::new(fallible_gt),
+                Position::UNKNOWN,
             )),
+            Position::UNKNOWN,
         )),
+        Position::UNKNOWN,
     );
     let (keys, residual, needs_absent) = extract_equi_predicates_from_ast(&guarded, &left_aliases, "b", false);
     assert_eq!(keys.len(), 1);
@@ -1118,6 +1157,7 @@ fn test_equi_predicate_no_alias_fallback() {
         Box::new(ast::Expression::Column(ast::PathExpr::new(vec![
             ast::PathSegment::AttrName("y".to_string()),
         ]))),
+        Position::UNKNOWN,
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
     let (equi_keys, _, _) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);
@@ -1137,6 +1177,7 @@ fn test_equi_predicate_swapped_sides() {
             ast::PathSegment::AttrName("a".to_string()),
             ast::PathSegment::AttrName("id".to_string()),
         ]))),
+        Position::UNKNOWN,
     );
     let left_aliases: HashSet<String> = vec!["a".to_string()].into_iter().collect();
     let (equi_keys, residual, needs_absent) = extract_equi_predicates_from_ast(&expr, &left_aliases, "b", true);

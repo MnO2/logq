@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::common;
+use crate::common::position::Position;
 use crate::common::types::Value;
 use ordered_float::OrderedFloat;
 
@@ -681,6 +682,7 @@ pub(crate) struct AggregateDef {
     pub(crate) kind: AccumulatorKind,
     pub(crate) extraction: ExtractionStrategy,
     pub(crate) name: Option<String>,
+    pub(crate) position: Position,
 }
 
 impl AggregateDef {
@@ -745,6 +747,19 @@ impl AggregateDef {
             kind,
             extraction,
             name: na.name_opt.clone(),
+            position: na.position,
+        }
+    }
+
+    /// `error`, raised as a value was added to this aggregate. The aggregate's own error gets its
+    /// place in the query.
+    #[cold]
+    pub(crate) fn failed(&self, error: impl Into<StreamError>) -> StreamError {
+        match error.into() {
+            StreamError::Aggregate(error) if self.position.is_known() => {
+                StreamError::Aggregate(AggregateError::At(self.position, Box::new(error)))
+            }
+            error => error,
         }
     }
 }

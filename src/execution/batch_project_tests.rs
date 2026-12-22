@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::simd::bitmap::Bitmap;
 use crate::simd::padded_vec::PaddedVec;
 use crate::simd::selection::SelectionVector;
@@ -69,6 +70,7 @@ fn failing_row_passes_the_rows_before_it_and_raises_its_error_next() {
                 Named::Expression(field("x"), None),
                 Named::Expression(Expression::Constant(Value::Int(1)), None),
             ],
+            Position::UNKNOWN,
         ),
         Some("y".into()),
     );
@@ -84,7 +86,10 @@ fn failing_row_passes_the_rows_before_it_and_raises_its_error_next() {
     );
 
     // An earlier SELECT-list column of the same row fails first.
-    let cast = Named::Expression(Expression::Cast(Box::new(field("x")), CastType::Int), Some("c".into()));
+    let cast = Named::Expression(
+        Expression::Cast(Box::new(field("x")), CastType::Int, Position::UNKNOWN),
+        Some("c".into()),
+    );
     let mut operator = expression_operator(batch(), vec![cast, plus_one], registry);
     let output = operator.next_batch().unwrap().unwrap();
     assert!(output.selection.is_active(0, 4) && !output.selection.is_active(1, 4));
@@ -123,6 +128,7 @@ fn kernel_failures_keep_row_then_select_list_order_with_row_evaluated_expression
                 .into_iter()
                 .map(|argument| Named::Expression(argument, None))
                 .collect(),
+            Position::UNKNOWN,
         )
     };
     let record = |tag: i64| function("record", vec![Expression::Constant(Value::Int(tag)), field("x")]);
@@ -216,6 +222,7 @@ fn float_chain(mut expression: Expression, constants: &[f64]) -> Expression {
                 Named::Expression(expression, None),
                 Named::Expression(Expression::Constant(Value::Float(value.into())), None),
             ],
+            Position::UNKNOWN,
         );
     }
     expression
@@ -400,7 +407,11 @@ fn float_plus_projection_preserves_overwritten_errors_and_volatile_order() {
             }),
         })
         .unwrap();
-    let record = Expression::Function("record".into(), vec![Named::Expression(field("v"), None)]);
+    let record = Expression::Function(
+        "record".into(),
+        vec![Named::Expression(field("v"), None)],
+        Position::UNKNOWN,
+    );
     let mut operator = expression_operator(
         float_batch(),
         vec![
@@ -423,6 +434,7 @@ fn float_plus_projection_preserves_overwritten_errors_and_volatile_order() {
                 Expression::Cast(
                     Box::new(Expression::Constant(Value::String("bad".into()))),
                     CastType::Int,
+                    Position::UNKNOWN,
                 ),
                 Some("n".into()),
             ),
@@ -459,7 +471,7 @@ fn mixed_projection_moves_passthrough_after_computed_readers() {
         vec![
             Named::Expression(field("payload"), Some("original".into())),
             Named::Expression(
-                Expression::Cast(Box::new(field("payload")), CastType::Varchar),
+                Expression::Cast(Box::new(field("payload")), CastType::Varchar, Position::UNKNOWN),
                 Some("computed".into()),
             ),
             Named::Expression(field("payload"), Some("again".into())),
@@ -502,7 +514,11 @@ fn mixed_projection_preserves_overwritten_effects_and_row_order() {
             }),
         })
         .unwrap();
-    let expression = Expression::Function("record".into(), vec![Named::Expression(field("x"), None)]);
+    let expression = Expression::Function(
+        "record".into(),
+        vec![Named::Expression(field("x"), None)],
+        Position::UNKNOWN,
+    );
     let batch = ColumnBatch {
         columns: vec![crate::execution::json_batch_scan::typed_column(vec![
             Value::Int(1),
@@ -544,7 +560,7 @@ fn mixed_projection_does_not_skip_overwritten_errors() {
         batch,
         vec![
             Named::Expression(
-                Expression::Cast(Box::new(field("x")), CastType::Int),
+                Expression::Cast(Box::new(field("x")), CastType::Int, Position::UNKNOWN),
                 Some("alias".into()),
             ),
             Named::Expression(field("x"), Some("alias".into())),

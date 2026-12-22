@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 
 #[track_caller]
 fn assert_full_parse<T: std::fmt::Debug>(result: nom::IResult<&str, T>, context: &str) -> T {
@@ -158,8 +159,10 @@ fn test_condition_expression() {
             ast::BinaryOperator::Plus,
             Box::new(ast::Expression::Column(path_expr_a.clone())),
             Box::new(ast::Expression::Column(path_expr_b.clone())),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
 
     assert_eq!(expression("a+b = 3"), Ok(("", ans)));
@@ -170,8 +173,10 @@ fn test_condition_expression() {
             ast::BinaryOperator::Plus,
             Box::new(ast::Expression::Value(ast::Value::Integral(1))),
             Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
 
     assert_eq!(expression("1 + 3 > 3"), Ok(("", ans)));
@@ -182,8 +187,10 @@ fn test_condition_expression() {
             ast::BinaryOperator::Minus,
             Box::new(ast::Expression::Value(ast::Value::Integral(1))),
             Box::new(ast::Expression::Value(ast::Value::Integral(4))),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
 
     assert_eq!(expression("1-4 !=3"), Ok(("", ans)));
@@ -197,8 +204,10 @@ fn test_value_expression() {
             ast::BinaryOperator::Plus,
             Box::new(ast::Expression::Value(ast::Value::Integral(1))),
             Box::new(ast::Expression::Value(ast::Value::Integral(2))),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
     assert_eq!(expression("1 + 2 + 3"), Ok(("", ans)));
 
@@ -210,14 +219,18 @@ fn test_value_expression() {
                 ast::BinaryOperator::Times,
                 Box::new(ast::Expression::Value(ast::Value::Integral(3))),
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+                Position::UNKNOWN,
             )),
             Box::new(ast::Expression::BinaryOperator(
                 ast::BinaryOperator::Divide,
                 Box::new(ast::Expression::Value(ast::Value::Integral(3))),
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+                Position::UNKNOWN,
             )),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(5))),
+        Position::UNKNOWN,
     );
 
     assert_eq!(expression("3*1 + 3/1 - (5)"), Ok(("", ans)));
@@ -234,7 +247,9 @@ fn test_expression_term() {
         Box::new(ast::Expression::UnaryOperator(
             ast::UnaryOperator::Not,
             Box::new(ast::Expression::Value(ast::Value::Boolean(true))),
+            Position::UNKNOWN,
         )),
+        Position::UNKNOWN,
     );
     assert_eq!(expression("true and not true"), Ok(("", ans)));
 
@@ -244,12 +259,15 @@ fn test_expression_term() {
             ast::BinaryOperator::Equal,
             Box::new(ast::Expression::Column(path_expr_a.clone())),
             Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::BinaryOperator(
             ast::BinaryOperator::Equal,
             Box::new(ast::Expression::Column(path_expr_b.clone())),
             Box::new(ast::Expression::Value(ast::Value::Integral(2))),
+            Position::UNKNOWN,
         )),
+        Position::UNKNOWN,
     );
     assert_eq!(expression("a = 1 and b = 2"), Ok(("", ans)));
 }
@@ -291,6 +309,7 @@ fn test_select_value_statement() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
     let table_reference = ast::TableReference::new(path_expr, None, None);
@@ -324,6 +343,7 @@ fn test_select_statement() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
     let table_reference = ast::TableReference::new(path_expr, None, None);
@@ -349,6 +369,7 @@ fn test_select_statement() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let group_by_ref_a = ast::GroupByReference::new(ast::Expression::Column(path_expr_a.clone()), None);
@@ -358,6 +379,7 @@ fn test_select_statement() {
         ast::BinaryOperator::MoreThan,
         Box::new(ast::Expression::Column(path_expr_c.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
 
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
@@ -392,6 +414,7 @@ fn test_func_call() {
             ast::SelectExpression::Expression(Box::new(ast::Expression::Column(path_expr_c.clone())), None),
         ],
         None,
+        Position::UNKNOWN,
     );
 
     assert_eq!(func_call("foo(a, 1, c)"), Ok(("", ans)));
@@ -408,12 +431,14 @@ fn test_func_call() {
                         None,
                     )],
                     None,
+                    Position::UNKNOWN,
                 )),
                 None,
             ),
             ast::SelectExpression::Expression(Box::new(ast::Expression::Column(path_expr_c.clone())), None),
         ],
         None,
+        Position::UNKNOWN,
     );
 
     assert_eq!(func_call("foo(a, bar(1), c)"), Ok(("", ans)));
@@ -425,6 +450,7 @@ fn test_func_call() {
             None,
         )],
         None,
+        Position::UNKNOWN,
     );
 
     assert_eq!(func_call("percentile_disc(1.0)"), Ok(("", ans)));
@@ -446,6 +472,7 @@ fn test_select_statement_with_func_call() {
                     None,
                 )],
                 None,
+                Position::UNKNOWN,
             )),
             None,
         ),
@@ -456,6 +483,7 @@ fn test_select_statement_with_func_call() {
         ast::BinaryOperator::Equal,
         Box::new(ast::Expression::Column(path_expr_a.clone())),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+        Position::UNKNOWN,
     ));
     let path_expr = PathExpr::new(vec![PathSegment::AttrName("it".to_string())]);
     let table_reference = ast::TableReference::new(path_expr, None, None);
@@ -547,6 +575,7 @@ fn test_group_by_expression() {
             ast::SelectExpression::Expression(Box::new(ast::Expression::Column(path_expr_a.clone())), None),
         ],
         None,
+        Position::UNKNOWN,
     );
 
     let group_by_ref_a = ast::GroupByReference::new(func_call_expr, Some("t".to_string()));
@@ -606,6 +635,7 @@ fn test_select_statement_with_within_group() {
                 Some(ast::WithinGroupClause::new(ast::OrderByExpression::new(vec![
                     ast::OrderingTerm::new(path_expr_b.clone(), "asc"),
                 ]))),
+                Position::UNKNOWN,
             )),
             None,
         ),
@@ -652,6 +682,7 @@ fn test_select_statement_with_as() {
                     None,
                 )],
                 None,
+                Position::UNKNOWN,
             )),
             Some("bb".to_string()),
         ),
@@ -660,6 +691,7 @@ fn test_select_statement_with_as() {
                 ast::BinaryOperator::Plus,
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
+                Position::UNKNOWN,
             )),
             Some("cc".to_string()),
         ),
@@ -748,9 +780,12 @@ fn test_parse_expression_at_precedence() {
                 ast::BinaryOperator::Times,
                 Box::new(ast::Expression::Value(ast::Value::Integral(1))),
                 Box::new(ast::Expression::Value(ast::Value::Integral(2))),
+                Position::UNKNOWN,
             )),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Value(ast::Value::Integral(3))),
+        Position::UNKNOWN,
     );
 
     assert_eq!(expected, ans);
@@ -766,8 +801,8 @@ fn operator_precedence_levels() {
     let col = |name: &str| E::Column(PathExpr::new(vec![PathSegment::AttrName(name.to_string())]));
     let int = |i: i64| E::Value(ast::Value::Integral(i));
     let string = |s: &str| E::Value(ast::Value::StringLiteral(s.to_string()));
-    let bin = |op: Op, l: E, r: E| E::BinaryOperator(op, Box::new(l), Box::new(r));
-    let negate = |e: E| E::UnaryOperator(ast::UnaryOperator::Not, Box::new(e));
+    let bin = |op: Op, l: E, r: E| E::BinaryOperator(op, Box::new(l), Box::new(r), Position::UNKNOWN);
+    let negate = |e: E| E::UnaryOperator(ast::UnaryOperator::Not, Box::new(e), Position::UNKNOWN);
     let parse = |text: &str| {
         let (rest, e) = expression(text).unwrap();
         assert_eq!(rest, "", "`{text}`: unconsumed input");
@@ -785,13 +820,21 @@ fn operator_precedence_levels() {
     );
     assert_eq!(
         parse("s || 'z' like 'x%'"),
-        E::Like(Box::new(bin(Op::Concat, col("s"), string("z"))), Box::new(string("x%")))
+        E::Like(
+            Box::new(bin(Op::Concat, col("s"), string("z"))),
+            Box::new(string("x%")),
+            Position::UNKNOWN
+        )
     );
     // The pattern and the bounds are arithmetic expressions; the AND of BETWEEN is not the
     // connective.
     assert_eq!(
         parse("s not like 'x' || '%'"),
-        E::NotLike(Box::new(col("s")), Box::new(bin(Op::Concat, string("x"), string("%"))))
+        E::NotLike(
+            Box::new(col("s")),
+            Box::new(bin(Op::Concat, string("x"), string("%"))),
+            Position::UNKNOWN
+        )
     );
     assert_eq!(
         parse("a between b - 1 and b + 1 and c"),
@@ -800,7 +843,8 @@ fn operator_precedence_levels() {
             E::Between(
                 Box::new(col("a")),
                 Box::new(bin(Op::Minus, col("b"), int(1))),
-                Box::new(bin(Op::Plus, col("b"), int(1)))
+                Box::new(bin(Op::Plus, col("b"), int(1))),
+                Position::UNKNOWN
             ),
             col("c")
         )
@@ -837,11 +881,19 @@ fn operator_precedence_levels() {
     );
     assert_eq!(
         parse("a < b like c"),
-        bin(Op::LessThan, col("a"), E::Like(Box::new(col("b")), Box::new(col("c"))))
+        bin(
+            Op::LessThan,
+            col("a"),
+            E::Like(Box::new(col("b")), Box::new(col("c")), Position::UNKNOWN)
+        )
     );
     assert_eq!(
         parse("a like b = c"),
-        bin(Op::Equal, E::Like(Box::new(col("a")), Box::new(col("b"))), col("c"))
+        bin(
+            Op::Equal,
+            E::Like(Box::new(col("a")), Box::new(col("b")), Position::UNKNOWN),
+            col("c")
+        )
     );
     assert_eq!(
         parse("a is null is missing"),
@@ -853,7 +905,8 @@ fn operator_precedence_levels() {
         negate(E::Between(
             Box::new(bin(Op::Plus, col("a"), int(1))),
             Box::new(int(2)),
-            Box::new(int(3))
+            Box::new(int(3)),
+            Position::UNKNOWN
         ))
     );
     assert_eq!(
@@ -1008,7 +1061,7 @@ fn test_string_literal_case_preserved() {
         Ok((_, stmt)) => {
             if let Some(where_expr) = stmt.where_expr_opt {
                 match where_expr.expr {
-                    ast::Expression::BinaryOperator(_, _, right) => match *right {
+                    ast::Expression::BinaryOperator(_, _, right, _) => match *right {
                         ast::Expression::Value(ast::Value::StringLiteral(s)) => {
                             assert_eq!(s, "Alice");
                         }
@@ -1135,6 +1188,7 @@ fn test_string_concat_parsing() {
         ast::BinaryOperator::Concat,
         Box::new(ast::Expression::Column(path_expr_a)),
         Box::new(ast::Expression::Column(path_expr_b)),
+        Position::UNKNOWN,
     );
     assert_eq!(expr, expected);
 }
@@ -1152,8 +1206,10 @@ fn test_string_concat_chained() {
             ast::BinaryOperator::Concat,
             Box::new(ast::Expression::Column(path_expr_a)),
             Box::new(ast::Expression::Column(path_expr_b)),
+            Position::UNKNOWN,
         )),
         Box::new(ast::Expression::Column(path_expr_c)),
+        Position::UNKNOWN,
     );
     assert_eq!(expr, expected);
 }
@@ -1174,6 +1230,7 @@ fn test_like_expression_structure() {
     let expected = ast::Expression::Like(
         Box::new(ast::Expression::Column(path_expr_a)),
         Box::new(ast::Expression::Value(ast::Value::StringLiteral("%foo%".to_string()))),
+        Position::UNKNOWN,
     );
     let expr = assert_full_parse(expression("a like \"%foo%\""), "a like");
     assert_eq!(expr, expected);
@@ -1185,6 +1242,7 @@ fn test_not_like_expression_structure() {
     let expected = ast::Expression::NotLike(
         Box::new(ast::Expression::Column(path_expr_a)),
         Box::new(ast::Expression::Value(ast::Value::StringLiteral("%foo%".to_string()))),
+        Position::UNKNOWN,
     );
     let expr = assert_full_parse(expression("a not like \"%foo%\""), "a not like");
     assert_eq!(expr, expected);
@@ -1254,6 +1312,7 @@ fn test_between_expression_structure() {
         Box::new(ast::Expression::Column(path_expr_a)),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
         Box::new(ast::Expression::Value(ast::Value::Integral(10))),
+        Position::UNKNOWN,
     );
     let expr = assert_full_parse(expression("a between 1 and 10"), "a between 1 and 10");
     assert_eq!(expr, expected);
@@ -1266,6 +1325,7 @@ fn test_not_between_expression_structure() {
         Box::new(ast::Expression::Column(path_expr_a)),
         Box::new(ast::Expression::Value(ast::Value::Integral(1))),
         Box::new(ast::Expression::Value(ast::Value::Integral(10))),
+        Position::UNKNOWN,
     );
     let expr = assert_full_parse(expression("a not between 1 and 10"), "a not between 1 and 10");
     assert_eq!(expr, expected);
@@ -1342,7 +1402,7 @@ fn test_coalesce_parsing() {
     // coalesce parses as a FuncCall through the existing func_call parser
     let expr = assert_full_parse(expression("coalesce(a, b)"), "coalesce(a, b)");
     match expr {
-        ast::Expression::FuncCall(name, args, _) => {
+        ast::Expression::FuncCall(name, args, _, _) => {
             assert_eq!(name, "coalesce");
             assert_eq!(args.len(), 2);
         }
@@ -1354,7 +1414,7 @@ fn test_coalesce_parsing() {
 fn test_coalesce_three_args_parsing() {
     let expr = assert_full_parse(expression("coalesce(a, b, c)"), "coalesce(a, b, c)");
     match expr {
-        ast::Expression::FuncCall(name, args, _) => {
+        ast::Expression::FuncCall(name, args, _, _) => {
             assert_eq!(name, "coalesce");
             assert_eq!(args.len(), 3);
         }
@@ -1366,7 +1426,7 @@ fn test_coalesce_three_args_parsing() {
 fn test_nullif_parsing() {
     let expr = assert_full_parse(expression("nullif(a, b)"), "nullif(a, b)");
     match expr {
-        ast::Expression::FuncCall(name, args, _) => {
+        ast::Expression::FuncCall(name, args, _, _) => {
             assert_eq!(name, "nullif");
             assert_eq!(args.len(), 2);
         }
@@ -1404,7 +1464,11 @@ fn test_nullif_in_where() {
 fn test_cast_parsing() {
     let expr = assert_full_parse(expression("cast(a as int)"), "cast(a as int)");
     let path_expr_a = PathExpr::new(vec![PathSegment::AttrName("a".to_string())]);
-    let expected = ast::Expression::Cast(Box::new(ast::Expression::Column(path_expr_a)), ast::CastType::Int);
+    let expected = ast::Expression::Cast(
+        Box::new(ast::Expression::Column(path_expr_a)),
+        ast::CastType::Int,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr, expected);
 }
 
@@ -1412,7 +1476,11 @@ fn test_cast_parsing() {
 fn test_cast_parsing_uppercase() {
     let expr = assert_full_parse(expression("CAST(a AS VARCHAR)"), "CAST(a AS VARCHAR)");
     let path_expr_a = PathExpr::new(vec![PathSegment::AttrName("a".to_string())]);
-    let expected = ast::Expression::Cast(Box::new(ast::Expression::Column(path_expr_a)), ast::CastType::Varchar);
+    let expected = ast::Expression::Cast(
+        Box::new(ast::Expression::Column(path_expr_a)),
+        ast::CastType::Varchar,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr, expected);
 }
 
@@ -1420,7 +1488,7 @@ fn test_cast_parsing_uppercase() {
 fn test_cast_float_type() {
     let expr = assert_full_parse(expression("cast(a as float)"), "cast(a as float)");
     match expr {
-        ast::Expression::Cast(_, ast::CastType::Float) => {}
+        ast::Expression::Cast(_, ast::CastType::Float, _) => {}
         other => panic!("Expected Cast with Float, got {:?}", other),
     }
 }
@@ -1429,7 +1497,7 @@ fn test_cast_float_type() {
 fn test_cast_boolean_type() {
     let expr = assert_full_parse(expression("cast(a as boolean)"), "cast(a as boolean)");
     match expr {
-        ast::Expression::Cast(_, ast::CastType::Boolean) => {}
+        ast::Expression::Cast(_, ast::CastType::Boolean, _) => {}
         other => panic!("Expected Cast with Boolean, got {:?}", other),
     }
 }
@@ -1438,7 +1506,7 @@ fn test_cast_boolean_type() {
 fn test_cast_bool_alias() {
     let expr = assert_full_parse(expression("cast(a as bool)"), "cast(a as bool)");
     match expr {
-        ast::Expression::Cast(_, ast::CastType::Boolean) => {}
+        ast::Expression::Cast(_, ast::CastType::Boolean, _) => {}
         other => panic!("Expected Cast with Boolean, got {:?}", other),
     }
 }
@@ -1447,7 +1515,7 @@ fn test_cast_bool_alias() {
 fn test_cast_integer_alias() {
     let expr = assert_full_parse(expression("cast(a as integer)"), "cast(a as integer)");
     match expr {
-        ast::Expression::Cast(_, ast::CastType::Int) => {}
+        ast::Expression::Cast(_, ast::CastType::Int, _) => {}
         other => panic!("Expected Cast with Int, got {:?}", other),
     }
 }
@@ -1456,7 +1524,7 @@ fn test_cast_integer_alias() {
 fn test_cast_string_alias() {
     let expr = assert_full_parse(expression("cast(a as string)"), "cast(a as string)");
     match expr {
-        ast::Expression::Cast(_, ast::CastType::Varchar) => {}
+        ast::Expression::Cast(_, ast::CastType::Varchar, _) => {}
         other => panic!("Expected Cast with Varchar, got {:?}", other),
     }
 }
@@ -1479,7 +1547,7 @@ fn cast_to_timestamp_and_its_datetime_alias_parse() {
         assert!(rest.trim().is_empty(), "{sql}: unconsumed {rest:?}");
         assert_eq!(
             expr,
-            ast::Expression::Cast(column(inner), ast::CastType::Timestamp),
+            ast::Expression::Cast(column(inner), ast::CastType::Timestamp, Position::UNKNOWN),
             "{sql}"
         );
     }
@@ -1746,7 +1814,7 @@ fn test_parse_in_subquery_and_exists() {
     if let ast::Query::Select(stmt) = in_sub.1 {
         assert!(matches!(
             stmt.where_expr_opt.unwrap().expr,
-            ast::Expression::InSubquery(_, _)
+            ast::Expression::InSubquery(_, _, _)
         ));
     } else {
         panic!("expected Select");
@@ -1757,7 +1825,7 @@ fn test_parse_in_subquery_and_exists() {
     if let ast::Query::Select(stmt) = not_in_sub.1 {
         assert!(matches!(
             stmt.where_expr_opt.unwrap().expr,
-            ast::Expression::NotInSubquery(_, _)
+            ast::Expression::NotInSubquery(_, _, _)
         ));
     } else {
         panic!("expected Select");
@@ -1767,11 +1835,11 @@ fn test_parse_in_subquery_and_exists() {
     assert_eq!(exists.0, "");
     if let ast::Query::Select(stmt) = exists.1 {
         match stmt.where_expr_opt.unwrap().expr {
-            ast::Expression::BinaryOperator(ast::BinaryOperator::And, l, r) => {
+            ast::Expression::BinaryOperator(ast::BinaryOperator::And, l, r, _) => {
                 assert!(matches!(*l, ast::Expression::Exists(_)));
                 assert!(matches!(
                     *r,
-                    ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner)
+                    ast::Expression::UnaryOperator(ast::UnaryOperator::Not, inner, _)
                         if matches!(*inner, ast::Expression::Exists(_))
                 ));
             }

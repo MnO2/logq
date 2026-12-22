@@ -1,6 +1,7 @@
 //! The abstract syntax tree produced by the parser: queries and set operations, SELECT
 //! statements, FROM clauses with joins, expressions, paths and literals.
 
+use crate::common::position::Position;
 use crate::common::types::VariableName;
 use ordered_float::OrderedFloat;
 use std::fmt;
@@ -242,28 +243,28 @@ pub(crate) struct CaseWhenExpression {
 pub(crate) enum Expression {
     Column(PathExpr),
     Value(Value),
-    BinaryOperator(BinaryOperator, Box<Expression>, Box<Expression>),
-    UnaryOperator(UnaryOperator, Box<Expression>),
-    FuncCall(FuncName, Vec<SelectExpression>, Option<WithinGroupClause>),
-    DistinctFuncCall(FuncName, Vec<SelectExpression>),
+    BinaryOperator(BinaryOperator, Box<Expression>, Box<Expression>, Position),
+    UnaryOperator(UnaryOperator, Box<Expression>, Position),
+    FuncCall(FuncName, Vec<SelectExpression>, Option<WithinGroupClause>, Position),
+    DistinctFuncCall(FuncName, Vec<SelectExpression>, Position),
     CaseWhenExpression(CaseWhenExpression),
     IsNull(Box<Expression>),
     IsNotNull(Box<Expression>),
     IsMissing(Box<Expression>),
     IsNotMissing(Box<Expression>),
-    Like(Box<Expression>, Box<Expression>),
-    NotLike(Box<Expression>, Box<Expression>),
-    ILike(Box<Expression>, Box<Expression>),
-    NotILike(Box<Expression>, Box<Expression>),
+    Like(Box<Expression>, Box<Expression>, Position),
+    NotLike(Box<Expression>, Box<Expression>, Position),
+    ILike(Box<Expression>, Box<Expression>, Position),
+    NotILike(Box<Expression>, Box<Expression>, Position),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
-    InSubquery(Box<Expression>, Box<Query>),
-    NotInSubquery(Box<Expression>, Box<Query>),
+    InSubquery(Box<Expression>, Box<Query>, Position),
+    NotInSubquery(Box<Expression>, Box<Query>, Position),
     Exists(Box<Query>),
-    Between(Box<Expression>, Box<Expression>, Box<Expression>), // expr BETWEEN lo AND hi
-    NotBetween(Box<Expression>, Box<Expression>, Box<Expression>), // expr NOT BETWEEN lo AND hi
-    Cast(Box<Expression>, CastType),
-    Subquery(Box<Query>), // A parenthesized Query used as a scalar expression
+    Between(Box<Expression>, Box<Expression>, Box<Expression>, Position), // expr BETWEEN lo AND hi
+    NotBetween(Box<Expression>, Box<Expression>, Box<Expression>, Position), // expr NOT BETWEEN lo AND hi
+    Cast(Box<Expression>, CastType, Position),
+    Subquery(Box<Query>, Position), // A parenthesized Query used as a scalar expression
 }
 
 impl Expression {
@@ -275,35 +276,35 @@ impl Expression {
     /// `logical::expr_match::same_expression`).
     pub(crate) fn for_each_child<'a>(&'a self, mut f: impl FnMut(&'a Expression)) {
         match self {
-            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
-            Expression::BinaryOperator(_, l, r)
-            | Expression::Like(l, r)
-            | Expression::NotLike(l, r)
-            | Expression::ILike(l, r)
-            | Expression::NotILike(l, r) => {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_, _) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r, _)
+            | Expression::Like(l, r, _)
+            | Expression::NotLike(l, r, _)
+            | Expression::ILike(l, r, _)
+            | Expression::NotILike(l, r, _) => {
                 f(l);
                 f(r);
             }
-            Expression::UnaryOperator(_, inner)
+            Expression::UnaryOperator(_, inner, _)
             | Expression::IsNull(inner)
             | Expression::IsNotNull(inner)
             | Expression::IsMissing(inner)
             | Expression::IsNotMissing(inner)
-            | Expression::Cast(inner, _)
-            | Expression::InSubquery(inner, _)
-            | Expression::NotInSubquery(inner, _) => f(inner),
+            | Expression::Cast(inner, _, _)
+            | Expression::InSubquery(inner, _, _)
+            | Expression::NotInSubquery(inner, _, _) => f(inner),
             Expression::In(inner, list) | Expression::NotIn(inner, list) => {
                 f(inner);
                 for item in list {
                     f(item);
                 }
             }
-            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+            Expression::Between(v, lo, hi, _) | Expression::NotBetween(v, lo, hi, _) => {
                 f(v);
                 f(lo);
                 f(hi);
             }
-            Expression::FuncCall(_, args, within) => {
+            Expression::FuncCall(_, args, within, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner);
@@ -313,7 +314,7 @@ impl Expression {
                     f(&within.ordering_term.expr);
                 }
             }
-            Expression::DistinctFuncCall(_, args) => {
+            Expression::DistinctFuncCall(_, args, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner);
@@ -338,35 +339,35 @@ impl Expression {
     /// Fallibly visit every direct child [`Expression`] by shared reference (not descending into subqueries).
     pub(crate) fn try_for_each_child<E>(&self, mut f: impl FnMut(&Expression) -> Result<(), E>) -> Result<(), E> {
         match self {
-            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
-            Expression::BinaryOperator(_, l, r)
-            | Expression::Like(l, r)
-            | Expression::NotLike(l, r)
-            | Expression::ILike(l, r)
-            | Expression::NotILike(l, r) => {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_, _) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r, _)
+            | Expression::Like(l, r, _)
+            | Expression::NotLike(l, r, _)
+            | Expression::ILike(l, r, _)
+            | Expression::NotILike(l, r, _) => {
                 f(l)?;
                 f(r)?;
             }
-            Expression::UnaryOperator(_, inner)
+            Expression::UnaryOperator(_, inner, _)
             | Expression::IsNull(inner)
             | Expression::IsNotNull(inner)
             | Expression::IsMissing(inner)
             | Expression::IsNotMissing(inner)
-            | Expression::Cast(inner, _)
-            | Expression::InSubquery(inner, _)
-            | Expression::NotInSubquery(inner, _) => f(inner)?,
+            | Expression::Cast(inner, _, _)
+            | Expression::InSubquery(inner, _, _)
+            | Expression::NotInSubquery(inner, _, _) => f(inner)?,
             Expression::In(inner, list) | Expression::NotIn(inner, list) => {
                 f(inner)?;
                 for item in list {
                     f(item)?;
                 }
             }
-            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+            Expression::Between(v, lo, hi, _) | Expression::NotBetween(v, lo, hi, _) => {
                 f(v)?;
                 f(lo)?;
                 f(hi)?;
             }
-            Expression::FuncCall(_, args, within) => {
+            Expression::FuncCall(_, args, within, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner)?;
@@ -376,7 +377,7 @@ impl Expression {
                     f(&within.ordering_term.expr)?;
                 }
             }
-            Expression::DistinctFuncCall(_, args) => {
+            Expression::DistinctFuncCall(_, args, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner)?;
@@ -405,35 +406,35 @@ impl Expression {
         mut f: impl FnMut(&mut Expression) -> Result<(), E>,
     ) -> Result<(), E> {
         match self {
-            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_) => {}
-            Expression::BinaryOperator(_, l, r)
-            | Expression::Like(l, r)
-            | Expression::NotLike(l, r)
-            | Expression::ILike(l, r)
-            | Expression::NotILike(l, r) => {
+            Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_, _) | Expression::Exists(_) => {}
+            Expression::BinaryOperator(_, l, r, _)
+            | Expression::Like(l, r, _)
+            | Expression::NotLike(l, r, _)
+            | Expression::ILike(l, r, _)
+            | Expression::NotILike(l, r, _) => {
                 f(l)?;
                 f(r)?;
             }
-            Expression::UnaryOperator(_, inner)
+            Expression::UnaryOperator(_, inner, _)
             | Expression::IsNull(inner)
             | Expression::IsNotNull(inner)
             | Expression::IsMissing(inner)
             | Expression::IsNotMissing(inner)
-            | Expression::Cast(inner, _)
-            | Expression::InSubquery(inner, _)
-            | Expression::NotInSubquery(inner, _) => f(inner)?,
+            | Expression::Cast(inner, _, _)
+            | Expression::InSubquery(inner, _, _)
+            | Expression::NotInSubquery(inner, _, _) => f(inner)?,
             Expression::In(inner, list) | Expression::NotIn(inner, list) => {
                 f(inner)?;
                 for item in list {
                     f(item)?;
                 }
             }
-            Expression::Between(v, lo, hi) | Expression::NotBetween(v, lo, hi) => {
+            Expression::Between(v, lo, hi, _) | Expression::NotBetween(v, lo, hi, _) => {
                 f(v)?;
                 f(lo)?;
                 f(hi)?;
             }
-            Expression::FuncCall(_, args, within) => {
+            Expression::FuncCall(_, args, within, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner)?;
@@ -443,7 +444,7 @@ impl Expression {
                     f(&mut within.ordering_term.expr)?;
                 }
             }
-            Expression::DistinctFuncCall(_, args) => {
+            Expression::DistinctFuncCall(_, args, _) => {
                 for arg in args {
                     if let SelectExpression::Expression(inner, _) = arg {
                         f(inner)?;
@@ -476,22 +477,29 @@ impl Expression {
             SelectExpression::Expression(inner, alias) => Ok(SelectExpression::Expression(Box::new(f(*inner)?), alias)),
         };
         Ok(match self {
-            leaf @ (Expression::Column(_) | Expression::Value(_) | Expression::Subquery(_) | Expression::Exists(_)) => {
-                leaf
+            leaf @ (Expression::Column(_)
+            | Expression::Value(_)
+            | Expression::Subquery(_, _)
+            | Expression::Exists(_)) => leaf,
+            Expression::BinaryOperator(op, l, r, position) => {
+                Expression::BinaryOperator(op, Box::new(f(*l)?), Box::new(f(*r)?), position)
             }
-            Expression::BinaryOperator(op, l, r) => Expression::BinaryOperator(op, Box::new(f(*l)?), Box::new(f(*r)?)),
-            Expression::UnaryOperator(op, inner) => Expression::UnaryOperator(op, Box::new(f(*inner)?)),
-            Expression::Like(l, r) => Expression::Like(Box::new(f(*l)?), Box::new(f(*r)?)),
-            Expression::NotLike(l, r) => Expression::NotLike(Box::new(f(*l)?), Box::new(f(*r)?)),
-            Expression::ILike(l, r) => Expression::ILike(Box::new(f(*l)?), Box::new(f(*r)?)),
-            Expression::NotILike(l, r) => Expression::NotILike(Box::new(f(*l)?), Box::new(f(*r)?)),
+            Expression::UnaryOperator(op, inner, position) => {
+                Expression::UnaryOperator(op, Box::new(f(*inner)?), position)
+            }
+            Expression::Like(l, r, position) => Expression::Like(Box::new(f(*l)?), Box::new(f(*r)?), position),
+            Expression::NotLike(l, r, position) => Expression::NotLike(Box::new(f(*l)?), Box::new(f(*r)?), position),
+            Expression::ILike(l, r, position) => Expression::ILike(Box::new(f(*l)?), Box::new(f(*r)?), position),
+            Expression::NotILike(l, r, position) => Expression::NotILike(Box::new(f(*l)?), Box::new(f(*r)?), position),
             Expression::IsNull(inner) => Expression::IsNull(Box::new(f(*inner)?)),
             Expression::IsNotNull(inner) => Expression::IsNotNull(Box::new(f(*inner)?)),
             Expression::IsMissing(inner) => Expression::IsMissing(Box::new(f(*inner)?)),
             Expression::IsNotMissing(inner) => Expression::IsNotMissing(Box::new(f(*inner)?)),
-            Expression::Cast(inner, ty) => Expression::Cast(Box::new(f(*inner)?), ty),
-            Expression::InSubquery(inner, q) => Expression::InSubquery(Box::new(f(*inner)?), q),
-            Expression::NotInSubquery(inner, q) => Expression::NotInSubquery(Box::new(f(*inner)?), q),
+            Expression::Cast(inner, ty, position) => Expression::Cast(Box::new(f(*inner)?), ty, position),
+            Expression::InSubquery(inner, q, position) => Expression::InSubquery(Box::new(f(*inner)?), q, position),
+            Expression::NotInSubquery(inner, q, position) => {
+                Expression::NotInSubquery(Box::new(f(*inner)?), q, position)
+            }
             Expression::In(inner, list) => Expression::In(
                 Box::new(f(*inner)?),
                 list.into_iter().map(&mut f).collect::<Result<Vec<_>, _>>()?,
@@ -500,13 +508,13 @@ impl Expression {
                 Box::new(f(*inner)?),
                 list.into_iter().map(&mut f).collect::<Result<Vec<_>, _>>()?,
             ),
-            Expression::Between(v, lo, hi) => {
-                Expression::Between(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?))
+            Expression::Between(v, lo, hi, position) => {
+                Expression::Between(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?), position)
             }
-            Expression::NotBetween(v, lo, hi) => {
-                Expression::NotBetween(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?))
+            Expression::NotBetween(v, lo, hi, position) => {
+                Expression::NotBetween(Box::new(f(*v)?), Box::new(f(*lo)?), Box::new(f(*hi)?), position)
             }
-            Expression::FuncCall(name, args, within) => {
+            Expression::FuncCall(name, args, within, position) => {
                 let mut mapped_args = Vec::with_capacity(args.len());
                 for arg in args {
                     mapped_args.push(map_se(arg, &mut f)?);
@@ -518,14 +526,14 @@ impl Expression {
                     }]))),
                     None => None,
                 };
-                Expression::FuncCall(name, mapped_args, mapped_within)
+                Expression::FuncCall(name, mapped_args, mapped_within, position)
             }
-            Expression::DistinctFuncCall(name, args) => {
+            Expression::DistinctFuncCall(name, args, position) => {
                 let mut mapped_args = Vec::with_capacity(args.len());
                 for arg in args {
                     mapped_args.push(map_se(arg, &mut f)?);
                 }
-                Expression::DistinctFuncCall(name, mapped_args)
+                Expression::DistinctFuncCall(name, mapped_args, position)
             }
             Expression::CaseWhenExpression(cwe) => {
                 let operand = cwe.operand.map(|e| f(*e).map(Box::new)).transpose()?;

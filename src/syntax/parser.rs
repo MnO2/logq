@@ -7,6 +7,7 @@
 //! application rejects queries with unconsumed input.
 
 use super::ast;
+use crate::common::position::Position;
 use ordered_float::OrderedFloat;
 use std::str::FromStr;
 
@@ -127,7 +128,7 @@ fn fold_balanced(op: ast::BinaryOperator, terms: &mut [Option<ast::Expression>])
     let (left_slice, right_slice) = terms.split_at_mut(mid);
     let left = fold_balanced(op.clone(), left_slice);
     let right = fold_balanced(op.clone(), right_slice);
-    ast::Expression::BinaryOperator(op, Box::new(left), Box::new(right))
+    ast::Expression::BinaryOperator(op, Box::new(left), Box::new(right), Position::UNKNOWN)
 }
 
 /// Skip zero or more whitespace characters and SQL comments (`-- ...` to end of line,
@@ -429,6 +430,7 @@ fn within_group_clause(i: &str) -> IResult<&str, ast::WithinGroupClause, nom::er
 }
 
 fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
+    let position = Position::of(i);
     let (rest, (func_name, _, (distinct_opt, select_expr_list_opt, _), within_group_opt)) = tuple((
         identifier,
         ws0,
@@ -451,11 +453,14 @@ fn func_call(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>>
         if within_group_opt.is_some() {
             return Err(nom::Err::Failure(Error::new(rest, ErrorKind::Tag)));
         }
-        Ok((rest, ast::Expression::DistinctFuncCall(func_name.to_string(), args)))
+        Ok((
+            rest,
+            ast::Expression::DistinctFuncCall(func_name.to_string(), args, position),
+        ))
     } else {
         Ok((
             rest,
-            ast::Expression::FuncCall(func_name.to_string(), args, within_group_opt),
+            ast::Expression::FuncCall(func_name.to_string(), args, within_group_opt, position),
         ))
     }
 }
@@ -468,6 +473,7 @@ fn select_column_reference(i: &str) -> IResult<&str, ast::PathExpr, nom::error::
 /// `((SELECT 1), 2)` are parsed once instead of retrying `query_inner` and `expression`.
 fn parenthesized_expr_or_subquery(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
+    let position = Position::of(i);
     let (i, _) = tag("(")(i)?;
     let (i, _) = ws0(i)?;
     let (i, inner) = if starts_with_query_keyword(i) {
@@ -475,12 +481,12 @@ fn parenthesized_expr_or_subquery(i: &str) -> IResult<&str, ast::Expression, nom
             nom::Err::Error(err) => nom::Err::Failure(err),
             other => other,
         })?;
-        (i, ast::Expression::Subquery(Box::new(q)))
+        (i, ast::Expression::Subquery(Box::new(q), position))
     } else {
         let (i, expr) = expression(i)?;
-        if let ast::Expression::Subquery(q) = expr {
+        if let ast::Expression::Subquery(q, _) = expr {
             let (i, q) = query_tail_with_intersect(i, *q, true)?;
-            (i, ast::Expression::Subquery(Box::new(q)))
+            (i, ast::Expression::Subquery(Box::new(q), position))
         } else {
             (i, expr)
         }
@@ -1053,6 +1059,7 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
 
 fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
     let (i, _) = ws0(i)?;
+    let position = Position::of(i);
     let (i, _) = tag_no_case("cast")(i)?;
     let (i, _) = ws0(i)?;
     let (i, _) = tag("(")(i)?;
@@ -1075,7 +1082,7 @@ fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<
     ))(i)?;
     let (i, _) = ws0(i)?;
     let (i, _) = tag(")")(i)?;
-    Ok((i, ast::Expression::Cast(Box::new(expr), cast_type)))
+    Ok((i, ast::Expression::Cast(Box::new(expr), cast_type, position)))
 }
 
 fn exists_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {
@@ -1215,6 +1222,7 @@ fn parse_postfix_like<'a>(
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = ws0(input)?.0;
+    let position = Position::of(i);
     // Check for NOT LIKE / NOT ILIKE first (before LIKE / ILIKE)
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = ws1(i) {
@@ -1222,13 +1230,16 @@ fn parse_postfix_like<'a>(
                 let (i, _) = keyword_boundary(i)?;
                 let (i, _) = ws0(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
-                return Ok((i, ast::Expression::NotILike(Box::new(expr), Box::new(pattern))));
+                return Ok((
+                    i,
+                    ast::Expression::NotILike(Box::new(expr), Box::new(pattern), position),
+                ));
             }
             if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
                 let (i, _) = keyword_boundary(i)?;
                 let (i, _) = ws0(i)?;
                 let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
-                return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern))));
+                return Ok((i, ast::Expression::NotLike(Box::new(expr), Box::new(pattern), position)));
             }
         }
     }
@@ -1236,13 +1247,13 @@ fn parse_postfix_like<'a>(
         let (i, _) = keyword_boundary(i)?;
         let (i, _) = ws0(i)?;
         let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
-        return Ok((i, ast::Expression::ILike(Box::new(expr), Box::new(pattern))));
+        return Ok((i, ast::Expression::ILike(Box::new(expr), Box::new(pattern), position)));
     }
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("like")(i) {
         let (i, _) = keyword_boundary(i)?;
         let (i, _) = ws0(i)?;
         let (i, pattern) = parse_predicate_operand(i, precedence_table)?;
-        return Ok((i, ast::Expression::Like(Box::new(expr), Box::new(pattern))));
+        return Ok((i, ast::Expression::Like(Box::new(expr), Box::new(pattern), position)));
     }
     Ok((input, expr))
 }
@@ -1252,6 +1263,7 @@ fn parse_postfix_in<'a>(
     expr: ast::Expression,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = ws0(input)?.0;
+    let position = Position::of(i);
     // Check NOT IN first
     let (i, negated) = if let Ok((i2, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i3, _)) = ws1(i2) {
@@ -1292,26 +1304,38 @@ fn parse_postfix_in<'a>(
             other => other,
         })?;
         return if negated {
-            Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
+            Ok((
+                i_end,
+                ast::Expression::NotInSubquery(Box::new(expr), Box::new(q), position),
+            ))
         } else {
-            Ok((i_end, ast::Expression::InSubquery(Box::new(expr), Box::new(q))))
+            Ok((
+                i_end,
+                ast::Expression::InSubquery(Box::new(expr), Box::new(q), position),
+            ))
         };
     }
     let (i, first) = expression(i)?;
-    let (i, first) = if let ast::Expression::Subquery(q) = first {
+    let (i, first) = if let ast::Expression::Subquery(q, first_position) = first {
         let (i_tail, q) = query_tail_with_intersect(i, *q, true)?;
         let (i_ws, _) = ws0(i_tail)?;
         if let Ok((i_end, _)) = tag::<&str, &str, nom::error::Error<&str>>(")")(i_ws) {
             return if negated {
-                Ok((i_end, ast::Expression::NotInSubquery(Box::new(expr), Box::new(q))))
+                Ok((
+                    i_end,
+                    ast::Expression::NotInSubquery(Box::new(expr), Box::new(q), position),
+                ))
             } else {
-                Ok((i_end, ast::Expression::InSubquery(Box::new(expr), Box::new(q))))
+                Ok((
+                    i_end,
+                    ast::Expression::InSubquery(Box::new(expr), Box::new(q), position),
+                ))
             };
         }
         if i_tail.len() != i.len() {
             return Err(nom::Err::Error(Error::new(i_ws, ErrorKind::Tag)));
         }
-        (i_ws, ast::Expression::Subquery(Box::new(q)))
+        (i_ws, ast::Expression::Subquery(Box::new(q), first_position))
     } else {
         (i, first)
     };
@@ -1340,6 +1364,7 @@ fn parse_postfix_between<'a>(
     precedence_table: &HashMap<&str, (u32, bool)>,
 ) -> IResult<&'a str, ast::Expression, nom::error::Error<&'a str>> {
     let i = ws0(input)?.0;
+    let position = Position::of(i);
     // Check for NOT BETWEEN first
     if let Ok((i, _)) = tag_no_case::<&str, &str, nom::error::Error<&str>>("not")(i) {
         if let Ok((i, _)) = ws1(i) {
@@ -1353,7 +1378,7 @@ fn parse_postfix_between<'a>(
                 let (i, hi) = parse_predicate_operand(i, precedence_table)?;
                 return Ok((
                     i,
-                    ast::Expression::NotBetween(Box::new(expr), Box::new(lo), Box::new(hi)),
+                    ast::Expression::NotBetween(Box::new(expr), Box::new(lo), Box::new(hi), position),
                 ));
             }
         }
@@ -1366,7 +1391,10 @@ fn parse_postfix_between<'a>(
         let (i, _) = terminated(tag_no_case("and"), keyword_boundary)(i)?;
         let (i, _) = ws0(i)?;
         let (i, hi) = parse_predicate_operand(i, precedence_table)?;
-        return Ok((i, ast::Expression::Between(Box::new(expr), Box::new(lo), Box::new(hi))));
+        return Ok((
+            i,
+            ast::Expression::Between(Box::new(expr), Box::new(lo), Box::new(hi), position),
+        ));
     }
     Ok((input, expr))
 }
@@ -1395,19 +1423,23 @@ fn parse_expression_at_precedence<'a>(
             parse_expression_at_precedence(rest, NOT_PRECEDENCE.max(current_precedence), precedence_table)?;
         (
             rest,
-            ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(operand)),
+            ast::Expression::UnaryOperator(ast::UnaryOperator::Not, Box::new(operand), Position::UNKNOWN),
         )
     } else if let Ok((rest, op)) = prefix_sign(i0) {
         let (rest, operand) =
             parse_expression_at_precedence(rest, UNARY_PRECEDENCE.max(current_precedence), precedence_table)?;
-        (rest, ast::Expression::UnaryOperator(op, Box::new(operand)))
+        (
+            rest,
+            ast::Expression::UnaryOperator(op, Box::new(operand), Position::of(ws0(i0)?.0)),
+        )
     } else {
         parse_expression_atom(i0)?
     };
     let mut chain = ChainGuard::new();
     let mut logical_run: Option<(ast::BinaryOperator, Vec<Option<ast::Expression>>)> = None;
     loop {
-        if let Ok((i2, op)) = preceded(ws0, parse_expression_op)(i1) {
+        let operator = ws0(i1).and_then(|(at, ())| parse_expression_op(at).map(|parsed| (Position::of(at), parsed)));
+        if let Ok((position, (i2, op))) = operator {
             let (op_precedence, op_left_associative) = match precedence_table.get(op) {
                 Some(&v) => v,
                 None => {
@@ -1453,7 +1485,7 @@ fn parse_expression_at_precedence<'a>(
                 if let Some((prev_op, mut prev_terms)) = logical_run.take() {
                     expr = fold_balanced(prev_op, &mut prev_terms);
                 }
-                expr = ast::Expression::BinaryOperator(op_enum, Box::new(expr), Box::new(b));
+                expr = ast::Expression::BinaryOperator(op_enum, Box::new(expr), Box::new(b), position);
             }
 
             i1 = i3;

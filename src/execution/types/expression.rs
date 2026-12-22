@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::common;
+use crate::common::position::Position;
 use crate::common::types::{Value, VariableName, Variables};
 use crate::execution::stream::Record;
 use crate::functions::{FunctionRegistry, Volatility};
@@ -45,10 +46,10 @@ pub enum Expression {
     Constant(Value),
     Logic(Box<Formula>),
     Variable(PathExpr),
-    Function(String, Vec<Named>),
+    Function(String, Vec<Named>, Position),
     Branch(Vec<(Box<Formula>, Box<Expression>)>, Option<Box<Expression>>),
-    Cast(Box<Expression>, CastType),
-    Subquery(Box<Node>),
+    Cast(Box<Expression>, CastType, Position),
+    Subquery(Box<Node>, Position),
     Coalesce(Vec<Expression>),
     NullIf(Box<Expression>, Box<Expression>),
     SimpleCase {
@@ -231,7 +232,7 @@ impl Expression {
                 }
                 Ok(env.at(path_expr))
             }
-            Expression::Function(name, arguments) => {
+            Expression::Function(name, arguments, position) => {
                 let mut values: Vec<Value> = Vec::with_capacity(arguments.len());
                 for arg in arguments.iter() {
                     match arg {
@@ -250,7 +251,7 @@ impl Expression {
                     }
                 }
 
-                registry.evaluate(name, &values)
+                registry.evaluate(name, &values).map_err(|error| error.at(*position))
             }
             Expression::Branch(branches, else_expr) => {
                 for (formula, then_expr) in branches {
@@ -264,14 +265,14 @@ impl Expression {
                     None => Ok(Value::Null),
                 }
             }
-            Expression::Cast(inner, cast_type) => {
+            Expression::Cast(inner, cast_type, position) => {
                 let val = inner.expression_value_in_env(env, registry)?;
-                cast_value(val, cast_type)
+                cast_value(val, cast_type).map_err(|error| error.at(*position))
             }
             // `Node::materialize_subqueries` replaces every scalar subquery with its value before
             // a stream is built, so none reaches row evaluation. Evaluating it here with this
             // row's variables would let the row's fields shadow the subquery's own columns.
-            Expression::Subquery(_) => Err(ExpressionError::InvalidArguments),
+            Expression::Subquery(_, _) => Err(ExpressionError::InvalidArguments),
             Expression::Coalesce(exprs) => {
                 if exprs.is_empty() {
                     return Ok(Value::Null);
@@ -464,21 +465,21 @@ pub enum Formula {
     And(Box<Formula>, Box<Formula>),
     Or(Box<Formula>, Box<Formula>),
     Not(Box<Formula>),
-    Predicate(Relation, Box<Expression>, Box<Expression>),
+    Predicate(Relation, Box<Expression>, Box<Expression>, Position),
     IsNull(Box<Expression>),
     IsNotNull(Box<Expression>),
     IsMissing(Box<Expression>),
     IsNotMissing(Box<Expression>),
     SlotGroupIs(crate::common::types::SlotGroupId),
     ExpressionPredicate(Box<Expression>),
-    Like(Box<Expression>, Box<Expression>),
-    NotLike(Box<Expression>, Box<Expression>),
-    ILike(Box<Expression>, Box<Expression>),
-    NotILike(Box<Expression>, Box<Expression>),
+    Like(Box<Expression>, Box<Expression>, Position),
+    NotLike(Box<Expression>, Box<Expression>, Position),
+    ILike(Box<Expression>, Box<Expression>, Position),
+    NotILike(Box<Expression>, Box<Expression>, Position),
     In(Box<Expression>, Vec<Expression>),
     NotIn(Box<Expression>, Vec<Expression>),
-    InSubquery(Box<Expression>, Box<Node>),
-    NotInSubquery(Box<Expression>, Box<Node>),
+    InSubquery(Box<Expression>, Box<Node>, Position),
+    NotInSubquery(Box<Expression>, Box<Node>, Position),
     Exists(Box<Node>),
     InSet {
         expr: Box<Expression>,
@@ -490,6 +491,7 @@ pub enum Formula {
         lower: Box<Expression>,
         upper: Box<Expression>,
         negated: bool,
+        position: Position,
     },
 }
 
@@ -647,7 +649,7 @@ impl Formula {
             Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
                 is_simple(e)
             }
-            Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => is_simple(l) && is_simple(r),
+            Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r, _) => is_simple(l) && is_simple(r),
             Formula::In(e, list) | Formula::NotIn(e, list) => is_simple(e) && list.iter().all(is_simple),
             Formula::InSet { expr, .. } => is_simple(expr),
             Formula::Not(inner) => inner.is_error_free(),
@@ -662,14 +664,14 @@ impl Formula {
 pub(crate) fn collect_formula_var_paths(formula: &Formula, out: &mut Vec<PathExpr>) {
     fn collect_expr(expr: &Expression, out: &mut Vec<PathExpr>) {
         match expr {
-            Expression::Constant(_) | Expression::Subquery(_) => {}
+            Expression::Constant(_) | Expression::Subquery(_, _) => {}
             Expression::Variable(path) => {
                 if !out.contains(path) {
                     out.push(path.clone());
                 }
             }
             Expression::Logic(f) => collect_formula_var_paths(f, out),
-            Expression::Function(_, args) => {
+            Expression::Function(_, args, _) => {
                 for arg in args {
                     if let Named::Expression(e, _) = arg {
                         collect_expr(e, out);
@@ -685,7 +687,7 @@ pub(crate) fn collect_formula_var_paths(formula: &Formula, out: &mut Vec<PathExp
                     collect_expr(e, out);
                 }
             }
-            Expression::Cast(inner, _) => collect_expr(inner, out),
+            Expression::Cast(inner, _, _) => collect_expr(inner, out),
             Expression::Coalesce(exprs) => {
                 for e in exprs {
                     collect_expr(e, out);
@@ -719,11 +721,11 @@ pub(crate) fn collect_formula_var_paths(formula: &Formula, out: &mut Vec<PathExp
             collect_formula_var_paths(r, out);
         }
         Formula::Not(inner) => collect_formula_var_paths(inner, out),
-        Formula::Predicate(_, l, r)
-        | Formula::Like(l, r)
-        | Formula::NotLike(l, r)
-        | Formula::ILike(l, r)
-        | Formula::NotILike(l, r) => {
+        Formula::Predicate(_, l, r, _)
+        | Formula::Like(l, r, _)
+        | Formula::NotLike(l, r, _)
+        | Formula::ILike(l, r, _)
+        | Formula::NotILike(l, r, _) => {
             collect_expr(l, out);
             collect_expr(r, out);
         }
@@ -733,8 +735,8 @@ pub(crate) fn collect_formula_var_paths(formula: &Formula, out: &mut Vec<PathExp
         | Formula::IsNotMissing(e)
         | Formula::ExpressionPredicate(e)
         | Formula::InSet { expr: e, .. }
-        | Formula::InSubquery(e, _)
-        | Formula::NotInSubquery(e, _) => collect_expr(e, out),
+        | Formula::InSubquery(e, _, _)
+        | Formula::NotInSubquery(e, _, _) => collect_expr(e, out),
         Formula::Between { expr, lower, upper, .. } => {
             collect_expr(expr, out);
             collect_expr(lower, out);
@@ -816,7 +818,7 @@ pub(crate) fn formula_error_free_with_summaries(
                 }
                 Some(out)
             }
-            Expression::Cast(inner, cast_type) => {
+            Expression::Cast(inner, cast_type, _) => {
                 if let Expression::Constant(v) = inner.as_ref() {
                     return cast_value(v.clone(), cast_type)
                         .ok()
@@ -845,7 +847,7 @@ pub(crate) fn formula_error_free_with_summaries(
                     _ => None,
                 }
             }
-            Expression::Function(name, args) => {
+            Expression::Function(name, args, _) => {
                 let kernel = registry.builtin_kernel(name)?;
                 let eval_arg = |arg: &Named| match arg {
                     Named::Expression(e, _) => expr_summary(e, registry, resolve_var),
@@ -1115,7 +1117,7 @@ pub(crate) fn formula_error_free_with_summaries(
                     _ => None,
                 }
             }
-            Expression::Subquery(_) => None,
+            Expression::Subquery(_, _) => None,
         }
     }
 
@@ -1139,13 +1141,14 @@ pub(crate) fn formula_error_free_with_summaries(
         Formula::IsNull(e) | Formula::IsNotNull(e) | Formula::IsMissing(e) | Formula::IsNotMissing(e) => {
             expr_summary(e, registry, resolve_var).is_some()
         }
-        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r) => {
+        Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r, _) => {
             expr_summary(l, registry, resolve_var).is_some() && expr_summary(r, registry, resolve_var).is_some()
         }
         Formula::Predicate(
             Relation::LessThan | Relation::LessEqual | Relation::MoreThan | Relation::GreaterEqual,
             l,
             r,
+            _,
         ) => matches!(
             (
                 expr_summary(l, registry, resolve_var),
@@ -1162,8 +1165,8 @@ pub(crate) fn formula_error_free_with_summaries(
             (Some(es), Some(ls), Some(us))
                 if vm::is_order_compatible(es.mask, ls.mask) && vm::is_order_compatible(es.mask, us.mask)
         ),
-        Formula::Like(e, p) | Formula::NotLike(e, p) => like_safe(e, p, false),
-        Formula::ILike(e, p) | Formula::NotILike(e, p) => like_safe(e, p, true),
+        Formula::Like(e, p, _) | Formula::NotLike(e, p, _) => like_safe(e, p, false),
+        Formula::ILike(e, p, _) | Formula::NotILike(e, p, _) => like_safe(e, p, true),
         Formula::In(e, list) | Formula::NotIn(e, list) => {
             expr_summary(e, registry, resolve_var).is_some()
                 && list
@@ -1251,14 +1254,15 @@ impl Formula {
                 let child = child_formula.evaluate_in_env(env, registry)?;
                 Ok(child.map(|b| !b))
             }
-            Formula::Predicate(relation, left_formula, right_formula) => {
+            Formula::Predicate(relation, left_formula, right_formula, position) => {
+                let failed = |error: ExpressionError| error.at(*position);
                 // Fast path: Variable op Constant — avoid expression_value overhead
                 // by looking up the variable directly and comparing by reference.
                 match (left_formula.as_ref(), right_formula.as_ref()) {
                     (Expression::Variable(pe), Expression::Constant(constant)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
                             match env.named(name) {
-                                Some(val) => return Ok(relation.compare_ref(val, constant)?),
+                                Some(val) => return Ok(relation.compare_ref(val, constant).map_err(failed)?),
                                 None => return Ok(None), // Missing
                             }
                         }
@@ -1266,15 +1270,15 @@ impl Formula {
                     (Expression::Constant(constant), Expression::Variable(pe)) if pe.path_segments.len() == 1 => {
                         if let PathSegment::AttrName(ref name) = pe.path_segments[0] {
                             match env.named(name) {
-                                Some(val) => return Ok(relation.compare_ref(constant, val)?),
+                                Some(val) => return Ok(relation.compare_ref(constant, val).map_err(failed)?),
                                 None => return Ok(None),
                             }
                         }
                     }
                     _ => {}
                 }
-                let result = relation.apply_in_env(env, left_formula, right_formula, registry)?;
-                Ok(result)
+                let result = relation.apply_in_env(env, left_formula, right_formula, registry);
+                Ok(result.map_err(failed)?)
             }
             Formula::Constant(value) => Ok(Some(*value)),
             Formula::IsNull(expr) => {
@@ -1302,10 +1306,10 @@ impl Formula {
                     _ => Ok(Some(true)), // non-null, non-missing values are truthy
                 }
             }
-            Formula::Like(expr, pattern_expr)
-            | Formula::NotLike(expr, pattern_expr)
-            | Formula::ILike(expr, pattern_expr)
-            | Formula::NotILike(expr, pattern_expr) => {
+            Formula::Like(expr, pattern_expr, position)
+            | Formula::NotLike(expr, pattern_expr, position)
+            | Formula::ILike(expr, pattern_expr, position)
+            | Formula::NotILike(expr, pattern_expr, position) => {
                 let negated = matches!(self, Formula::NotLike(..) | Formula::NotILike(..));
                 let case_insensitive = matches!(self, Formula::ILike(..) | Formula::NotILike(..));
                 let val = expr.expression_value_in_env(env, registry)?;
@@ -1314,9 +1318,10 @@ impl Formula {
                     (Value::Null, _) | (_, Value::Null) => Ok(None),
                     (Value::Missing, _) | (_, Value::Missing) => Ok(None),
                     (Value::String(s), Value::String(p)) => {
-                        Ok(Some(eval_like_match(s, p, case_insensitive)? != negated))
+                        let matches = eval_like_match(s, p, case_insensitive).map_err(|error| error.at(*position))?;
+                        Ok(Some(matches != negated))
                     }
-                    _ => Err(EvaluateError::Expression(ExpressionError::TypeMismatch)),
+                    _ => Err(ExpressionError::TypeMismatch.at(*position).into()),
                 }
             }
             Formula::In(expr, list) => {
@@ -1368,28 +1373,30 @@ impl Formula {
                 lower,
                 upper,
                 negated,
+                position,
             } => {
+                let failed = |error: ExpressionError| error.at(*position);
                 let val = expr.expression_value_in_env(env, registry)?;
                 let lo = lower.expression_value_in_env(env, registry)?;
                 if !*negated {
-                    let ge = Relation::GreaterEqual.compare_ref(&val, &lo)?;
+                    let ge = Relation::GreaterEqual.compare_ref(&val, &lo).map_err(failed)?;
                     if ge == Some(false) {
                         return Ok(Some(false));
                     }
                     let hi = upper.expression_value_in_env(env, registry)?;
-                    let le = Relation::LessEqual.compare_ref(&val, &hi)?;
+                    let le = Relation::LessEqual.compare_ref(&val, &hi).map_err(failed)?;
                     Ok(match (ge, le) {
                         (_, Some(false)) => Some(false),
                         (Some(true), Some(true)) => Some(true),
                         _ => None,
                     })
                 } else {
-                    let lt = Relation::LessThan.compare_ref(&val, &lo)?;
+                    let lt = Relation::LessThan.compare_ref(&val, &lo).map_err(failed)?;
                     if lt == Some(true) {
                         return Ok(Some(true));
                     }
                     let hi = upper.expression_value_in_env(env, registry)?;
-                    let gt = Relation::MoreThan.compare_ref(&val, &hi)?;
+                    let gt = Relation::MoreThan.compare_ref(&val, &hi).map_err(failed)?;
                     Ok(match (lt, gt) {
                         (_, Some(true)) => Some(true),
                         (Some(false), Some(false)) => Some(false),
@@ -1397,13 +1404,14 @@ impl Formula {
                     })
                 }
             }
-            Formula::InSubquery(expr, subquery) | Formula::NotInSubquery(expr, subquery) => {
+            Formula::InSubquery(expr, subquery, position) | Formula::NotInSubquery(expr, subquery, position) => {
                 let negated = matches!(self, Formula::NotInSubquery(..));
                 let empty_vars = Variables::new();
                 let mem = crate::execution::memory::MemoryTracker::default();
                 let err_tracker = crate::execution::datasource::ErrorTracker::default();
                 let set = crate::execution::semi_join::SemiJoinSet::build(
                     subquery,
+                    *position,
                     &empty_vars,
                     registry,
                     1,
@@ -1459,8 +1467,8 @@ impl Formula {
                     }
                     _ => false,
                 },
-                Expression::Cast(inner, _) => reads(inner, registry, tables),
-                Expression::Function(name, args) => {
+                Expression::Cast(inner, _, _) => reads(inner, registry, tables),
+                Expression::Function(name, args, _) => {
                     registry.volatility(name) == Some(Volatility::Immutable)
                         && args
                             .iter()
@@ -1475,11 +1483,11 @@ impl Formula {
                 l.reads_columns_of(registry, tables) && r.reads_columns_of(registry, tables)
             }
             Formula::Not(inner) => inner.reads_columns_of(registry, tables),
-            Formula::Predicate(_, l, r)
-            | Formula::Like(l, r)
-            | Formula::NotLike(l, r)
-            | Formula::ILike(l, r)
-            | Formula::NotILike(l, r) => reads(l, registry, tables) && reads(r, registry, tables),
+            Formula::Predicate(_, l, r, _)
+            | Formula::Like(l, r, _)
+            | Formula::NotLike(l, r, _)
+            | Formula::ILike(l, r, _)
+            | Formula::NotILike(l, r, _) => reads(l, registry, tables) && reads(r, registry, tables),
             Formula::IsNull(expr)
             | Formula::IsNotNull(expr)
             | Formula::IsMissing(expr)
@@ -1553,7 +1561,7 @@ impl Formula {
                     other => Formula::Not(Box::new(other)),
                 }
             }
-            Formula::Predicate(ref rel, ref left, ref right) => {
+            Formula::Predicate(ref rel, ref left, ref right, _) => {
                 if let (Expression::Constant(lv), Expression::Constant(rv)) = (left.as_ref(), right.as_ref()) {
                     if let Some(result) = Self::evaluate_constant_comparison(rel, lv, rv) {
                         return Formula::Constant(result);
@@ -1606,11 +1614,11 @@ impl Formula {
             Formula::Constant(_) | Formula::SlotGroupIs(_) => false,
             Formula::And(l, r) | Formula::Or(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
             Formula::Not(inner) => inner.has_subquery_formula(),
-            Formula::Predicate(_, l, r)
-            | Formula::Like(l, r)
-            | Formula::NotLike(l, r)
-            | Formula::ILike(l, r)
-            | Formula::NotILike(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
+            Formula::Predicate(_, l, r, _)
+            | Formula::Like(l, r, _)
+            | Formula::NotLike(l, r, _)
+            | Formula::ILike(l, r, _)
+            | Formula::NotILike(l, r, _) => l.has_subquery_formula() || r.has_subquery_formula(),
             Formula::IsNull(e)
             | Formula::IsNotNull(e)
             | Formula::IsMissing(e)
@@ -1623,7 +1631,7 @@ impl Formula {
             Formula::Between { expr, lower, upper, .. } => {
                 expr.has_subquery_formula() || lower.has_subquery_formula() || upper.has_subquery_formula()
             }
-            Formula::InSubquery(_, _) | Formula::NotInSubquery(_, _) | Formula::Exists(_) => true,
+            Formula::InSubquery(_, _, _) | Formula::NotInSubquery(_, _, _) | Formula::Exists(_) => true,
         }
     }
 
@@ -1653,10 +1661,11 @@ impl Formula {
                 memory,
                 error_tracker,
             )?))),
-            Formula::Predicate(rel, l, r) => Ok(Formula::Predicate(
+            Formula::Predicate(rel, l, r, position) => Ok(Formula::Predicate(
                 rel.clone(),
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                *position,
             )),
             Formula::IsNull(e) => Ok(Formula::IsNull(Box::new(e.materialize_subqueries(
                 variables,
@@ -1693,21 +1702,25 @@ impl Formula {
                 memory,
                 error_tracker,
             )?))),
-            Formula::Like(l, r) => Ok(Formula::Like(
+            Formula::Like(l, r, position) => Ok(Formula::Like(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                *position,
             )),
-            Formula::NotLike(l, r) => Ok(Formula::NotLike(
+            Formula::NotLike(l, r, position) => Ok(Formula::NotLike(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                *position,
             )),
-            Formula::ILike(l, r) => Ok(Formula::ILike(
+            Formula::ILike(l, r, position) => Ok(Formula::ILike(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                *position,
             )),
-            Formula::NotILike(l, r) => Ok(Formula::NotILike(
+            Formula::NotILike(l, r, position) => Ok(Formula::NotILike(
                 Box::new(l.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 Box::new(r.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
+                *position,
             )),
             Formula::In(e, list) => Ok(Formula::In(
                 Box::new(e.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
@@ -1731,16 +1744,19 @@ impl Formula {
                 lower,
                 upper,
                 negated,
+                position,
             } => Ok(Formula::Between {
                 expr: Box::new(expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 lower: Box::new(lower.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 upper: Box::new(upper.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 negated: *negated,
+                position: *position,
             }),
-            Formula::InSubquery(expr, subquery) => {
+            Formula::InSubquery(expr, subquery, position) => {
                 let expr = expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?;
                 let set = crate::execution::semi_join::SemiJoinSet::build(
                     subquery,
+                    *position,
                     variables,
                     registry,
                     threads,
@@ -1753,10 +1769,11 @@ impl Formula {
                     negated: false,
                 })
             }
-            Formula::NotInSubquery(expr, subquery) => {
+            Formula::NotInSubquery(expr, subquery, position) => {
                 let expr = expr.materialize_subqueries(variables, registry, threads, memory, error_tracker)?;
                 let set = crate::execution::semi_join::SemiJoinSet::build(
                     subquery,
+                    *position,
                     variables,
                     registry,
                     threads,
@@ -1787,17 +1804,17 @@ impl Formula {
 impl Expression {
     pub(crate) fn has_subquery_formula(&self) -> bool {
         match self {
-            Expression::Subquery(_) => true,
+            Expression::Subquery(_, _) => true,
             Expression::Constant(_) | Expression::Variable(_) => false,
             Expression::Logic(f) => f.has_subquery_formula(),
-            Expression::Function(_, args) => args.iter().any(Named::has_subquery_formula),
+            Expression::Function(_, args, _) => args.iter().any(Named::has_subquery_formula),
             Expression::Branch(branches, else_expr) => {
                 branches
                     .iter()
                     .any(|(f, e)| f.has_subquery_formula() || e.has_subquery_formula())
                     || else_expr.as_ref().is_some_and(|e| e.has_subquery_formula())
             }
-            Expression::Cast(inner, _) => inner.has_subquery_formula(),
+            Expression::Cast(inner, _, _) => inner.has_subquery_formula(),
             Expression::Coalesce(exprs) => exprs.iter().any(Expression::has_subquery_formula),
             Expression::NullIf(l, r) => l.has_subquery_formula() || r.has_subquery_formula(),
             Expression::SimpleCase {
@@ -1825,9 +1842,10 @@ impl Expression {
         match self {
             Expression::Constant(v) => Ok(Expression::Constant(v.clone())),
             Expression::Variable(p) => Ok(Expression::Variable(p.clone())),
-            Expression::Subquery(node) => Ok(Expression::Constant(
+            Expression::Subquery(node, position) => Ok(Expression::Constant(
                 crate::execution::semi_join::SemiJoinSet::eval_scalar(
                     node,
+                    *position,
                     variables,
                     registry,
                     threads,
@@ -1842,11 +1860,12 @@ impl Expression {
                 memory,
                 error_tracker,
             )?))),
-            Expression::Function(name, args) => Ok(Expression::Function(
+            Expression::Function(name, args, position) => Ok(Expression::Function(
                 name.clone(),
                 args.iter()
                     .map(|a| a.materialize_subqueries(variables, registry, threads, memory, error_tracker))
                     .collect::<CreateStreamResult<Vec<_>>>()?,
+                *position,
             )),
             Expression::Branch(branches, else_expr) => {
                 let mat_branches = branches
@@ -1867,9 +1886,10 @@ impl Expression {
                     .transpose()?;
                 Ok(Expression::Branch(mat_branches, mat_else))
             }
-            Expression::Cast(inner, ty) => Ok(Expression::Cast(
+            Expression::Cast(inner, ty, position) => Ok(Expression::Cast(
                 Box::new(inner.materialize_subqueries(variables, registry, threads, memory, error_tracker)?),
                 ty.clone(),
+                *position,
             )),
             Expression::Coalesce(exprs) => Ok(Expression::Coalesce(
                 exprs
@@ -2034,6 +2054,7 @@ impl NamedAggregate {
         Ok(NamedAggregate {
             aggregate,
             name_opt: self.name_opt.clone(),
+            position: self.position,
         })
     }
 }

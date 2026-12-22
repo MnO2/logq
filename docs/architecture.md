@@ -459,6 +459,30 @@ expressions without a kernel are then evaluated row by row up to that point
 uncompacted passthrough/borrowed moves on sparse selections so retained-byte accounting
 stays exact.
 
+### Where an Error Is Marked
+
+A runtime error marks the operation that failed, not one like it elsewhere in the query. The parser
+gives each operation that can fail its `Position` (`common/position.rs`), the bytes from there to the
+end of the query, and every step hands it on: AST, desugaring, logical plan, optimizer, physical plan,
+bound expression. It is no part of what an expression means. All positions are equal, so `abs(a)` in
+SELECT and in GROUP BY is one expression, and the plans are the same with and without them.
+
+| Operation | Marked at | Takes its place where |
+| --- | --- | --- |
+| call, `CAST`, arithmetic operator, sign | its name or symbol | the row evaluator, `BoundExpression::evaluate`, and `evaluate_column`: a kernel that moves the `Frontier` failed itself, its arguments ran before |
+| comparison, `LIKE`, `BETWEEN` | its operator, or the `NOT` before it | `Formula::evaluate_in_env`, `BoundFormula::evaluate`. A failing batch of conditions is evaluated again row by row |
+| `SUM`, `AVG`, `approx_percentile` of a value that is no number | the function's name | `AggregateDef::failed`, where the value is added |
+| scalar subquery with several rows or columns; `IN` of a subquery with several columns | its parenthesis; `IN` or the `NOT` before it | `SemiJoinSet::eval_scalar`, `SemiJoinSet::build` |
+
+The innermost operation wins (`ExpressionError::at` keeps a place that is there). An aggregate that is
+written twice is computed once and marked where it stands first. An ungrouped aggregation adds a batch
+to one aggregate after the other, so on an error `first_rejected` looks for the first row that any of
+them rejects.
+
+`Position::UNKNOWN` is for operations that the query does not write, such as the `AND` of a desugared
+`BETWEEN`. An error without a position marks the start of the query and never another operation. That
+is so for a `SUM` outside of 64 bits, which is only noticed when the group is returned.
+
 ### Parallel Morsel Pipeline and Aggregation (`execution/pipeline/`)
 
 `--threads 0` uses `available_parallelism`; `1` selects sequential execution.

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::simd::padded_vec::PaddedVecBuilder;
 
 #[test]
@@ -27,13 +28,18 @@ fn complex_predicate_preserves_scope_shadowing_masks_and_errors() {
         .into_iter()
         .collect();
     let registry = Arc::new(crate::functions::register_all().unwrap());
-    let cast = Expression::Cast(Box::new(variable("value")), CastType::Int);
-    let invalid = Formula::ExpressionPredicate(Box::new(Expression::Function("unknown".into(), vec![])));
+    let cast = Expression::Cast(Box::new(variable("value")), CastType::Int, Position::UNKNOWN);
+    let invalid = Formula::ExpressionPredicate(Box::new(Expression::Function(
+        "unknown".into(),
+        vec![],
+        Position::UNKNOWN,
+    )));
     for formula in [
         Formula::Predicate(
             Relation::MoreThan,
             Box::new(cast.clone()),
             Box::new(variable("minimum")),
+            Position::UNKNOWN,
         ),
         Formula::IsMissing(Box::new(cast.clone())),
         Formula::IsNull(Box::new(cast.clone())),
@@ -41,7 +47,7 @@ fn complex_predicate_preserves_scope_shadowing_masks_and_errors() {
             Box::new(cast.clone()),
             vec![
                 Expression::Constant(Value::Int(12)),
-                Expression::Function("unknown".into(), vec![]),
+                Expression::Function("unknown".into(), vec![], Position::UNKNOWN),
             ],
         ),
         Formula::And(Box::new(Formula::Constant(false)), Box::new(invalid.clone())),
@@ -103,16 +109,19 @@ fn in_row_order_reports_the_first_failing_row_and_the_rows_before_it() {
             Named::Expression(variable("x"), None),
             Named::Expression(Expression::Constant(Value::Int(1)), None),
         ],
+        Position::UNKNOWN,
     );
     let formula = Formula::And(
         Box::new(Formula::Predicate(
             Relation::MoreThan,
             Box::new(plus_one),
             Box::new(Expression::Constant(Value::Int(0))),
+            Position::UNKNOWN,
         )),
         Box::new(Formula::Like(
             Box::new(variable("s")),
             Box::new(Expression::Constant(Value::String("a%".into()))),
+            Position::UNKNOWN,
         )),
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -178,6 +187,7 @@ fn test_batch_predicate_nullable_logic_matches_scalar() {
         Relation::Equal,
         Box::new(variable("value")),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let formulas = [
@@ -200,6 +210,7 @@ fn test_batch_predicate_nullable_logic_matches_scalar() {
             Relation::NotEqual,
             Box::new(variable("value")),
             Box::new(Expression::Constant(Value::Null)),
+            Position::UNKNOWN,
         ),
     ];
     for formula in formulas {
@@ -221,12 +232,14 @@ fn test_batch_predicate_preserves_errors_and_short_circuiting() {
     let error = Formula::Like(
         Box::new(Expression::Constant(Value::Int(1))),
         Box::new(Expression::Constant(Value::String("%".into()))),
+        Position::UNKNOWN,
     );
     assert!(evaluate_batch_predicate(&error, &batch, &Variables::new(), &registry).is_err());
     let unknown = Formula::Predicate(
         Relation::Equal,
         Box::new(variable("value")),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     assert!(
         evaluate_batch_predicate(
@@ -247,6 +260,7 @@ fn test_batch_predicate_preserves_errors_and_short_circuiting() {
         Relation::MoreThan,
         Box::new(variable("value")),
         Box::new(Expression::Constant(Value::Int(0))),
+        Position::UNKNOWN,
     );
     let batch = mixed_batch(vec![Value::String("wrong type".into())]);
     assert!(evaluate_batch_predicate(&ordering, &batch, &Variables::new(), &registry).is_err());
@@ -268,6 +282,7 @@ fn test_batch_predicate_masked_dictionary_like_with_scope_pattern() {
         Box::new(Formula::Not(Box::new(Formula::Like(
             Box::new(variable("status")),
             Box::new(variable("pattern")),
+            Position::UNKNOWN,
         )))),
     );
     let actual = evaluate_batch_predicate(&formula, &batch, &variables, &registry).unwrap();
@@ -284,6 +299,7 @@ fn test_batch_predicate_selection_does_not_evaluate_inactive_errors() {
     let formula = Formula::Like(
         Box::new(variable("value")),
         Box::new(Expression::Constant(Value::String("%".into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let actual = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -389,6 +405,7 @@ fn test_evaluate_string_equality() {
             "status".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("200".to_string().into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -408,6 +425,7 @@ fn test_evaluate_int_greater_than() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(200))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -427,6 +445,7 @@ fn test_evaluate_and() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(200))),
+        Position::UNKNOWN,
     );
     let f2 = Formula::Predicate(
         Relation::LessEqual,
@@ -434,6 +453,7 @@ fn test_evaluate_and() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(300))),
+        Position::UNKNOWN,
     );
     let formula = Formula::And(Box::new(f1), Box::new(f2));
     let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -450,6 +470,7 @@ fn test_evaluate_not() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(200))),
+        Position::UNKNOWN,
     );
     let formula = Formula::Not(Box::new(inner));
     let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -484,6 +505,7 @@ fn test_and_short_circuit_skips_right() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(999))),
+        Position::UNKNOWN,
     );
     let right = Formula::Predicate(
         Relation::MoreThan,
@@ -491,6 +513,7 @@ fn test_and_short_circuit_skips_right() {
             "code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::Int(0))),
+        Position::UNKNOWN,
     );
     let formula = Formula::And(Box::new(left), Box::new(right));
     let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -544,6 +567,7 @@ fn test_dict_utf8_equality() {
             "status".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("200".to_string().into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -564,6 +588,7 @@ fn test_dict_utf8_not_equal() {
             "status".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("200".to_string().into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -581,6 +606,7 @@ fn test_dict_utf8_ordering() {
             "status".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("banana".to_string().into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -598,6 +624,7 @@ fn test_dict_utf8_no_match() {
             "status".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("999".to_string().into()))),
+        Position::UNKNOWN,
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
     let result = evaluate_batch_predicate(&formula, &batch, &Variables::new(), &registry).unwrap();
@@ -623,6 +650,7 @@ fn test_batch_predicate_boolean_column_compares_scoped_literal() {
         Relation::Equal,
         Box::new(variable("keep")),
         Box::new(variable("const_000000000")),
+        Position::UNKNOWN,
     );
     let actual = evaluate_batch_predicate(&formula, &batch, &scope, &Arc::new(FunctionRegistry::new())).unwrap();
     assert!(actual.is_set(0));
@@ -650,6 +678,7 @@ fn test_batch_predicate_scoped_numeric_literal_preserves_masks_and_shadowing() {
         Relation::MoreThan,
         Box::new(variable("x")),
         Box::new(variable("bound")),
+        Position::UNKNOWN,
     )));
     let actual = evaluate_batch_predicate(&formula, &batch, &scope, &Arc::new(FunctionRegistry::new())).unwrap();
     assert!(actual.is_set(0));
@@ -730,7 +759,11 @@ fn batch_in_and_not_in_match_row_semantics_across_column_types() {
         // A non-constant item keeps the bound row fallback on this list.
         vec![
             constant(string("12")),
-            Expression::Cast(Box::new(constant(string("12"))), crate::syntax::ast::CastType::Int),
+            Expression::Cast(
+                Box::new(constant(string("12"))),
+                crate::syntax::ast::CastType::Int,
+                Position::UNKNOWN,
+            ),
         ],
     ];
     let mut batches: Vec<ColumnBatch> = column_values
@@ -877,13 +910,18 @@ fn computed_like_in_inset_and_is_null_kernels_match_row_evaluator() {
     };
     let int_col = crate::execution::json_batch_scan::typed_column(int_vals);
 
-    let lower_s = Expression::Function("lower".into(), vec![Named::Expression(variable("s"), None)]);
+    let lower_s = Expression::Function(
+        "lower".into(),
+        vec![Named::Expression(variable("s"), None)],
+        Position::UNKNOWN,
+    );
     let doubled_x = Expression::Function(
         "Times".into(),
         vec![
             Named::Expression(variable("x"), None),
             Named::Expression(Expression::Constant(Value::Int(2)), None),
         ],
+        Position::UNKNOWN,
     );
 
     let set_no_null = Arc::new(SemiJoinSet::from_values(vec![s("get"), s("post")]));
@@ -894,14 +932,17 @@ fn computed_like_in_inset_and_is_null_kernels_match_row_evaluator() {
         Formula::Like(
             Box::new(lower_s.clone()),
             Box::new(Expression::Constant(s("/api/v1/%"))),
+            Position::UNKNOWN,
         ),
         Formula::NotLike(
             Box::new(lower_s.clone()),
             Box::new(Expression::Constant(s("/api/v1/%"))),
+            Position::UNKNOWN,
         ),
         Formula::Not(Box::new(Formula::Like(
             Box::new(lower_s.clone()),
             Box::new(Expression::Constant(s("g_t"))),
+            Position::UNKNOWN,
         ))),
         // Computed IN & NOT IN (strings + NULL in list + Int64 arithmetic + float-equal item)
         Formula::In(
@@ -984,7 +1025,11 @@ fn computed_like_in_inset_and_is_null_kernels_match_row_evaluator() {
         len: 3,
     };
     let cast_in = Formula::In(
-        Box::new(Expression::Cast(Box::new(variable("s")), CastType::Int)),
+        Box::new(Expression::Cast(
+            Box::new(variable("s")),
+            CastType::Int,
+            Position::UNKNOWN,
+        )),
         vec![Expression::Constant(Value::Int(10))],
     );
     let failure = evaluate_batch_predicate_in_row_order(&cast_in, &bad_batch, &Variables::new(), &registry)

@@ -4,6 +4,7 @@
 // Raw log formats do not establish an ordering contract for a query. Compute
 // time buckets once per row, then use the shared hash aggregator so repeated,
 // unsorted, and NULL/MISSING-separated buckets remain one logical group.
+use crate::common::position::Position;
 use std::sync::Arc;
 
 use crate::common::types::{Value, Variables};
@@ -23,11 +24,14 @@ pub(crate) struct BatchStreamingGroupByOperator {
 }
 
 impl BatchStreamingGroupByOperator {
+    /// The query writes the `time_bucket` call at `position`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         input: Box<dyn BatchStream>,
         timestamp_column: String,
         bucket_interval: String,
         bucket_alias: String,
+        position: Position,
         aggregates: Vec<NamedAggregate>,
         variables: Variables,
         registry: Arc<FunctionRegistry>,
@@ -40,6 +44,7 @@ impl BatchStreamingGroupByOperator {
             timestamp_column,
             interval: bucket_interval,
             alias: bucket_alias.clone(),
+            position,
             compiled: None,
             schema,
             variables: variables.clone(),
@@ -98,6 +103,7 @@ struct TimeBucketProjection {
     timestamp_column: String,
     interval: String,
     alias: String,
+    position: Position,
     compiled: Option<CompiledTimeBucket>,
     schema: BatchSchema,
     variables: Variables,
@@ -108,7 +114,8 @@ impl TimeBucketProjection {
     fn bucket(&mut self, timestamp: &Value) -> StreamResult<Value> {
         self.evaluate_bucket(timestamp).map_err(|error| {
             let interval = Value::String(self.interval.as_str().into());
-            StreamError::Expression(error.in_call("time_bucket", &[interval, timestamp.clone()]))
+            let error = error.in_call("time_bucket", &[interval, timestamp.clone()]);
+            StreamError::Expression(error.at(self.position))
         })
     }
 

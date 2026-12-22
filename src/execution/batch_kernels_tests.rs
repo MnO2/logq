@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::Variables;
 use crate::execution::batch::{BatchSchema, BatchToRowAdapter, ColumnType};
 use crate::execution::types::{Expression, Named, Relation};
@@ -99,6 +100,7 @@ pub(crate) fn call(name: &str, arguments: Vec<Expression>) -> Expression {
             .into_iter()
             .map(|argument| Named::Expression(argument, None))
             .collect(),
+        Position::UNKNOWN,
     )
 }
 
@@ -445,11 +447,11 @@ fn logic(formula: Formula) -> Expression {
 }
 
 fn compare(relation: Relation, left: Expression, right: Expression) -> Formula {
-    Formula::Predicate(relation, Box::new(left), Box::new(right))
+    Formula::Predicate(relation, Box::new(left), Box::new(right), Position::UNKNOWN)
 }
 
 fn like(value: Expression, pattern: &str) -> Formula {
-    Formula::Like(Box::new(value), Box::new(text(pattern)))
+    Formula::Like(Box::new(value), Box::new(text(pattern)), Position::UNKNOWN)
 }
 
 #[test]
@@ -479,10 +481,18 @@ fn formula_values_match_rows_for_like_comparisons_and_three_valued_logic() {
             like(field("s"), "H_llo%"),
             like(field("s"), "%/%/%"),
             like(field("s"), ""),
-            Formula::NotLike(Box::new(field("s")), Box::new(text("%World"))),
-            Formula::Like(Box::new(field("s")), Box::new(Expression::Constant(Value::Null))),
-            Formula::Like(Box::new(field("n")), Box::new(text("%"))),
-            Formula::Like(Box::new(call("upper", vec![field("s")])), Box::new(text("%WORLD"))),
+            Formula::NotLike(Box::new(field("s")), Box::new(text("%World")), Position::UNKNOWN),
+            Formula::Like(
+                Box::new(field("s")),
+                Box::new(Expression::Constant(Value::Null)),
+                Position::UNKNOWN,
+            ),
+            Formula::Like(Box::new(field("n")), Box::new(text("%")), Position::UNKNOWN),
+            Formula::Like(
+                Box::new(call("upper", vec![field("s")])),
+                Box::new(text("%WORLD")),
+                Position::UNKNOWN,
+            ),
             server_error(),
             compare(Relation::Equal, field("s"), text("Hello World")),
             compare(Relation::NotEqual, field("n"), int(500)),
@@ -551,7 +561,7 @@ pub(crate) fn booleans(cells: &[Cell<bool>]) -> TypedColumn {
 }
 
 fn cast_to(expression: Expression, kind: CastType) -> Expression {
-    Expression::Cast(Box::new(expression), kind)
+    Expression::Cast(Box::new(expression), kind, Position::UNKNOWN)
 }
 
 const KINDS: [CastType; 5] = [
@@ -1639,7 +1649,7 @@ fn timestamp_text_kernels_match_rows_on_plain_and_dictionary_strings() {
                 // Every expression over a typed operand runs as a kernel, except a function of
                 // a cast that left offsets or nanoseconds in a dynamic column.
                 let used = kernel_matches_rows(&expression, &[("ts", column.clone())]);
-                let over_cast = matches!(&expression, Expression::Function(_, arguments)
+                let over_cast = matches!(&expression, Expression::Function(_, arguments, _)
                     if matches!(arguments.last(), Some(Named::Expression(Expression::Cast(..), _))));
                 assert!(used || over_cast, "{expression:?} over {cells:?}");
             }

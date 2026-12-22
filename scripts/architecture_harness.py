@@ -7,6 +7,7 @@ fails or takes too long. Each suite protects one decision that has a single owne
   progress   what a parallel scan does next and how it ends (src/execution/pipeline/progress.rs)
   alignment  which column a position of a set operation is (src/logical/parser/setop.rs)
   optimizer  which rules move a condition or a LIMIT, for each query alone (src/logical/pushdowns.rs)
+  positions  where the query writes the operation that failed (src/common/position.rs)
 
 All suites are deterministic except for thread scheduling, which --repeat samples. Wider checks are
 separate: scripts/verify.sh (proofs and every test) and scripts/duckdb_diff_fuzz.py (random queries).
@@ -27,6 +28,7 @@ CHUNKED = "execution::pipeline::chunked::"
 GROUPING = "logical::binding::grouping::tests::"
 PROJECTION = "logical::binding::projection::tests::"
 RULES = "app::optimizer_probe::tests::"
+POSITION = "common::position::tests::"
 SUITES = {
     "binding": {
         "lib": [
@@ -139,6 +141,17 @@ SUITES = {
             RULES + "a_rule_is_refused_only_where_it_had_something_to_rewrite",
             RULES + "all_rules_on_is_what_the_program_plans",
             RULES + "queries_that_are_planned_side_by_side_keep_their_own_rules",
+        ],
+    },
+    "positions": {
+        "lib": [
+            POSITION + "a_position_is_an_offset_in_its_query",
+            POSITION + "positions_do_not_tell_two_expressions_apart",
+        ],
+        "error_messages": [
+            "an_error_marks_the_operation_that_failed_among_others_like_it",
+            "of_two_failing_aggregates_the_earlier_row_decides",
+            "a_place_is_counted_in_the_query_as_it_was_typed",
         ],
     },
 }

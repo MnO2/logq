@@ -129,7 +129,7 @@ pub(in crate::logical) fn strip_bare_table<'a>(path: &'a PathExpr, bare_table: O
 /// default-registered custom UDFs return `false`). Subqueries return `false` conservatively.
 pub(in crate::logical) fn expr_is_deterministic(expr: &Expression, registry: &FunctionRegistry) -> bool {
     match expr {
-        Expression::FuncCall(name, args, within) => {
+        Expression::FuncCall(name, args, within, _) => {
             let is_pure_call = is_aggregate_name(name)
                 || (within.is_none() && is_special_form_func(name, args))
                 || registry.is_deterministic(name);
@@ -145,7 +145,7 @@ pub(in crate::logical) fn expr_is_deterministic(expr: &Expression, registry: &Fu
                     .as_ref()
                     .is_none_or(|w| expr_is_deterministic(&w.ordering_term.expr, registry))
         }
-        Expression::DistinctFuncCall(name, args) => {
+        Expression::DistinctFuncCall(name, args, _) => {
             if !is_aggregate_name(name) && !registry.is_deterministic(name) {
                 return false;
             }
@@ -154,10 +154,10 @@ pub(in crate::logical) fn expr_is_deterministic(expr: &Expression, registry: &Fu
                 SelectExpression::Expression(inner, _) => expr_is_deterministic(inner, registry),
             })
         }
-        Expression::Subquery(_)
+        Expression::Subquery(_, _)
         | Expression::Exists(_)
-        | Expression::InSubquery(_, _)
-        | Expression::NotInSubquery(_, _) => false,
+        | Expression::InSubquery(_, _, _)
+        | Expression::NotInSubquery(_, _, _) => false,
         other => {
             let mut deterministic = true;
             other.for_each_child(|child| {
@@ -192,13 +192,13 @@ pub(in crate::logical) fn same_expression(left: &Expression, right: &Expression,
         (Column(left), Column(right)) => {
             return strip_bare_table(left, scope.bare_table()) == strip_bare_table(right, scope.bare_table());
         }
-        (FuncCall(left, left_args, None), FuncCall(right, right_args, None))
-        | (DistinctFuncCall(left, left_args), DistinctFuncCall(right, right_args)) => {
+        (FuncCall(left, left_args, None, _), FuncCall(right, right_args, None, _))
+        | (DistinctFuncCall(left, left_args, _), DistinctFuncCall(right, right_args, _)) => {
             return left.eq_ignore_ascii_case(right) && same_select_args(left_args, right_args, scope);
         }
         (BinaryOperator(left, ..), BinaryOperator(right, ..)) => left == right,
-        (UnaryOperator(left, _), UnaryOperator(right, _)) => left == right,
-        (Cast(_, left), Cast(_, right)) => left == right,
+        (UnaryOperator(left, ..), UnaryOperator(right, ..)) => left == right,
+        (Cast(_, left, _), Cast(_, right, _)) => left == right,
         (CaseWhenExpression(left), CaseWhenExpression(right)) => {
             left.operand.is_some() == right.operand.is_some()
                 && left.branches.len() == right.branches.len()
@@ -278,7 +278,7 @@ fn collect_path_identifiers(path: &PathExpr, out: &mut HashSet<String>) {
 fn collect_expr_identifiers(expr: &Expression, recurse_subqueries: bool, out: &mut HashSet<String>) {
     match expr {
         Expression::Column(path) => collect_path_identifiers(path, out),
-        Expression::FuncCall(_, args, within) => {
+        Expression::FuncCall(_, args, within, _) => {
             for arg in args {
                 if let SelectExpression::Expression(inner, alias) = arg {
                     collect_expr_identifiers(inner, recurse_subqueries, out);
@@ -291,7 +291,7 @@ fn collect_expr_identifiers(expr: &Expression, recurse_subqueries: bool, out: &m
                 collect_expr_identifiers(&within.ordering_term.expr, recurse_subqueries, out);
             }
         }
-        Expression::DistinctFuncCall(_, args) => {
+        Expression::DistinctFuncCall(_, args, _) => {
             for arg in args {
                 if let SelectExpression::Expression(inner, alias) = arg {
                     collect_expr_identifiers(inner, recurse_subqueries, out);
@@ -301,12 +301,12 @@ fn collect_expr_identifiers(expr: &Expression, recurse_subqueries: bool, out: &m
                 }
             }
         }
-        Expression::Subquery(q) | Expression::Exists(q) => {
+        Expression::Subquery(q, _) | Expression::Exists(q) => {
             if recurse_subqueries {
                 collect_query_identifiers(q, out);
             }
         }
-        Expression::InSubquery(inner, q) | Expression::NotInSubquery(inner, q) => {
+        Expression::InSubquery(inner, q, _) | Expression::NotInSubquery(inner, q, _) => {
             collect_expr_identifiers(inner, recurse_subqueries, out);
             if recurse_subqueries {
                 collect_query_identifiers(q, out);
@@ -446,6 +446,7 @@ pub(in crate::logical) fn collect_query_identifiers(query: &ast::Query, out: &mu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
 
     fn select(query: &str) -> ast::SelectStatement {
         let (rest, query) = crate::syntax::parser::query(query).unwrap();
@@ -561,7 +562,7 @@ mod tests {
         ] {
             assert!(!same(left, right) && !same(right, left), "{left} != {right}");
         }
-        let call_with_args = |args| Expression::FuncCall("f".into(), args, None);
+        let call_with_args = |args| Expression::FuncCall("f".into(), args, None, Position::UNKNOWN);
         let x = || Box::new(parse_expr("x"));
         assert!(!same_expression(
             &call_with_args(vec![SelectExpression::Expression(x(), Some("a".into()))]),
@@ -569,10 +570,15 @@ mod tests {
             &scope,
         ));
         assert!(!same_expression(
-            &Expression::DistinctFuncCall("count".into(), vec![SelectExpression::Expression(x(), None)]),
+            &Expression::DistinctFuncCall(
+                "count".into(),
+                vec![SelectExpression::Expression(x(), None)],
+                Position::UNKNOWN
+            ),
             &Expression::DistinctFuncCall(
                 "count".into(),
                 vec![SelectExpression::Expression(x(), None), SelectExpression::Star],
+                Position::UNKNOWN,
             ),
             &scope,
         ));

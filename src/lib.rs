@@ -233,6 +233,7 @@ pub mod bench_internals {
                     field.into(),
                 )]))),
                 Box::new(Expression::Constant(Value::String(pattern.into()))),
+                Default::default(),
             ),
             Variables::new(),
             std::sync::Arc::new(crate::functions::FunctionRegistry::new()),

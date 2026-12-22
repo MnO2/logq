@@ -375,6 +375,7 @@ impl FunctionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
     use crate::common::types::Value;
 
     #[test]
@@ -679,7 +680,11 @@ mod tests {
         .unwrap();
         let reg = Arc::new(reg);
         let expr = crate::execution::types::Expression::SimpleCase {
-            operand: Box::new(crate::execution::types::Expression::Function("tick".into(), vec![])),
+            operand: Box::new(crate::execution::types::Expression::Function(
+                "tick".into(),
+                vec![],
+                Position::UNKNOWN,
+            )),
             branches: vec![
                 (
                     crate::execution::types::Expression::Constant(Value::Int(10)),

@@ -29,6 +29,11 @@
 
 ### Bug Fixes
 
+- **A runtime error marks the operation that failed**:
+  - `SELECT CAST(s AS INT) AS z FROM t WHERE CAST(u AS INT) <> 0` marked the first `CAST` where the second one failed. The plan kept no positions, so the message looked for its place in the text of the query and took the first operation of the kind. The same went for the second of two `abs(...)`, `+`, `*`, `SUM` or scalar subqueries. A comparison, `LIKE` or `BETWEEN` that failed was marked at whatever `CAST` or operator the query had, or at `SELECT`.
+  - Every operation carries the place where the query writes it, from the parser to the error. Calls, `CAST`, operators, comparisons, `LIKE`, `BETWEEN`, `SUM`, `AVG`, `approx_percentile`, scalar subqueries and `IN (SELECT ...)` are marked where they stand, alike on the row, batch and parallel pipelines. Of two aggregates that fail, the one that fails in the earlier row is marked.
+  - Messages, rows and plans are the same as before.
+  - Rust API: the variants of `syntax::ast::Expression` for these operations have a last field `Position`, and `ExpressionError` and `AggregateError` have a variant `At`. `ExpressionError::cause` looks through it.
 - **A `GROUP BY` key has every alias that `SELECT` gives it**:
   - `SELECT id AS a, id AS p, p + 1 AS r FROM t GROUP BY id, o.p` returned `o.p + 1` as `r` without an error, and `id + 1` once `p` stood before `a`. `SELECT id AS a, id AS z, z + 1 AS r FROM t GROUP BY id` was rejected, and accepted with `z` first. The planner kept one alias for each key, the first in the list; another one was unknown to the other items, or was taken for the name that the path of another key ends in. Every alias now names its key, wherever the items stand, also where `GROUP BY` names one of the items (`GROUP BY a`) or spells the key differently (`it.id`, `UPPER(s)`).
   - An alias means what its item returns. `SELECT v AS w, w + 1 AS r FROM t GROUP BY k + 1 AS v` was rejected and is `k + 2`. After `GROUP BY u AS w, w AS u`, the item `u AS m` is the input's `w`, and `m.f` read the input's `u`; it now reads `w.f`.
@@ -160,9 +165,9 @@
 - **Fuzzer for the errors of optimized queries (`scripts/optimizer_error_fuzz.py`)**:
   - Random queries, about half of which fail, run with and without the three rules that push down `LIMIT`, `HAVING` and join conditions. Each run is held against an answer worked out from the input lines: the rows before the error, which error comes first, and where. So it also sees what a comparison with another build cannot: both wrong alike. It reads from the trace and from the plan that each rule rewrote what it has to, and nothing else.
   - `examples/optimizer_rules.rs` (feature `bench-internals`) plans one query with chosen rules (`src/logical/pushdowns.rs`). The rules are part of the query, its subqueries and branches; the program has no switch for them, and its plans are the same as before.
-  - Failing cases are saved, run again with `--replay` and made smaller with `--shrink`. `scripts/optimizer_error_mutants.py` puts 15 defects into a copy of the source, and all of them are found.
-  - No defect in the three rules: 1,200 runs of seeds 42 and 137, 468 with all eight masks, and 29,840 of other seeds. One defect elsewhere, not fixed: of two `CAST`s in a query the error marks the first, also where the second one failed (`select cast(s as int) as z from a where cast(u as int) <> 0`).
-  - CI runs 113 cases (834 runs, 3 to 10 s) after the tests, without another build. `scripts/architecture_harness.py` has a suite `optimizer` of 8 tests.
+  - Failing cases are saved, run again with `--replay` and made smaller with `--shrink`. `scripts/optimizer_error_mutants.py` puts 16 defects into a copy of the source, and all of them are found.
+  - No defect in the three rules: 1,200 runs of seeds 42 and 137, 468 with all eight masks, and 29,840 of other seeds. One defect elsewhere: of two `CAST`s in a query the error marked the first, also where the second one failed. It is fixed (see above).
+  - CI runs 113 cases (834 runs, 3 to 10 s) after the tests, without another build. `scripts/architecture_harness.py` has a suite `optimizer` of 8 tests, and `positions` of 5.
   - `scripts/fuzz_common.py` has what this fuzzer and `metamorphic_fuzz.py` share.
 - **Metamorphic fuzzer for grouped queries (`scripts/metamorphic_fuzz.py`)**:
   - Random pairs of equivalent queries (another order of the `SELECT` list or of the keys, one more alias of a key, another table alias, qualified paths), each checked against an answer that is worked out from the input rows. So it sees what comparing pipelines or the two queries cannot: both wrong alike. Python 3.9 and a logq binary are enough.

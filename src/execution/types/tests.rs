@@ -1,5 +1,6 @@
 use super::*;
 use crate::common;
+use crate::common::position::Position;
 use crate::common::types::{DataSource, Value, Variables};
 use crate::execution::batch::{BatchStream, BatchToRowAdapter};
 use crate::execution::batch_limit::BatchLimitOperator;
@@ -31,6 +32,7 @@ fn single_gzip_full_aggregation_uses_worker_filter_projection_and_generic_states
                 Expression::Function(
                     "plus".into(),
                     vec![named("x"), Named::Expression(Expression::Constant(Value::Int(1)), None)],
+                    Position::UNKNOWN,
                 ),
                 Some("v".into()),
             ),
@@ -234,6 +236,7 @@ fn multifile_json_aggregation_runs_filter_and_projection_in_shared_workers() {
                 Expression::Function(
                     "record_worker".into(),
                     vec![Named::Expression(Expression::Variable(path("x")), None)],
+                    Position::UNKNOWN,
                 ),
                 Some("v".into()),
             ),
@@ -367,6 +370,7 @@ fn recorded_distinct_input(
                 Expression::Function(
                     "record_worker".into(),
                     vec![Named::Expression(Expression::Variable(path("keep")), None)],
+                    Position::UNKNOWN,
                 ),
                 Some("w".into()),
             ),
@@ -536,10 +540,10 @@ fn parallel_distinct_needs_every_column_of_a_supported_projection() {
         vec![
             named[0].clone(),
             Named::Expression(
-                Expression::Subquery(Box::new(Node::DataSource(
-                    DataSource::Stdin("jsonl".into(), "it".into()),
-                    vec![],
-                ))),
+                Expression::Subquery(
+                    Box::new(Node::DataSource(DataSource::Stdin("jsonl".into(), "it".into()), vec![])),
+                    Position::UNKNOWN,
+                ),
                 Some("q".into()),
             ),
         ],
@@ -1048,6 +1052,7 @@ fn test_three_valued_and_with_null() {
         Relation::Equal,
         Box::new(Expression::Constant(Value::Null)),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     let f = Formula::And(Box::new(Formula::Constant(true)), Box::new(null_pred.clone()));
     assert_eq!(f.evaluate(&vars, &registry), Ok(None));
@@ -1064,6 +1069,7 @@ fn test_three_valued_or_with_null() {
         Relation::Equal,
         Box::new(Expression::Constant(Value::Null)),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     // TRUE OR None = TRUE (true dominates)
     let f = Formula::Or(Box::new(Formula::Constant(true)), Box::new(null_pred.clone()));
@@ -1081,6 +1087,7 @@ fn test_three_valued_not_with_null() {
         Relation::Equal,
         Box::new(Expression::Constant(Value::Null)),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     // NOT None = None
     let f = Formula::Not(Box::new(null_pred));
@@ -1208,6 +1215,7 @@ fn test_like_evaluation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("foobar".to_string().into()))),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
 
@@ -1215,6 +1223,7 @@ fn test_like_evaluation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
 
@@ -1222,6 +1231,7 @@ fn test_like_evaluation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("abc".to_string().into()))),
         Box::new(Expression::Constant(Value::String("a_c".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
 
@@ -1229,6 +1239,7 @@ fn test_like_evaluation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("ac".to_string().into()))),
         Box::new(Expression::Constant(Value::String("a_c".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
 
@@ -1236,6 +1247,7 @@ fn test_like_evaluation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
 }
@@ -1248,6 +1260,7 @@ fn test_not_like_evaluation() {
     let f = Formula::NotLike(
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(true)));
 
@@ -1255,6 +1268,7 @@ fn test_not_like_evaluation() {
     let f = Formula::NotLike(
         Box::new(Expression::Constant(Value::String("foobar".to_string().into()))),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(Some(false)));
 }
@@ -1267,6 +1281,7 @@ fn test_like_null_propagation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::Null)),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(None));
 
@@ -1274,6 +1289,7 @@ fn test_like_null_propagation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
         Box::new(Expression::Constant(Value::Null)),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(None));
 
@@ -1281,6 +1297,7 @@ fn test_like_null_propagation() {
     let f = Formula::Like(
         Box::new(Expression::Constant(Value::Missing)),
         Box::new(Expression::Constant(Value::String("%foo%".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.evaluate(&vars, &registry), Ok(None));
 }
@@ -1557,7 +1574,11 @@ fn test_date_part_all_units() {
 fn test_cast_int_to_string() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Int(42))), CastType::Varchar);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Int(42))),
+        CastType::Varchar,
+        Position::UNKNOWN,
+    );
     assert_eq!(
         expr.expression_value(&vars, &registry),
         Ok(Value::String("42".to_string().into()))
@@ -1571,6 +1592,7 @@ fn test_cast_string_to_int() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::String("123".to_string().into()))),
         CastType::Int,
+        Position::UNKNOWN,
     );
     assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Int(123)));
 }
@@ -1582,6 +1604,7 @@ fn test_cast_string_to_int_invalid() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::String("abc".to_string().into()))),
         CastType::Int,
+        Position::UNKNOWN,
     );
     assert_eq!(
         expr.expression_value(&vars, &registry),
@@ -1596,6 +1619,7 @@ fn test_cast_float_to_int() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::Float(OrderedFloat::from(3.7f64)))),
         CastType::Int,
+        Position::UNKNOWN,
     );
     assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Int(3)));
 }
@@ -1604,7 +1628,11 @@ fn test_cast_float_to_int() {
 fn test_cast_int_to_float() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Int(5))), CastType::Float);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Int(5))),
+        CastType::Float,
+        Position::UNKNOWN,
+    );
     assert_eq!(
         expr.expression_value(&vars, &registry),
         Ok(Value::Float(OrderedFloat::from(5.0f64)))
@@ -1618,6 +1646,7 @@ fn test_cast_string_to_float() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::String("3.14".to_string().into()))),
         CastType::Float,
+        Position::UNKNOWN,
     );
     assert_eq!(
         expr.expression_value(&vars, &registry),
@@ -1629,10 +1658,18 @@ fn test_cast_string_to_float() {
 fn test_cast_bool_to_int() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr_true = Expression::Cast(Box::new(Expression::Constant(Value::Boolean(true))), CastType::Int);
+    let expr_true = Expression::Cast(
+        Box::new(Expression::Constant(Value::Boolean(true))),
+        CastType::Int,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr_true.expression_value(&vars, &registry), Ok(Value::Int(1)));
 
-    let expr_false = Expression::Cast(Box::new(Expression::Constant(Value::Boolean(false))), CastType::Int);
+    let expr_false = Expression::Cast(
+        Box::new(Expression::Constant(Value::Boolean(false))),
+        CastType::Int,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr_false.expression_value(&vars, &registry), Ok(Value::Int(0)));
 }
 
@@ -1640,7 +1677,11 @@ fn test_cast_bool_to_int() {
 fn test_cast_bool_to_string() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Boolean(true))), CastType::Varchar);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Boolean(true))),
+        CastType::Varchar,
+        Position::UNKNOWN,
+    );
     assert_eq!(
         expr.expression_value(&vars, &registry),
         Ok(Value::String("true".to_string().into()))
@@ -1654,12 +1695,14 @@ fn test_cast_string_to_bool() {
     let expr_true = Expression::Cast(
         Box::new(Expression::Constant(Value::String("true".to_string().into()))),
         CastType::Boolean,
+        Position::UNKNOWN,
     );
     assert_eq!(expr_true.expression_value(&vars, &registry), Ok(Value::Boolean(true)));
 
     let expr_false = Expression::Cast(
         Box::new(Expression::Constant(Value::String("FALSE".to_string().into()))),
         CastType::Boolean,
+        Position::UNKNOWN,
     );
     assert_eq!(expr_false.expression_value(&vars, &registry), Ok(Value::Boolean(false)));
 }
@@ -1671,6 +1714,7 @@ fn test_cast_string_to_bool_invalid() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::String("yes".to_string().into()))),
         CastType::Boolean,
+        Position::UNKNOWN,
     );
     assert_eq!(
         expr.expression_value(&vars, &registry),
@@ -1682,7 +1726,11 @@ fn test_cast_string_to_bool_invalid() {
 fn test_cast_null_propagation() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Null)), CastType::Int);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Null)),
+        CastType::Int,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Null));
 }
 
@@ -1690,7 +1738,11 @@ fn test_cast_null_propagation() {
 fn test_cast_missing_propagation() {
     let vars = Variables::default();
     let registry = test_registry();
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Missing)), CastType::Varchar);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Missing)),
+        CastType::Varchar,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Missing));
 }
 
@@ -1699,13 +1751,18 @@ fn test_cast_identity() {
     let vars = Variables::default();
     let registry = test_registry();
     // Casting Int to Int should be identity
-    let expr = Expression::Cast(Box::new(Expression::Constant(Value::Int(42))), CastType::Int);
+    let expr = Expression::Cast(
+        Box::new(Expression::Constant(Value::Int(42))),
+        CastType::Int,
+        Position::UNKNOWN,
+    );
     assert_eq!(expr.expression_value(&vars, &registry), Ok(Value::Int(42)));
 
     // Casting String to Varchar should be identity
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::String("hello".to_string().into()))),
         CastType::Varchar,
+        Position::UNKNOWN,
     );
     assert_eq!(
         expr.expression_value(&vars, &registry),
@@ -1714,7 +1771,7 @@ fn test_cast_identity() {
 }
 
 fn cast_constant(value: Value, kind: CastType) -> ExpressionResult<Value> {
-    Expression::Cast(Box::new(Expression::Constant(value)), kind)
+    Expression::Cast(Box::new(Expression::Constant(value)), kind, Position::UNKNOWN)
         .expression_value(&Variables::default(), &test_registry())
 }
 
@@ -1783,6 +1840,7 @@ fn test_cast_float_to_string() {
     let expr = Expression::Cast(
         Box::new(Expression::Constant(Value::Float(OrderedFloat::from(2.5f64)))),
         CastType::Varchar,
+        Position::UNKNOWN,
     );
     assert_eq!(
         expr.expression_value(&vars, &registry),
@@ -1806,6 +1864,7 @@ fn test_predicate_pushdown_produces_correct_results() {
             "elb_status_code".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("200".to_string().into()))),
+        Position::UNKNOWN,
     ));
     let filter = Node::Filter(Box::new(data_source), formula);
     let select = Node::Map(
@@ -1898,6 +1957,7 @@ fn test_detect_time_bucket_groupby_pattern() {
             ),
             Named::Expression(Expression::Variable(ts_path), None),
         ],
+        Position::UNKNOWN,
     );
     let map_named = vec![Named::Expression(time_bucket_expr, Some("bucket".to_string()))];
     let ds = Node::DataSource(
@@ -1940,6 +2000,7 @@ fn test_detect_time_bucket_groupby_rejects_jsonl() {
             ),
             Named::Expression(Expression::Variable(ts_path), None),
         ],
+        Position::UNKNOWN,
     );
     let map_named = vec![Named::Expression(time_bucket_expr, Some("bucket".to_string()))];
     let ds = Node::DataSource(

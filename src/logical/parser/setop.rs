@@ -832,6 +832,7 @@ pub(super) fn combine_setop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
 
     fn dummy_leaf() -> types::Node {
         types::Node::DataSource(
@@ -1263,6 +1264,7 @@ mod tests {
                 types::Named::Expression(types::Expression::Variable(p0_path.clone()), None),
                 types::Named::Expression(types::Expression::Constant(Value::Int(0)), None),
             ],
+            Position::UNKNOWN,
         );
         let rewritten_p0 = rewriter.rewrite_expr(add_expr);
         assert_eq!(
@@ -1282,6 +1284,7 @@ mod tests {
                     ),
                     types::Named::Expression(types::Expression::Constant(Value::Int(0)), None),
                 ],
+                Position::UNKNOWN,
             )
         );
     }

@@ -3,6 +3,7 @@
 //! non-leaf `BETWEEN` native so expressions are evaluated once without exponential AST growth.
 
 use super::ast::*;
+use crate::common::position::Position;
 
 /// Desugar a top-level Query (which may be a set operation or a single SELECT).
 pub(crate) fn desugar_query(q: Query) -> Query {
@@ -138,19 +139,19 @@ fn is_leaf_expr(expr: &Expression) -> bool {
 /// Recursively walk an expression, rewriting leaf `BETWEEN` and trivial `COALESCE` forms.
 pub(crate) fn desugar_expr(expr: Expression) -> Expression {
     match expr {
-        Expression::FuncCall(ref name, ref args, None) if name.eq_ignore_ascii_case("coalesce") => {
-            desugar_coalesce(name, args)
+        Expression::FuncCall(ref name, ref args, None, position) if name.eq_ignore_ascii_case("coalesce") => {
+            desugar_coalesce(name, args, position)
         }
         // `NULLIF(a, b)` intentionally stays as a `FuncCall` so the logical planner lowers it
         // directly to native `Expression::NullIf` without duplicating `a` into a `CASE` tree.
-        Expression::InSubquery(expr, q) => {
-            Expression::InSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
+        Expression::InSubquery(expr, q, position) => {
+            Expression::InSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)), position)
         }
-        Expression::NotInSubquery(expr, q) => {
-            Expression::NotInSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)))
+        Expression::NotInSubquery(expr, q, position) => {
+            Expression::NotInSubquery(Box::new(desugar_expr(*expr)), Box::new(desugar_query(*q)), position)
         }
         Expression::Exists(q) => Expression::Exists(Box::new(desugar_query(*q))),
-        Expression::Subquery(q) => Expression::Subquery(Box::new(desugar_query(*q))),
+        Expression::Subquery(q, position) => Expression::Subquery(Box::new(desugar_query(*q)), position),
         Expression::CaseWhenExpression(cwe) => {
             let operand = cwe.operand.map(|op| desugar_expr(*op));
             // Keep non-leaf simple `CASE expr WHEN ...` native when there are 2+ branches (matching
@@ -167,7 +168,12 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
                     let then_expr = desugar_expr(then_expr);
                     let rewritten_cond = if inline_operand {
                         let op = operand.as_ref().unwrap();
-                        Expression::BinaryOperator(BinaryOperator::Equal, Box::new(op.clone()), Box::new(cond))
+                        Expression::BinaryOperator(
+                            BinaryOperator::Equal,
+                            Box::new(op.clone()),
+                            Box::new(cond),
+                            Position::UNKNOWN,
+                        )
                     } else {
                         cond
                     };
@@ -181,14 +187,14 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
                 else_expr,
             })
         }
-        Expression::Between(expr, lo, hi) => {
+        Expression::Between(expr, lo, hi, position) => {
             // BETWEEN(x, lo, hi) → x >= lo AND x <= hi only when `x` is a leaf column/literal
             // (enabling SIMD range kernels and scan pushdown without AST blowup or re-evaluation).
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
             if !is_leaf_expr(&x) {
-                return Expression::Between(Box::new(x), Box::new(lo), Box::new(hi));
+                return Expression::Between(Box::new(x), Box::new(lo), Box::new(hi), position);
             }
             Expression::BinaryOperator(
                 BinaryOperator::And,
@@ -196,21 +202,24 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
                     BinaryOperator::GreaterEqual,
                     Box::new(x.clone()),
                     Box::new(lo),
+                    position,
                 )),
                 Box::new(Expression::BinaryOperator(
                     BinaryOperator::LessEqual,
                     Box::new(x),
                     Box::new(hi),
+                    position,
                 )),
+                Position::UNKNOWN,
             )
         }
-        Expression::NotBetween(expr, lo, hi) => {
+        Expression::NotBetween(expr, lo, hi, position) => {
             // NOT BETWEEN(x, lo, hi) → x < lo OR x > hi only when `x` is a leaf column/literal.
             let x = desugar_expr(*expr);
             let lo = desugar_expr(*lo);
             let hi = desugar_expr(*hi);
             if !is_leaf_expr(&x) {
-                return Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi));
+                return Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi), position);
             }
             Expression::BinaryOperator(
                 BinaryOperator::Or,
@@ -218,12 +227,15 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
                     BinaryOperator::LessThan,
                     Box::new(x.clone()),
                     Box::new(lo),
+                    position,
                 )),
                 Box::new(Expression::BinaryOperator(
                     BinaryOperator::MoreThan,
                     Box::new(x),
                     Box::new(hi),
+                    position,
                 )),
+                Position::UNKNOWN,
             )
         }
         other => other.map_children(desugar_expr),
@@ -233,12 +245,13 @@ pub(crate) fn desugar_expr(expr: Expression) -> Expression {
 /// Simplify `COALESCE()` → `NULL` and `COALESCE(a)` → `a`; preserve 2+ argument `COALESCE`
 /// so the logical planner lowers it directly to native `Expression::Coalesce` without
 /// triplicating arguments into nested `CASE` expressions.
-fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
+fn desugar_coalesce(name: &str, args: &[SelectExpression], position: Position) -> Expression {
     if args.iter().any(|se| matches!(se, SelectExpression::Star)) {
         return Expression::FuncCall(
             name.to_string(),
             args.iter().cloned().map(desugar_select_expr).collect(),
             None,
+            position,
         );
     }
     match args {
@@ -248,6 +261,7 @@ fn desugar_coalesce(name: &str, args: &[SelectExpression]) -> Expression {
             name.to_string(),
             args.iter().cloned().map(desugar_select_expr).collect(),
             None,
+            position,
         ),
     }
 }
@@ -270,6 +284,7 @@ mod tests {
             BinaryOperator::Plus,
             Box::new(Expression::Value(Value::Integral(1))),
             Box::new(Expression::Value(Value::Integral(2))),
+            Position::UNKNOWN,
         );
         let result = desugar_expr(expr.clone());
         assert_eq!(result, expr);
@@ -281,7 +296,12 @@ mod tests {
         let x = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("x".to_string())]));
         let lo = Expression::Value(Value::Integral(1));
         let hi = Expression::Value(Value::Integral(10));
-        let between = Expression::Between(Box::new(x.clone()), Box::new(lo.clone()), Box::new(hi.clone()));
+        let between = Expression::Between(
+            Box::new(x.clone()),
+            Box::new(lo.clone()),
+            Box::new(hi.clone()),
+            Position::UNKNOWN,
+        );
         let result = desugar_expr(between);
         let expected = Expression::BinaryOperator(
             BinaryOperator::And,
@@ -289,12 +309,15 @@ mod tests {
                 BinaryOperator::GreaterEqual,
                 Box::new(x.clone()),
                 Box::new(lo),
+                Position::UNKNOWN,
             )),
             Box::new(Expression::BinaryOperator(
                 BinaryOperator::LessEqual,
                 Box::new(x),
                 Box::new(hi),
+                Position::UNKNOWN,
             )),
+            Position::UNKNOWN,
         );
         assert_eq!(result, expected);
     }
@@ -305,7 +328,12 @@ mod tests {
         let x = Expression::Column(PathExpr::new(vec![PathSegment::AttrName("x".to_string())]));
         let lo = Expression::Value(Value::Integral(1));
         let hi = Expression::Value(Value::Integral(10));
-        let not_between = Expression::NotBetween(Box::new(x.clone()), Box::new(lo.clone()), Box::new(hi.clone()));
+        let not_between = Expression::NotBetween(
+            Box::new(x.clone()),
+            Box::new(lo.clone()),
+            Box::new(hi.clone()),
+            Position::UNKNOWN,
+        );
         let result = desugar_expr(not_between);
         let expected = Expression::BinaryOperator(
             BinaryOperator::Or,
@@ -313,12 +341,15 @@ mod tests {
                 BinaryOperator::LessThan,
                 Box::new(x.clone()),
                 Box::new(lo),
+                Position::UNKNOWN,
             )),
             Box::new(Expression::BinaryOperator(
                 BinaryOperator::MoreThan,
                 Box::new(x),
                 Box::new(hi),
+                Position::UNKNOWN,
             )),
+            Position::UNKNOWN,
         );
         assert_eq!(result, expected);
     }
@@ -332,13 +363,19 @@ mod tests {
                 "x".to_string(),
             )]))),
             Box::new(Expression::Value(Value::Integral(1))),
+            Position::UNKNOWN,
         );
         let lo = Expression::Value(Value::Integral(1));
         let hi = Expression::Value(Value::Integral(10));
-        let between = Expression::Between(Box::new(x.clone()), Box::new(lo.clone()), Box::new(hi.clone()));
+        let between = Expression::Between(
+            Box::new(x.clone()),
+            Box::new(lo.clone()),
+            Box::new(hi.clone()),
+            Position::UNKNOWN,
+        );
         assert_eq!(desugar_expr(between.clone()), between);
 
-        let not_between = Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi));
+        let not_between = Expression::NotBetween(Box::new(x), Box::new(lo), Box::new(hi), Position::UNKNOWN);
         assert_eq!(desugar_expr(not_between.clone()), not_between);
     }
 
@@ -355,6 +392,7 @@ mod tests {
                 SelectExpression::Expression(Box::new(b.clone()), None),
             ],
             None,
+            Position::UNKNOWN,
         );
         let result = desugar_expr(coalesce.clone());
         assert_eq!(result, coalesce);
@@ -368,15 +406,17 @@ mod tests {
                         "coalesce".to_string(),
                         vec![SelectExpression::Expression(Box::new(a.clone()), None)],
                         None,
+                        Position::UNKNOWN,
                     )),
                     None,
                 ),
                 SelectExpression::Expression(Box::new(b), None),
             ],
             None,
+            Position::UNKNOWN,
         );
         match desugar_expr(nested) {
-            Expression::FuncCall(name, args, None) => {
+            Expression::FuncCall(name, args, None, _) => {
                 assert!(name.eq_ignore_ascii_case("coalesce"));
                 assert_eq!(args.len(), 2);
                 assert!(matches!(&args[0], SelectExpression::Expression(e, None) if **e == a));
@@ -393,6 +433,7 @@ mod tests {
             "coalesce".to_string(),
             vec![SelectExpression::Expression(Box::new(a.clone()), None)],
             None,
+            Position::UNKNOWN,
         );
         let result = desugar_expr(coalesce);
         assert_eq!(result, a);
@@ -401,7 +442,7 @@ mod tests {
     #[test]
     fn test_desugar_coalesce_no_args() {
         // COALESCE() → NULL
-        let coalesce = Expression::FuncCall("coalesce".to_string(), vec![], None);
+        let coalesce = Expression::FuncCall("coalesce".to_string(), vec![], None, Position::UNKNOWN);
         let result = desugar_expr(coalesce);
         assert_eq!(result, Expression::Value(Value::Null));
     }
@@ -420,6 +461,7 @@ mod tests {
                     SelectExpression::Expression(Box::new(b.clone()), None),
                 ],
                 None,
+                Position::UNKNOWN,
             );
             assert_eq!(desugar_expr(nullif.clone()), nullif);
         }
@@ -437,6 +479,7 @@ mod tests {
                     SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(1))), None),
                 ],
                 None,
+                Position::UNKNOWN,
             );
         }
         let desugared = desugar_expr(expr.clone());
@@ -451,6 +494,7 @@ mod tests {
                     SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(0))), None),
                 ],
                 None,
+                Position::UNKNOWN,
             );
         }
         assert_eq!(desugar_expr(nullif_expr.clone()), nullif_expr);
@@ -461,6 +505,7 @@ mod tests {
                 Box::new(between_expr),
                 Box::new(Expression::Value(Value::Integral(0))),
                 Box::new(Expression::Value(Value::Integral(1))),
+                Position::UNKNOWN,
             );
         }
         // Only the innermost leaf `a BETWEEN 0 AND 1` expands; all 49 outer levels stay native.
@@ -470,7 +515,7 @@ mod tests {
         let wide_args: Vec<SelectExpression> = (0..2000)
             .map(|i| SelectExpression::Expression(Box::new(Expression::Value(Value::Integral(i))), None))
             .collect();
-        let wide = Expression::FuncCall("coalesce".to_string(), wide_args, None);
+        let wide = Expression::FuncCall("coalesce".to_string(), wide_args, None, Position::UNKNOWN);
         assert_eq!(desugar_expr(wide.clone()), wide);
     }
 
@@ -482,10 +527,11 @@ mod tests {
             "nullif".to_string(),
             vec![SelectExpression::Expression(Box::new(a.clone()), None)],
             None,
+            Position::UNKNOWN,
         );
         let result = desugar_expr(nullif);
         match result {
-            Expression::FuncCall(name, _, _) => assert_eq!(name, "nullif"),
+            Expression::FuncCall(name, _, _, _) => assert_eq!(name, "nullif"),
             other => panic!("Expected FuncCall, got {:?}", other),
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::{Value, Variables};
 use crate::execution::types::{AggregateError, Expression, Formula, Relation};
 use crate::syntax::ast::{PathExpr, PathSegment};
@@ -280,6 +281,7 @@ fn test_two_phase_scan_with_pushed_predicate() {
             "method".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("GET".to_string().into()))),
+        Position::UNKNOWN,
     );
 
     let mut scan = BatchScanOperator::new(
@@ -322,11 +324,17 @@ fn pushed_predicate_error_comes_after_the_matching_rows_before_it() {
             Relation::Equal,
             Box::new(field("method")),
             Box::new(Expression::Constant(Value::String("GET".into()))),
+            Position::UNKNOWN,
         )),
         Box::new(Formula::Predicate(
             Relation::MoreThan,
-            Box::new(Expression::Cast(Box::new(field("rfc931")), CastType::Int)),
+            Box::new(Expression::Cast(
+                Box::new(field("rfc931")),
+                CastType::Int,
+                Position::UNKNOWN,
+            )),
             Box::new(Expression::Constant(Value::Int(0))),
+            Position::UNKNOWN,
         )),
     );
     let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -376,6 +384,7 @@ fn test_two_phase_scan_all_filtered_skips_batch() {
             "method".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("GET".to_string().into()))),
+        Position::UNKNOWN,
     );
 
     let mut scan = BatchScanOperator::new(
@@ -462,6 +471,7 @@ fn test_scan_aggregation_count_star_with_predicate() {
             "method".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("GET".to_string().into()))),
+        Position::UNKNOWN,
     );
 
     let output_schema = BatchSchema {
@@ -502,6 +512,7 @@ fn test_scan_aggregation_count_star_all_filtered() {
             "method".to_string(),
         )]))),
         Box::new(Expression::Constant(Value::String("GET".to_string().into()))),
+        Position::UNKNOWN,
     );
 
     let output_schema = BatchSchema {

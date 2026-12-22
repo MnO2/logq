@@ -1,4 +1,5 @@
 use super::*;
+use crate::common::position::Position;
 use crate::common::types::Value;
 use crate::syntax::ast::{PathExpr, PathSegment};
 use ordered_float::OrderedFloat;
@@ -554,11 +555,13 @@ fn test_group_state_merge() {
             kind: AccumulatorKind::CountStar,
             extraction: ExtractionStrategy::None,
             name: Some("cnt".to_string()),
+            position: Position::UNKNOWN,
         },
         AggregateDef {
             kind: AccumulatorKind::Sum,
             extraction: ExtractionStrategy::None,
             name: Some("total".to_string()),
+            position: Position::UNKNOWN,
         },
     ];
     let mut gs_a = GroupState::new(&defs);
@@ -587,10 +590,11 @@ fn test_fold_and_true_left() {
                 "x".to_string(),
             )]))),
             Box::new(Expression::Constant(Value::Int(1))),
+            Position::UNKNOWN,
         )),
     );
     let folded = f.fold_constants();
-    assert!(matches!(folded, Formula::Predicate(Relation::Equal, _, _)));
+    assert!(matches!(folded, Formula::Predicate(Relation::Equal, _, _, _)));
 }
 
 #[test]
@@ -603,6 +607,7 @@ fn test_fold_and_false() {
                 "x".to_string(),
             )]))),
             Box::new(Expression::Constant(Value::Int(1))),
+            Position::UNKNOWN,
         )),
     );
     assert_eq!(f.fold_constants(), Formula::Constant(false));
@@ -618,6 +623,7 @@ fn test_fold_or_true() {
                 "x".to_string(),
             )]))),
             Box::new(Expression::Constant(Value::Int(1))),
+            Position::UNKNOWN,
         )),
     );
     assert_eq!(f.fold_constants(), Formula::Constant(true));
@@ -630,8 +636,10 @@ fn test_fold_preserves_left_errors_before_right_short_circuit_constant() {
         Box::new(Expression::Cast(
             Box::new(Expression::Constant(Value::String("bad".into()))),
             crate::syntax::ast::CastType::Int,
+            Position::UNKNOWN,
         )),
         Box::new(Expression::Constant(Value::Int(1))),
+        Position::UNKNOWN,
     );
     let and_false = Formula::And(Box::new(fallible.clone()), Box::new(Formula::Constant(false))).fold_constants();
     assert!(
@@ -663,6 +671,7 @@ fn test_fold_constant_comparison() {
         Relation::MoreThan,
         Box::new(Expression::Constant(Value::Int(10))),
         Box::new(Expression::Constant(Value::Int(5))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.fold_constants(), Formula::Constant(true));
 
@@ -670,6 +679,7 @@ fn test_fold_constant_comparison() {
         Relation::Equal,
         Box::new(Expression::Constant(Value::String("a".to_string().into()))),
         Box::new(Expression::Constant(Value::String("b".to_string().into()))),
+        Position::UNKNOWN,
     );
     assert_eq!(f.fold_constants(), Formula::Constant(false));
 }

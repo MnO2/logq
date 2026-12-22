@@ -24,6 +24,7 @@
 //! kernel (`arithColumn_spec`) keep it. The other kernels are tested against the bound row
 //! evaluator on every value kind (the tests of this module).
 
+use crate::common::position::Position;
 use crate::common::types::{Value, Variables};
 use crate::execution::batch::{BatchToRowAdapter, ColumnBatch, ColumnScope, TypedColumn};
 use crate::execution::batch_expression::{BoundExpression, BoundFormula};
@@ -85,6 +86,14 @@ impl Frontier {
         debug_assert!(row < self.limit);
         self.limit = row;
         self.error = Some(error);
+    }
+
+    /// The operation at `position` ran on the rows before `evaluated`. If it moved the frontier, the
+    /// error is its own.
+    fn place(&mut self, evaluated: usize, position: Position) {
+        if self.limit < evaluated {
+            self.error = self.error.take().map(|error| error.at(position));
+        }
     }
 
     /// The failing row and its error, if evaluation found one before the initial limit.
@@ -237,7 +246,7 @@ impl BoundExpression {
                 function.as_ref().is_some_and(|function| function.kernel().is_some())
                     && arguments.iter().all(Self::has_kernel_shape)
             }
-            Self::Cast(inner, _) => inner.has_kernel_shape(),
+            Self::Cast(inner, _, _) => inner.has_kernel_shape(),
             Self::Branch(branches, otherwise) => {
                 branches.iter().all(|branch| branch.value.has_kernel_shape())
                     && otherwise.as_ref().is_none_or(|value| value.has_kernel_shape())
@@ -268,6 +277,7 @@ impl BoundExpression {
             Self::Function {
                 function: Some(function),
                 arguments,
+                position,
                 ..
             } => {
                 let kernel = function.kernel()?;
@@ -288,7 +298,7 @@ impl BoundExpression {
                         Ok(value) => value,
                         Err(error) => {
                             if let Some(row) = first_set_below(active, frontier.limit()) {
-                                frontier.fail(row, error);
+                                frontier.fail(row, error.at(*position));
                             }
                             Value::Null
                         }
@@ -494,12 +504,16 @@ impl BoundExpression {
                     let error = function.evaluate(&values).err();
                     debug_assert!(error.is_some(), "{kernel:?} fails on {values:?}, its function does not");
                     frontier.error = error.or(frontier.error.take());
+                    frontier.place(evaluated, *position);
                 }
                 Some(Operand::Column(Cow::Owned(column)))
             }
-            Self::Cast(inner, kind) => {
+            Self::Cast(inner, kind, position) => {
                 let operand = inner.evaluate_column(input, active, frontier)?;
-                cast(operand, kind, len, active, frontier)
+                let evaluated = frontier.limit();
+                let column = cast(operand, kind, len, active, frontier);
+                frontier.place(evaluated, *position);
+                column
             }
             // `CASE`: each condition is evaluated on the rows no earlier branch took, and each
             // value on the rows its condition is TRUE for, so a condition or a value fails

@@ -172,7 +172,9 @@ fn visit(expression: &Expression, visitor: &mut impl FnMut(&Expression)) {
 /// The name and arguments of an aggregate call.
 fn aggregate_call_parts(expression: &Expression) -> Option<(&str, &[SelectExpression])> {
     match expression {
-        Expression::FuncCall(name, args, _) | Expression::DistinctFuncCall(name, args) if is_aggregate_name(name) => {
+        Expression::FuncCall(name, args, _, _) | Expression::DistinctFuncCall(name, args, _)
+            if is_aggregate_name(name) =>
+        {
             Some((name.as_str(), args.as_slice()))
         }
         _ => None,
@@ -215,8 +217,8 @@ pub(in crate::logical) fn is_grouped(query: &ast::SelectStatement) -> bool {
 
 fn check_no_nested_aggregates(expression: &Expression) -> ParseResult<()> {
     let (arguments, within) = match expression {
-        Expression::FuncCall(_, arguments, within) => (arguments, within.as_ref()),
-        Expression::DistinctFuncCall(_, arguments) => (arguments, None),
+        Expression::FuncCall(_, arguments, within, _) => (arguments, within.as_ref()),
+        Expression::DistinctFuncCall(_, arguments, _) => (arguments, None),
         _ => return Ok(()),
     };
     let arguments = arguments.iter().filter_map(|argument| match argument {
@@ -273,7 +275,7 @@ pub(in crate::logical) fn check_no_aggregates_without_grouping(query: &ast::Sele
 /// Function names ignore case, so two spellings of one aggregate share a column.
 fn canonical_aggregate(expression: &Expression) -> Expression {
     let mut expression = expression.clone();
-    if let Expression::FuncCall(name, _, _) | Expression::DistinctFuncCall(name, _) = &mut expression {
+    if let Expression::FuncCall(name, _, _, _) | Expression::DistinctFuncCall(name, _, _) = &mut expression {
         name.make_ascii_lowercase();
     }
     expression
@@ -1038,7 +1040,7 @@ mod tests {
         assert_eq!(group_rows(&block), "x|id");
         assert_eq!(block.having, Some(Bound(expression("x >= 3 and id > 1"))));
         let keys = [column("id"), expression("0 - x > 0"), column("id")];
-        let Expression::BinaryOperator(_, minus, _) = &keys[1] else {
+        let Expression::BinaryOperator(_, minus, _, _) = &keys[1] else {
             unreachable!()
         };
         assert_eq!(sort_keys(&block), [column("id"), (**minus).clone(), column("id")]);
@@ -1077,7 +1079,7 @@ mod tests {
             let block = bind(query);
             assert_eq!(block.having, Some(Bound(expression(having))), "{query}");
             let expected = sort.map(|text| match expression(&format!("{text} > 0")) {
-                Expression::BinaryOperator(_, left, _) => *left,
+                Expression::BinaryOperator(_, left, _, _) => *left,
                 _ => unreachable!(),
             });
             assert_eq!(sort_keys(&block), expected, "{query}");
@@ -1136,7 +1138,7 @@ mod tests {
             let query = format!("select {selected} from it group by id order by {order}");
             let block = bind(&query);
             let expected = match expression(&format!("{expected} > 0")) {
-                Expression::BinaryOperator(_, left, _) => *left,
+                Expression::BinaryOperator(_, left, _, _) => *left,
                 _ => unreachable!(),
             };
             assert_eq!(sort_keys(&block), [expected], "{query}");
@@ -1151,7 +1153,7 @@ mod tests {
     fn columns_with_slots_of_their_own_are_read_from_them() {
         let query = "select id as x, count(*) as x from it group by id order by 1, 2, x, id + 0, count(*)";
         let block = bind_with_slots(query, Some(&["s0", "s1"])).unwrap();
-        let Expression::BinaryOperator(_, plus, _) = expression("s0 + 0 > 0") else {
+        let Expression::BinaryOperator(_, plus, _, _) = expression("s0 + 0 > 0") else {
             unreachable!()
         };
         assert_eq!(

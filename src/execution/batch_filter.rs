@@ -101,6 +101,7 @@ impl BatchStream for BatchFilterOperator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
     use crate::common::types::Value;
     use crate::execution::types::{Expression, Formula, Relation};
     use crate::simd::bitmap::Bitmap;
@@ -143,6 +144,7 @@ mod tests {
                 "s".into(),
             )]))),
             Box::new(Expression::Constant(Value::String("a%".into()))),
+            Position::UNKNOWN,
         );
         let mut filter = BatchFilterOperator::new(
             Box::new(Batches(vec![batch()].into(), schema.clone())),
@@ -212,6 +214,7 @@ mod tests {
                 "status".to_string(),
             )]))),
             Box::new(Expression::Constant(Value::String("200".to_string().into()))),
+            Position::UNKNOWN,
         );
 
         let registry = Arc::new(crate::functions::register_all().unwrap());
@@ -274,6 +277,7 @@ mod tests {
                 "x".to_string(),
             )]))),
             Box::new(Expression::Constant(Value::Int(100))),
+            Position::UNKNOWN,
         );
 
         let registry = Arc::new(crate::functions::register_all().unwrap());

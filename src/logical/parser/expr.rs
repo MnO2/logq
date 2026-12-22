@@ -5,6 +5,7 @@ use super::CteBinding;
 use super::binder::validate_input_column;
 use super::error::{ParseError, ParseResult};
 use super::{PlanCtx, parse_query_top_with_arity, parse_query_top_with_ctes};
+use crate::common::position::Position;
 use crate::common::types as common;
 #[cfg(test)]
 use crate::common::types::ParsingContext;
@@ -119,21 +120,25 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
         ast::Expression::IsNotNull(inner) => types::Formula::IsNotNull(parse_value_expression_ctx(ctx, inner)?),
         ast::Expression::IsMissing(inner) => types::Formula::IsMissing(parse_value_expression_ctx(ctx, inner)?),
         ast::Expression::IsNotMissing(inner) => types::Formula::IsNotMissing(parse_value_expression_ctx(ctx, inner)?),
-        ast::Expression::Like(inner_expr, pattern) => types::Formula::Like(
+        ast::Expression::Like(inner_expr, pattern, position) => types::Formula::Like(
             parse_value_expression_ctx(ctx, inner_expr)?,
             parse_value_expression_ctx(ctx, pattern)?,
+            *position,
         ),
-        ast::Expression::NotLike(inner_expr, pattern) => types::Formula::NotLike(
+        ast::Expression::NotLike(inner_expr, pattern, position) => types::Formula::NotLike(
             parse_value_expression_ctx(ctx, inner_expr)?,
             parse_value_expression_ctx(ctx, pattern)?,
+            *position,
         ),
-        ast::Expression::ILike(inner_expr, pattern) => types::Formula::ILike(
+        ast::Expression::ILike(inner_expr, pattern, position) => types::Formula::ILike(
             parse_value_expression_ctx(ctx, inner_expr)?,
             parse_value_expression_ctx(ctx, pattern)?,
+            *position,
         ),
-        ast::Expression::NotILike(inner_expr, pattern) => types::Formula::NotILike(
+        ast::Expression::NotILike(inner_expr, pattern, position) => types::Formula::NotILike(
             parse_value_expression_ctx(ctx, inner_expr)?,
             parse_value_expression_ctx(ctx, pattern)?,
+            *position,
         ),
         ast::Expression::In(inner_expr, list) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
@@ -151,31 +156,33 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
                 .collect::<ParseResult<Vec<_>>>()?;
             types::Formula::NotIn(expr, list_exprs)
         }
-        ast::Expression::InSubquery(inner_expr, subquery) => {
+        ast::Expression::InSubquery(inner_expr, subquery, position) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let sub_node = parse_single_column_subquery(ctx, *subquery.clone(), false)?;
-            types::Formula::InSubquery(expr, Box::new(sub_node))
+            types::Formula::InSubquery(expr, Box::new(sub_node), *position)
         }
-        ast::Expression::NotInSubquery(inner_expr, subquery) => {
+        ast::Expression::NotInSubquery(inner_expr, subquery, position) => {
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let sub_node = parse_single_column_subquery(ctx, *subquery.clone(), false)?;
-            types::Formula::NotInSubquery(expr, Box::new(sub_node))
+            types::Formula::NotInSubquery(expr, Box::new(sub_node), *position)
         }
         ast::Expression::Exists(subquery) => {
             let sub_node = parse_query_top_with_ctes(*subquery.clone(), ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
             types::Formula::Exists(Box::new(sub_node))
         }
-        ast::Expression::Between(inner, lo, hi) => types::Formula::Between {
+        ast::Expression::Between(inner, lo, hi, position) => types::Formula::Between {
             expr: parse_value_expression_ctx(ctx, inner)?,
             lower: parse_value_expression_ctx(ctx, lo)?,
             upper: parse_value_expression_ctx(ctx, hi)?,
             negated: false,
+            position: *position,
         },
-        ast::Expression::NotBetween(inner, lo, hi) => types::Formula::Between {
+        ast::Expression::NotBetween(inner, lo, hi, position) => types::Formula::Between {
             expr: parse_value_expression_ctx(ctx, inner)?,
             lower: parse_value_expression_ctx(ctx, lo)?,
             upper: parse_value_expression_ctx(ctx, hi)?,
             negated: true,
+            position: *position,
         },
         _ => return Ok(None),
     };
@@ -187,7 +194,7 @@ pub(super) fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Pars
         return Ok(formula);
     }
     match expr {
-        ast::Expression::BinaryOperator(op, l, r) => {
+        ast::Expression::BinaryOperator(op, l, r, _) => {
             if op == &ast::BinaryOperator::And {
                 parse_infix_operator(ctx, types::LogicInfixOp::And, l, r)
             } else if op == &ast::BinaryOperator::Or {
@@ -196,7 +203,7 @@ pub(super) fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Pars
                 parse_condition_ctx(ctx, expr)
             }
         }
-        ast::Expression::UnaryOperator(op, c) => match op {
+        ast::Expression::UnaryOperator(op, c, _) => match op {
             ast::UnaryOperator::Not => parse_prefix_operator(ctx, types::LogicPrefixOp::Not, c),
             ast::UnaryOperator::Negate | ast::UnaryOperator::Plus => Err(ParseError::TypeMismatch),
         },
@@ -208,9 +215,9 @@ pub(super) fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Pars
             _ => Err(ParseError::TypeMismatch),
         },
         ast::Expression::Cast(..)
-        | ast::Expression::Subquery(_)
-        | ast::Expression::FuncCall(_, _, _)
-        | ast::Expression::DistinctFuncCall(_, _)
+        | ast::Expression::Subquery(_, _)
+        | ast::Expression::FuncCall(_, _, _, _)
+        | ast::Expression::DistinctFuncCall(_, _, _)
         | ast::Expression::CaseWhenExpression(_)
         | ast::Expression::Column(_) => {
             // Expression used in boolean context — treat as a condition
@@ -222,17 +229,17 @@ pub(super) fn parse_logic_ctx(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Pars
         | ast::Expression::IsNotNull(_)
         | ast::Expression::IsMissing(_)
         | ast::Expression::IsNotMissing(_)
-        | ast::Expression::Like(_, _)
-        | ast::Expression::NotLike(_, _)
-        | ast::Expression::ILike(_, _)
-        | ast::Expression::NotILike(_, _)
+        | ast::Expression::Like(_, _, _)
+        | ast::Expression::NotLike(_, _, _)
+        | ast::Expression::ILike(_, _, _)
+        | ast::Expression::NotILike(_, _, _)
         | ast::Expression::In(_, _)
         | ast::Expression::NotIn(_, _)
-        | ast::Expression::InSubquery(_, _)
-        | ast::Expression::NotInSubquery(_, _)
+        | ast::Expression::InSubquery(_, _, _)
+        | ast::Expression::NotInSubquery(_, _, _)
         | ast::Expression::Exists(_)
-        | ast::Expression::Between(_, _, _)
-        | ast::Expression::NotBetween(_, _, _) => unreachable!("handled by try_parse_predicate_formula"),
+        | ast::Expression::Between(_, _, _, _)
+        | ast::Expression::NotBetween(_, _, _, _) => unreachable!("handled by try_parse_predicate_formula"),
     }
 }
 
@@ -297,6 +304,7 @@ fn parse_binary_operator(
     op: &ast::BinaryOperator,
     left_expr: &ast::Expression,
     right_expr: &ast::Expression,
+    position: Position,
 ) -> ParseResult<Box<types::Expression>> {
     if op == &ast::BinaryOperator::And || op == &ast::BinaryOperator::Or {
         parse_logic_expression_ctx(ctx, value_expr)
@@ -319,7 +327,7 @@ fn parse_binary_operator(
             types::Named::Expression(*left, None),
             types::Named::Expression(*right, None),
         ];
-        Ok(Box::new(types::Expression::Function(func_name, args)))
+        Ok(Box::new(types::Expression::Function(func_name, args, position)))
     }
 }
 
@@ -327,6 +335,7 @@ fn parse_unary_operator(
     ctx: &PlanCtx<'_>,
     op: &ast::UnaryOperator,
     expr: &ast::Expression,
+    position: Position,
 ) -> ParseResult<Box<types::Expression>> {
     match op {
         ast::UnaryOperator::Not => {
@@ -338,6 +347,7 @@ fn parse_unary_operator(
             Ok(Box::new(types::Expression::Function(
                 "Negate".to_string(),
                 vec![types::Named::Expression(inner, None)],
+                position,
             )))
         }
         ast::UnaryOperator::Plus => {
@@ -345,6 +355,7 @@ fn parse_unary_operator(
             Ok(Box::new(types::Expression::Function(
                 "UnaryPlus".to_string(),
                 vec![types::Named::Expression(inner, None)],
+                position,
             )))
         }
     }
@@ -365,11 +376,11 @@ pub(super) fn parse_value_expression_ctx(
             }
             Ok(Box::new(types::Expression::Variable(path_expr.clone())))
         }
-        ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
-            parse_binary_operator(ctx, value_expr, op, left_expr, right_expr)
+        ast::Expression::BinaryOperator(op, left_expr, right_expr, position) => {
+            parse_binary_operator(ctx, value_expr, op, left_expr, right_expr, *position)
         }
-        ast::Expression::UnaryOperator(op, expr) => parse_unary_operator(ctx, op, expr),
-        ast::Expression::FuncCall(func_name, select_exprs, within_group_opt) => {
+        ast::Expression::UnaryOperator(op, expr, position) => parse_unary_operator(ctx, op, expr, *position),
+        ast::Expression::FuncCall(func_name, select_exprs, within_group_opt, position) => {
             if within_group_opt.is_some() {
                 return Err(ParseError::InvalidArguments(format!(
                     "{func_name} does not accept WITHIN GROUP"
@@ -415,35 +426,39 @@ pub(super) fn parse_value_expression_ctx(
                 let arg = parse_expression_ctx(ctx, select_expr)?;
                 args.push(*arg);
             }
-            Ok(Box::new(types::Expression::Function(func_name.clone(), args)))
+            Ok(Box::new(types::Expression::Function(
+                func_name.clone(),
+                args,
+                *position,
+            )))
         }
-        ast::Expression::DistinctFuncCall(func_name, _) => Err(ParseError::InvalidArguments(format!(
+        ast::Expression::DistinctFuncCall(func_name, _, _) => Err(ParseError::InvalidArguments(format!(
             "{func_name}(DISTINCT ...) is only supported as a top-level aggregate"
         ))),
         ast::Expression::CaseWhenExpression(cwe) => parse_case_when_expression(ctx, cwe),
-        ast::Expression::Cast(inner, cast_type) => {
+        ast::Expression::Cast(inner, cast_type, position) => {
             let expr = parse_value_expression_ctx(ctx, inner)?;
-            Ok(Box::new(types::Expression::Cast(expr, cast_type.clone())))
+            Ok(Box::new(types::Expression::Cast(expr, cast_type.clone(), *position)))
         }
-        ast::Expression::Subquery(q) => {
+        ast::Expression::Subquery(q, position) => {
             let inner_node = parse_single_column_subquery(ctx, *q.clone(), true)?;
-            Ok(Box::new(types::Expression::Subquery(Box::new(inner_node))))
+            Ok(Box::new(types::Expression::Subquery(Box::new(inner_node), *position)))
         }
         ast::Expression::IsNull(_)
         | ast::Expression::IsNotNull(_)
         | ast::Expression::IsMissing(_)
         | ast::Expression::IsNotMissing(_)
-        | ast::Expression::Like(_, _)
-        | ast::Expression::NotLike(_, _)
-        | ast::Expression::ILike(_, _)
-        | ast::Expression::NotILike(_, _)
+        | ast::Expression::Like(_, _, _)
+        | ast::Expression::NotLike(_, _, _)
+        | ast::Expression::ILike(_, _, _)
+        | ast::Expression::NotILike(_, _, _)
         | ast::Expression::In(_, _)
         | ast::Expression::NotIn(_, _)
-        | ast::Expression::InSubquery(_, _)
-        | ast::Expression::NotInSubquery(_, _)
+        | ast::Expression::InSubquery(_, _, _)
+        | ast::Expression::NotInSubquery(_, _, _)
         | ast::Expression::Exists(_)
-        | ast::Expression::Between(_, _, _)
-        | ast::Expression::NotBetween(_, _, _) => unreachable!("handled by try_parse_predicate_formula"),
+        | ast::Expression::Between(_, _, _, _)
+        | ast::Expression::NotBetween(_, _, _, _) => unreachable!("handled by try_parse_predicate_formula"),
     }
 }
 
@@ -475,11 +490,11 @@ fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
 
 fn parse_condition_ctx(ctx: &PlanCtx<'_>, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     match condition {
-        ast::Expression::BinaryOperator(op, left_expr, right_expr) => {
+        ast::Expression::BinaryOperator(op, left_expr, right_expr, position) => {
             let left = parse_value_expression_ctx(ctx, left_expr)?;
             let right = parse_value_expression_ctx(ctx, right_expr)?;
             let rel_op = parse_relation(op)?;
-            Ok(Box::new(types::Formula::Predicate(rel_op, left, right)))
+            Ok(Box::new(types::Formula::Predicate(rel_op, left, right, *position)))
         }
         _ => {
             // Non-comparison expression in condition context (e.g., a function call
@@ -568,7 +583,7 @@ pub(super) fn parse_aggregate_ctx(
 ) -> ParseResult<types::NamedAggregate> {
     match select_expr {
         ast::SelectExpression::Expression(expr, name_opt) => match &**expr {
-            ast::Expression::FuncCall(func_name, args, within_group_opt) => {
+            ast::Expression::FuncCall(func_name, args, within_group_opt, position) => {
                 if !is_aggregate_name(func_name) {
                     return Err(ParseError::NotAggregateFunction);
                 }
@@ -622,9 +637,9 @@ pub(super) fn parse_aggregate_ctx(
                     }
                     from_str(func_name, named)?
                 };
-                Ok(types::NamedAggregate::new(aggregate, name_opt.clone()))
+                Ok(types::NamedAggregate::new(aggregate, name_opt.clone()).at(*position))
             }
-            ast::Expression::DistinctFuncCall(func_name, args) => {
+            ast::Expression::DistinctFuncCall(func_name, args, position) => {
                 if args.len() != 1 {
                     return Err(ParseError::InvalidArguments(format!(
                         "{func_name}(DISTINCT ...) expects 1 argument, got {}",
@@ -649,7 +664,7 @@ pub(super) fn parse_aggregate_ctx(
                         )));
                     }
                 };
-                Ok(types::NamedAggregate::new(aggregate, name_opt.clone()))
+                Ok(types::NamedAggregate::new(aggregate, name_opt.clone()).at(*position))
             }
             _ => Err(ParseError::TypeMismatch),
         },

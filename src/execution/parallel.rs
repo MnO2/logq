@@ -220,6 +220,7 @@ impl BatchStream for ParallelCountStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::position::Position;
     use crate::common::types::Value;
     use crate::execution::batch::{BATCH_SIZE, BatchToRowAdapter};
     use crate::execution::types::{Expression, Relation};
@@ -334,6 +335,7 @@ mod tests {
                 "elapsed".into(),
             )]))),
             Box::new(Expression::Constant(Value::Int(first_match as i64))),
+            Position::UNKNOWN,
         );
         for threads in [1, 4] {
             let mut stream = count_stream(

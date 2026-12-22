@@ -9,6 +9,7 @@ use super::key_store::{
 };
 use super::merge::merge_accumulator;
 use super::{estimate_accumulator, estimate_group, update_charge};
+use crate::common::position::Position;
 use crate::common::types::Value;
 use crate::execution::batch::{ColumnBatch, TypedColumn};
 use crate::execution::memory::{MemoryReservation, MemoryTracker, estimate_batch};
@@ -49,6 +50,7 @@ impl PartialAggregateState {
             kind: AccumulatorKind::CountStar,
             extraction: ExtractionStrategy::None,
             name: Some(output_name.clone()),
+            position: Position::UNKNOWN,
         }];
         let mut state = Self::new(vec![output_name], &defs, true, memory)?;
         state.accumulators[0] = AccumulatorState::CountStar(count);

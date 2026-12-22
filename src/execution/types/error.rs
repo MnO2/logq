@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::common;
+use crate::common::position::Position;
 use crate::execution::datasource::ReaderError;
 use std::{fmt, io, result};
 
@@ -11,6 +12,15 @@ pub type EvaluateResult<T> = result::Result<T, EvaluateError>;
 pub enum EvaluateError {
     #[error("{0}")]
     Expression(#[from] ExpressionError),
+}
+
+impl EvaluateError {
+    /// [`ExpressionError::at`]
+    #[cold]
+    pub(crate) fn at(self, position: Position) -> Self {
+        let EvaluateError::Expression(error) = self;
+        EvaluateError::Expression(error.at(position))
+    }
 }
 
 pub(crate) type CreateStreamResult<T> = result::Result<T, CreateStreamError>;
@@ -120,6 +130,9 @@ pub enum ExpressionError {
     /// What a function or operator raised, with the call that raised it.
     #[error("{0}")]
     Call(Box<CallError>),
+    /// An error with the place in the query of the operation that raised it.
+    #[error("{1}")]
+    At(Position, Box<ExpressionError>),
 }
 
 /// An error of one function or operator call.
@@ -198,9 +211,28 @@ impl ExpressionError {
         }))
     }
 
+    /// This error as raised by the operation at `position`. The innermost operation raised it:
+    /// an error that has a place keeps it.
+    #[cold]
+    pub(crate) fn at(self, position: Position) -> Self {
+        if !position.is_known() || matches!(self, ExpressionError::At(..)) {
+            return self;
+        }
+        ExpressionError::At(position, Box::new(self))
+    }
+
+    /// The place of the operation that failed, if the query writes one.
+    pub(crate) fn position(&self) -> Position {
+        match self {
+            ExpressionError::At(position, _) => *position,
+            _ => Position::UNKNOWN,
+        }
+    }
+
     /// What went wrong, whichever call it happened in.
     pub fn cause(&self) -> &ExpressionError {
         match self {
+            ExpressionError::At(_, error) => error.cause(),
             ExpressionError::Call(call) => &call.cause,
             error => error,
         }
