@@ -4,8 +4,6 @@
 
 ### Bug Fixes
 
-- **Long and deeply nested queries no longer overflow the stack on Windows**:
-  - The main thread has 1 MiB of stack there. A few hundred `UNION ALL` or chained operators, which the parser accepts (up to 768), ended the program with `thread 'main' has overflowed its stack`. A query is now planned and run on a thread with 64 MiB, which the system backs with memory only where it is used. The same goes for macOS and Linux, where a small `ulimit -s` had this effect.
 - **A damaged temporary file is an error, and no longer a panic or a wrong answer**:
   - A query under `--max-memory` writes what does not fit to a temporary file. If the file system gave back other bytes than were written, without an error, the query took them for values. Zeros, as a lost write leaves them, are a row without columns, an empty text or an empty group: `ORDER BY ... LIMIT`, `GROUP BY`, `count(DISTINCT ...)` and `LEFT`/`FULL JOIN` could panic, and `percentile_disc`, `SELECT DISTINCT *` and `SELECT * ... EXCEPT` could return a wrong result without a word.
   - Every block of these files now has a CRC-32 of its lengths and bytes, which is checked before anything is decoded. The query ends with `temporary sort file: corrupt spill data (checksum)`, or `temporary spill file: ...`, after the rows that come before.
@@ -20,6 +18,16 @@
   - It led to one defect of the engine, the damaged temporary file above. See [verification.md](docs/verification.md#faults-on-both-sides-of-a-boundary-scriptsfault_boundary_fuzzpy).
   - The events come from a probe that the memory tracker of a query carries (`src/execution/probe/`, feature `bench-internals`). It is empty in a default build, which has no switch for faults.
 - **`scripts/architecture_harness.py --suite faults`** runs the 23 contracts of this without the fuzzer.
+
+## 0.6.1 - 2026-12-22
+
+### Bug Fixes
+
+- **Long and deeply nested queries no longer overflow the stack on Windows**:
+  - The main thread has 1 MiB of stack there. A few hundred `UNION ALL` or chained operators, which the parser accepts (up to 768), ended the program with `thread 'main' has overflowed its stack`. A query is now planned and run on a thread with 64 MiB, which the system backs with memory only where it is used. The same goes for macOS and Linux, where a small `ulimit -s` had this effect.
+
+### Testing, Refactoring & Documentation
+
 - **CI reports every test program that fails (`--no-fail-fast`)**: the tests on Windows stopped at the first one and said nothing about those after it.
 
 ## 0.6.0 - 2026-12-21
