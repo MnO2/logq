@@ -6209,21 +6209,24 @@ fn round3_batch2c_long_flat_chains_and_distinct_error_messages() {
     );
 
     // 3. Exceeding flat chain cap reports "expression chain length exceeded", NOT "nesting depth".
-    let huge_or = format!("select id from it where id = 0{}", " or id = 1".repeat(10_000));
-    let out = Command::new(env!("CARGO_BIN_EXE_logq"))
-        .args(["query", "--table", &spec, &huge_or])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("expression chain length exceeded"),
-        "expected chain length message, got: {stderr}"
-    );
-    assert!(
-        !stderr.contains("nesting depth"),
-        "flat chain should not mention nesting depth: {stderr}"
-    );
+    // A command line ends at 32,767 characters on Windows, too few for more than 8,192 terms.
+    if !cfg!(windows) {
+        let huge_or = format!("select id from it where id = 0{}", " or id = 1".repeat(10_000));
+        let out = Command::new(env!("CARGO_BIN_EXE_logq"))
+            .args(["query", "--table", &spec, &huge_or])
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("expression chain length exceeded"),
+            "expected chain length message, got: {stderr}"
+        );
+        assert!(
+            !stderr.contains("nesting depth"),
+            "flat chain should not mention nesting depth: {stderr}"
+        );
+    }
 
     // 4. Deep parenthesis nesting still reports "query nesting depth exceeded".
     let deep = format!("select {}1{} from it", "(".repeat(200), ")".repeat(200));

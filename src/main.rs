@@ -258,7 +258,31 @@ where
     Ok(data_sources)
 }
 
+/// Stack of the thread that plans and runs a query. The planner, the evaluation of expressions and
+/// `Drop` go down a query by recursion, as far as the limits of the parser (`MAX_CHAIN_LENGTH`,
+/// `MAX_PARSE_DEPTH`) let it be deep: 3 MiB in a release build and 23 MiB in a debug build. The
+/// main thread has 1 MiB on Windows and 8 MiB elsewhere. The system reserves addresses for the
+/// stack and gives it memory only where it is used.
+const QUERY_STACK_BYTES: usize = 64 * 1024 * 1024;
+
 fn main() {
+    // It has the name of the thread that it stands in for, which a panic shows.
+    let thread = std::thread::Builder::new()
+        .name("main".into())
+        .stack_size(QUERY_STACK_BYTES);
+    match thread.spawn(run) {
+        // The thread has reported its panic; 101 is how a program ends that panics.
+        Ok(query) => {
+            if query.join().is_err() {
+                std::process::exit(101);
+            }
+        }
+        // Without room for another thread, all but the deepest queries still run on this one.
+        Err(_) => run(),
+    }
+}
+
+fn run() {
     let cli = Cli::parse_from(preprocess_sql_comment_args(std::env::args_os().collect()));
     match cli.command {
         Some(Commands::Query {

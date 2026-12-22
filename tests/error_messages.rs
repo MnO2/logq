@@ -280,6 +280,10 @@ fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
         ("1000 postfix IS NULL", long_postfix),
         ("1000 UNION ALL", long_union),
     ] {
+        // A command line ends at 32,767 characters on Windows, too few for more than 8,192 terms.
+        if cfg!(windows) && query.len() > 32_000 {
+            continue;
+        }
         let out = query_output(&query);
         assert_eq!(out.status.code(), Some(1), "{name} should exit 1 cleanly");
         assert!(out.stdout.is_empty(), "{name} should produce no stdout");
@@ -289,6 +293,63 @@ fn parser_rejects_empty_order_by_unclosed_comment_and_deep_nesting_cleanly() {
             "{name}: expected chain length diagnostic, got {stderr:#?}"
         );
     }
+}
+
+/// Runs a query with 1 MiB of stack for the main thread, which is what Windows gives it. macOS and
+/// Linux give it 8 MiB, so a query that overflows on Windows only is not noticed there.
+fn output_with_the_main_stack_of_windows(query: &str) -> std::process::Output {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("in.jsonl");
+    std::fs::write(&input, "{\"a\":1}\n").unwrap();
+    let table = format!("it:jsonl={}", input.display());
+    let args = ["query", "--threads", "1", "--output", "csv", "--table", &table, query];
+    let logq = env!("CARGO_BIN_EXE_logq");
+    let mut command = if cfg!(unix) {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "ulimit -s 1024 && exec \"$0\" \"$@\"", logq]);
+        shell
+    } else {
+        Command::new(logq)
+    };
+    command.args(args).output().unwrap()
+}
+
+#[test]
+fn queries_within_the_parser_limits_do_not_overflow_a_small_main_stack() {
+    // As long and as deep as the parser accepts (`MAX_CHAIN_LENGTH`, `MAX_PARSE_DEPTH`).
+    for (name, query, expected) in [
+        (
+            "additions",
+            format!("select a{} from it", " + 1".repeat(750)),
+            "751\n".to_string(),
+        ),
+        (
+            "IS NULL",
+            format!("select a{} from it", " is null".repeat(750)),
+            "false\n".to_string(),
+        ),
+        (
+            "UNION ALL",
+            format!("select a from it{}", " union all select a from it".repeat(750)),
+            "1\n".repeat(751),
+        ),
+        (
+            "calls",
+            format!("select {}a{} from it", "abs(".repeat(90), ")".repeat(90)),
+            "1\n".to_string(),
+        ),
+    ] {
+        let out = output_with_the_main_stack_of_windows(&query);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "{name}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), expected, "{name}");
+    }
+
+    let deep = format!("select {}1{} from it", "(".repeat(5_000), ")".repeat(5_000));
+    let out = output_with_the_main_stack_of_windows(&deep);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("query nesting depth exceeded"), "{stderr}");
 }
 
 #[test]

@@ -1,5 +1,16 @@
 # CHANGELOG — PartiQL Implementation Progress
 
+## Unreleased
+
+### Bug Fixes
+
+- **Long and deeply nested queries no longer overflow the stack on Windows**:
+  - The main thread has 1 MiB of stack there. A few hundred `UNION ALL` or chained operators, which the parser accepts (up to 768), ended the program with `thread 'main' has overflowed its stack`. A query is now planned and run on a thread with 64 MiB, which the system backs with memory only where it is used. The same goes for macOS and Linux, where a small `ulimit -s` had this effect.
+
+### Testing, Refactoring & Documentation
+
+- **CI reports every test program that fails (`--no-fail-fast`)**: the tests on Windows stopped at the first one and said nothing about those after it.
+
 ## 0.6.0 - 2026-12-21
 
 ### Breaking Changes
