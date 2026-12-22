@@ -66,9 +66,10 @@ Without the model executable, `lean_differential` passes with a "SKIPPED" notice
 `cargo test` works without Lean. CI's `verified-model` job builds the model and runs the
 differential test with `LOGQ_REQUIRE_LEAN_MODEL=1`.
 
-Two parts of logq that Lean does not model have contracts of their own: which column a name means
-(`src/logical/binding/`), and how a parallel scan goes on and ends
-(`src/execution/pipeline/progress.rs`). They are tests by name, listed in three suites:
+Parts of logq that Lean does not model have contracts of their own: which column a name means
+(`src/logical/binding/`), how a parallel scan goes on and ends
+(`src/execution/pipeline/progress.rs`), and that a query is planned with its own set of rules
+(`src/logical/pushdowns.rs`). They are tests by name, listed in four suites:
 
 ```bash
 python3 scripts/architecture_harness.py                      # all suites, about 40 s
@@ -733,6 +734,133 @@ says, so `batch4` and `budget` set the test hook `LOGQ_PARALLEL_SCAN_MIN_BYTES=1
 its `--threads` and `--max-memory` from a list on both sides of the budgets at which one more
 worker is admitted, and the 12,000-row table `b` holds strings and nested objects whose batches
 are several hundred KiB, so those budgets bind.
+
+### Moved conditions and limits (`scripts/optimizer_error_fuzz.py`)
+
+A query that fails shows rows first. The three rules that push something down (`LIMIT` into `UNION
+ALL`, `HAVING` below `GROUP BY`, conditions below joins) must not change which rows these are, which
+error comes first, or whether there is one. [`scripts/optimizer_error_fuzz.py`](../scripts/optimizer_error_fuzz.py)
+runs random queries, about half of which fail, with and without the rules, and holds every run
+against one answer that is worked out from the input lines. So runs that are wrong alike fail too.
+
+```bash
+cargo build --locked --all-features --bin logq --example optimizer_rules
+runner=target/debug/examples/optimizer_rules
+python3 scripts/optimizer_error_fuzz.py --runner "$runner" --cli target/debug/logq --seed 42 --cases 100 --masks 000,111 --modes file,row --out target/opt42 --shrink
+python3 scripts/optimizer_error_fuzz.py --runner "$runner" --seed 42 --index 17 --masks all
+python3 scripts/optimizer_error_fuzz.py --runner "$runner" --replay target/opt42/first.json    # after a failure
+python3 -m unittest discover -s scripts -p 'test_optimizer_error_fuzz.py'                      # the tool itself
+python3 scripts/optimizer_error_mutants.py --runner "$runner"                                  # does it find defects?
+```
+
+**Masks.** [`examples/optimizer_rules.rs`](../examples/optimizer_rules.rs) (feature `bench-internals`)
+runs one query with the rules of a mask, three digits for `limit`, `having` and `filters`. `111` is
+what logq does, and `--cli` checks that byte by byte, the plan included. `000` turns these three off
+and nothing else: the other rewrites, the keys that the parser finds for hash joins and the executor
+stay, so only the answer watches over them. The mask belongs to one query
+([`pushdowns.rs`](../src/logical/pushdowns.rs)) and reaches its subqueries and branches. A default
+build of logq has no such switch. For each `optimize_plan` the runner writes what each rule did: `off`,
+`idle` (the plan has no place for it), `refused` (it has one, and the plan stays) or `rewrote`.
+
+**Cases.** A query is a small tree ([`optimizer_error_model.py`](../scripts/optimizer_error_model.py))
+that renders the SQL and with it the column of whatever can fail. A case depends on its seed and index
+only, and is the same for every mask and mode. 13 scenarios take turns: `join`, `guard`, `reverse`,
+`empty`, `first`, `having`, `aggregate`, `union`, `branch`, `stream`, `sort`, `limit` and `read`. Drawn
+at random are the kind of join, the conditions and their order, `AND`/`OR`/`NOT`, the side and row of
+each fault, repeated and NULL keys, empty tables, the aggregates, CTEs and derived tables, `ORDER BY`,
+and `LIMIT`/`OFFSET` in front of, at and behind the error. Four things fail, each with a message of its
+own: a `CAST` of text, a product outside of 64 bits, `SUM` of text, and a line that is no JSON.
+
+**Answers.** The model evaluates the tree one row at a time: a join reads its right table first and
+then pairs row by row, a grouping and `ORDER BY` read everything, `LIMIT` asks for no row after its
+last, and NULL does not stop `AND` or `OR`. It never looks at logq's output or plan. From the same tree
+it says which rules have to rewrite the query, and which have to leave it alone.
+
+**Verdicts.** Each run is held against the answer first: exit code, NDJSON as written, and the error
+with its kind and its column in the SQL, or its table and line. Rows are never sorted, and rows before
+an error count like any others. Then the runs are compared with each other as they stand, but for the
+name of the input and the number of a thread, and the rules with the trace and, apart from it, with
+the printed plan. A failed case is a `common_error`, `rule_difference` (it is then run with one rule
+more at a time, which names the rule), `mode_difference`, `cli_difference`, `plan` (`not_rewritten`,
+`rewritten`, `mask_ignored`, `plan_unchanged`, ...), `timeout`, `panic`, `crash` or `tool_error`. The
+exit code is 1 for a failed case, for a scenario without a case and for a rule that was never seen to
+rewrite or to refuse, and 2 for wrong arguments.
+
+`--out` holds `summary.json` and `case-N.json` with the revision, the hash of the runner, the SQL, the
+input lines (base64), the answer, each run with its trace and plan, and the differences between plans.
+`--replay` reads the query and the lines from there and takes the program from the command line only.
+`--shrink` drops lines, conditions and columns and makes limits and values small, works the answer and
+the columns out again, and keeps a step only if every mask and mode fails as before and the rules do
+the same.
+
+**Results.** Seeds 42 and 137, 100 cases each, masks `000` and `111`, both modes, beside logq itself:
+1,200 runs, no failure. 26 cases with all eight masks: 468 runs, no failure. Other seeds: 4,490 cases,
+29,840 runs, no failure.
+
+| Seed 42 / 137, 100 cases each | rewrote | refused | nothing to do |
+| --- | --- | --- | --- |
+| `limit` | 11 / 12 | 7 / 7 | 82 / 81 |
+| `having` | 7 / 7 | 11 / 11 | 82 / 82 |
+| `filters` | 25 / 22 | 15 / 20 | 60 / 58 |
+
+In 3 cases of each seed (5, 44 and 96), `HAVING` gives its condition to the `WHERE` below the grouping
+and the join rule takes it on from there: `filters` is `idle` under `001` and `rewrote` under `011`.
+
+**One known defect.** A plan keeps no positions, so logq finds the column of an error by looking for
+the operation in the text ([`diagnostics.rs`](../src/app/diagnostics.rs)). Of two `CAST`s it always
+marks the first, also where the second one failed:
+
+```bash
+printf '{"s":"1","u":"x"}\n' > /tmp/a.jsonl
+target/debug/logq query --table a:jsonl=/tmp/a.jsonl 'select cast(s as int) as z from a where cast(u as int) <> 0'
+# marks column 8, cast(s as int); column 41, cast(u as int), is the one that fails
+```
+
+The answers keep the right column. A case that is wrong in this alone, and in every run alike, counts
+as `known_defect` and not as failed (2 and 1 of the 100 cases above); `--strict` makes it a failure.
+Two errors with different messages are told apart, and most queries with two faults have those. But a
+rule that swapped two `CAST`s without changing a row could not be seen, neither here nor by a user.
+
+**Does it detect bugs?** [`optimizer_error_mutants.py`](../scripts/optimizer_error_mutants.py) builds a
+copy of the source with 15 defects, one of which is active at a time. The program itself has none of
+them. All are found with 100 cases of seed 42, 137, 7 or 2026, and where one rule is at fault, it alone
+is blamed.
+
+| Defect | Failed cases (seed 42) |
+| --- | --- |
+| a condition behind a `CAST` goes below the join; or `k = 1` in front of one goes there whole | 13; 1, `rule_difference` by `filters` |
+| a condition on the right table goes below a `LEFT JOIN` | 2, `rule_difference` by `filters` |
+| `HAVING` moves in spite of a `SUM` that fails; in spite of another condition that fails | 2; 3, `rule_difference` by `having` |
+| branches return `LIMIT` rows, not `LIMIT + OFFSET`; `LIMIT` passes a condition and `DISTINCT` | 2; 5, `rule_difference` by `limit` |
+| a rule panics; hangs; does nothing | 7 `panic`; 2 of 9 `timeout`; 25 `plan` |
+| the mask is ignored; is ignored and the trace denies it | 100; 39 `plan` |
+| `AND` starts at its right side; `LIMIT` reads on; an error drops the rows before it | 20; 14; 30, `common_error` |
+
+[`tests/fixtures/optimizer_errors`](../tests/fixtures/optimizer_errors) keeps a case of the first
+defect as it was found (8 lines, 263 bytes of input, 96 characters of SQL) and reduced (3 lines, 37
+bytes, 67 characters). It fails on the copy and passes on logq:
+
+```bash
+python3 scripts/optimizer_error_mutants.py --build-only
+case=tests/fixtures/optimizer_errors/filters_pass_errors.min.json
+python3 scripts/optimizer_error_fuzz.py --runner target/optimizer-mutants/bin/filters_pass_errors --replay "$case"   # fails as recorded
+python3 scripts/optimizer_error_fuzz.py --runner "$runner" --replay "$case"                                          # passes now
+```
+
+**The black-box harness** ([`optimizer_error_harness.py`](../scripts/optimizer_error_harness.py)) stays
+as an independent check: 13 fixed queries on logq and on a build of an older revision without the three
+rules. `build_optimizer_reference.sh` takes the rules out of the `optimize_plan` of `6c1d421`, whose
+shape has changed since, so it needs that revision:
+
+```bash
+ref=$(bash scripts/build_optimizer_reference.sh 6c1d421)
+python3 scripts/optimizer_error_harness.py target/debug/logq --reference "$ref" --seed 42 --rounds 3     # 78 checks
+python3 scripts/optimizer_error_harness.py target/debug/logq --reference "$ref" --seed 137 --rounds 10   # 260 checks
+```
+
+CI runs 100 cases with two masks and 13 with all eight on Linux after `cargo test --all-features`,
+which has built both programs. That is 834 runs in 7 s. One thread, JSONL and small inputs only:
+parallel scans, spilling, the other rewrites and `RIGHT`/`FULL JOIN` are not covered here.
 
 ### Metamorphic fuzzing of grouped queries (`scripts/metamorphic_fuzz.py`)
 

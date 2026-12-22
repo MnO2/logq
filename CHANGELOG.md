@@ -157,6 +157,13 @@
 
 ### Testing, Refactoring & Documentation
 
+- **Fuzzer for the errors of optimized queries (`scripts/optimizer_error_fuzz.py`)**:
+  - Random queries, about half of which fail, run with and without the three rules that push down `LIMIT`, `HAVING` and join conditions. Each run is held against an answer worked out from the input lines: the rows before the error, which error comes first, and where. So it also sees what a comparison with another build cannot: both wrong alike. It reads from the trace and from the plan that each rule rewrote what it has to, and nothing else.
+  - `examples/optimizer_rules.rs` (feature `bench-internals`) plans one query with chosen rules (`src/logical/pushdowns.rs`). The rules are part of the query, its subqueries and branches; the program has no switch for them, and its plans are the same as before.
+  - Failing cases are saved, run again with `--replay` and made smaller with `--shrink`. `scripts/optimizer_error_mutants.py` puts 15 defects into a copy of the source, and all of them are found.
+  - No defect in the three rules: 1,200 runs of seeds 42 and 137, 468 with all eight masks, and 29,840 of other seeds. One defect elsewhere, not fixed: of two `CAST`s in a query the error marks the first, also where the second one failed (`select cast(s as int) as z from a where cast(u as int) <> 0`).
+  - CI runs 113 cases (834 runs, about 7 s) after the tests, without another build. `scripts/architecture_harness.py` has a suite `optimizer` of 8 tests.
+  - `scripts/fuzz_common.py` has what this fuzzer and `metamorphic_fuzz.py` share.
 - **Metamorphic fuzzer for grouped queries (`scripts/metamorphic_fuzz.py`)**:
   - Random pairs of equivalent queries (another order of the `SELECT` list or of the keys, one more alias of a key, another table alias, qualified paths), each checked against an answer that is worked out from the input rows. So it sees what comparing pipelines or the two queries cannot: both wrong alike. Python 3.9 and a logq binary are enough.
   - A pair depends on its seed and index only. Failing pairs are saved with their rows, queries, answers and output, run again with `--replay`, and made smaller with `--shrink`, which keeps the way in which they fail.

@@ -54,6 +54,21 @@ jobs:
         run: |
           python3 scripts/architecture_harness.py --timeout 900
           python3 scripts/architecture_harness.py --suite progress --repeat 3
+      # `cargo test` built both programs. Each query runs with the rules that move conditions and
+      # limits on and off, and every run is held against an answer worked out from the input lines.
+      - name: Optimizer error fuzz smoke
+        id: optimizer_errors
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          fuzz="python3 scripts/optimizer_error_fuzz.py --runner target/debug/examples/optimizer_rules --cli target/debug/logq --seed 42 --shrink"
+          $fuzz --cases 100 --masks 000,111 --out target/optimizer-errors/two-masks
+          $fuzz --cases 13 --masks all --out target/optimizer-errors/all-masks
+      - name: Keep the failing queries
+        if: failure() && steps.optimizer_errors.outcome == 'failure'
+        uses: actions/upload-artifact@v7
+        with:
+          name: optimizer-error-failures
+          path: target/optimizer-errors
 
   default-features:
     name: Default features (clippy + test + python)

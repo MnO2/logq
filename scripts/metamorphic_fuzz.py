@@ -31,13 +31,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import metamorphic_model as model
+from fuzz_common import Output, choices, earlier_files, read_rows, text_of, typed
 from metamorphic_shrink import measures, shrink
 
 FORMAT, VERSION = "logq-metamorphic-case", 1
 SUMMARY = "logq-metamorphic-summary"
 MODES = ("file", "row")
 SIDES = ("base", "variant")
-MAX_SAVED = 200  # failing pairs that one run writes
 MAX_PRINTED = 10
 
 
@@ -122,44 +122,13 @@ class Cli:
         try:
             done = subprocess.run(command, input=stdin, capture_output=True, timeout=self.timeout, env=env)
         except subprocess.TimeoutExpired as exc:
-            return Run(None, _text(exc.stdout), _text(exc.stderr), "timeout")
+            return Run(None, text_of(exc.stdout), text_of(exc.stderr), "timeout")
         except OSError as exc:
             return Run(None, "", str(exc), "not_run")
-        return Run(done.returncode, _text(done.stdout), _text(done.stderr))
-
-
-def _text(data: Optional[bytes]) -> str:
-    return (data or b"").decode("utf-8", errors="backslashreplace")
+        return Run(done.returncode, text_of(done.stdout), text_of(done.stderr))
 
 
 # --- Verdicts ----------------------------------------------------------------------------------
-
-
-def read_rows(stdout: str) -> List[dict]:
-    """NDJSON as logq has to write it: one object on each line, no field twice, plain numbers."""
-
-    def unique(pairs):
-        if len(dict(pairs)) != len(pairs):
-            raise ValueError("a field stands twice in one row")
-        return dict(pairs)
-
-    def constant(name):
-        raise ValueError(f"{name} is no JSON")
-
-    if stdout and not stdout.endswith("\n"):
-        raise ValueError("the last line does not end")
-    rows = []
-    for line in stdout.split("\n")[:-1]:
-        row = json.loads(line, object_pairs_hook=unique, parse_constant=constant)
-        if not isinstance(row, dict):
-            raise ValueError(f"not an object: {line[:80]}")
-        rows.append(row)
-    return rows
-
-
-def _typed(row):
-    """1, 1.0 and true are equal in Python, but not here. Neither is another order of fields."""
-    return [(name, type(held).__name__, repr(held)) for name, held in row.items()]
 
 
 def judge(run: Run, expected: List[dict]) -> Verdict:
@@ -176,7 +145,7 @@ def judge(run: Run, expected: List[dict]) -> Verdict:
         rows = read_rows(run.stdout)
     except (ValueError, RecursionError) as exc:
         return Verdict("bad_output", f"{exc}: {run.stdout[:200]!r}")
-    if [_typed(row) for row in rows] == [_typed(row) for row in expected]:
+    if [typed(row) for row in rows] == [typed(row) for row in expected]:
         return Verdict("ok", rows=rows)
     names = list(expected[0]) if expected else []
     other = next((row for row in rows if list(row) != names), None)
@@ -184,12 +153,12 @@ def judge(run: Run, expected: List[dict]) -> Verdict:
         return Verdict("wrong_columns", f"expected {names}, got {list(other)}", rows)
     if len(rows) != len(expected):
         return Verdict("wrong_row_count", f"expected {len(expected)} rows, got {len(rows)}", rows)
-    at = next(i for i, row in enumerate(rows) if _typed(row) != _typed(expected[i]))
+    at = next(i for i, row in enumerate(rows) if typed(row) != typed(expected[i]))
     detail = f"row {at + 1}: expected {json.dumps(expected[at])}, got {json.dumps(rows[at])}"
     if rows == expected:
         return Verdict("wrong_type", detail, rows)
     # As multisets, so that a duplicate row counts as often as it is there.
-    if Counter(map(repr, map(_typed, rows))) == Counter(map(repr, map(_typed, expected))):
+    if Counter(map(repr, map(typed, rows))) == Counter(map(repr, map(typed, expected))):
         return Verdict("wrong_order", detail, rows)
     return Verdict("wrong_value", detail, rows)
 
@@ -206,8 +175,8 @@ def compare_sides(pair: Pair, base: Verdict, variant: Verdict) -> str:
         kept = [{old: row[old] for old, _ in pair.column_map} for row in base.rows]
     except KeyError:
         return "broken"
-    same = [_typed(row) for row in added] == [_typed(row) for row in copied]
-    same = same and [_typed(row) for row in restored] == [_typed(row) for row in kept]
+    same = [typed(row) for row in added] == [typed(row) for row in copied]
+    same = same and [typed(row) for row in restored] == [typed(row) for row in kept]
     return "holds" if same else "broken"
 
 
@@ -343,53 +312,13 @@ def describe(pair: Pair, outcome: Outcome) -> str:
     return "\n".join(text)
 
 
-def earlier_files(directory: Path) -> List[Path]:
-    """What an earlier run left in `directory`. A file of another origin with such a name is an error."""
-    found = []
-    for path in sorted(directory.iterdir()):
-        if re.fullmatch(r"(case-\d+|first)(\.min)?\.json|summary\.json", path.name):
-            held = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(held, dict) or held.get("format") not in (FORMAT, SUMMARY):
-                raise ValueError(f"{path} is not a file of this program")
-            found.append(path)
-    return found
-
-
-class Output:
-    """The files of a run. They replace those of an earlier one."""
-
-    def __init__(self, directory: Optional[Path]):
-        self.directory = directory
-        self.saved = 0
-        if directory:
-            for path in earlier_files(directory):
-                path.unlink()
-
-    def write(self, name: str, held: dict) -> Optional[Path]:
-        if not self.directory:
-            return None
-        path = self.directory / name
-        path.write_text(json.dumps(held, indent=1) + "\n", encoding="utf-8")
-        return path
-
-    def save(self, case, held, suffix="") -> Optional[Path]:
-        is_first = self.saved == 0
-        if not suffix:
-            if self.saved == MAX_SAVED:
-                return None
-            self.saved += 1
-        if is_first or (suffix and self.saved == 1):
-            self.write(f"first{suffix}.json", held)
-        return self.write(f"case-{case.index}{suffix}.json", held)
-
-
 def fuzz(args, cli: Cli) -> int:
     indices = [args.index] if args.index is not None else range(args.cases)
     names = list(model.SCENARIOS)
     wanted = (
         [names[args.index % len(names)]] if args.index is not None else args.scenarios or names[: args.cases]
     )
-    output = Output(args.out)
+    output = Output(args.out, (FORMAT, SUMMARY))
     stats = {
         name: dict(generated=0, run=0, redraws=0, failed=0, executions=0, seconds=0.0, failures=Counter())
         for name in wanted
@@ -524,17 +453,6 @@ def replay(args, cli: Cli) -> int:
 # --- Arguments ---------------------------------------------------------------------------------
 
 
-def _choices(allowed):
-    def parse(text):
-        names = [name.strip() for name in text.split(",")]
-        unknown = [name for name in names if name not in allowed]
-        if unknown or len(set(names)) != len(names):
-            raise argparse.ArgumentTypeError(f"{text!r} is not a list of {', '.join(allowed)}")
-        return names
-
-    return parse
-
-
 def parse_arguments(argv):
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
@@ -546,10 +464,10 @@ def parse_arguments(argv):
     which.add_argument("--index", type=int, help="run this pair only")
     which.add_argument("--replay", type=Path, help="run the data and queries of a saved pair")
     parser.add_argument(
-        "--modes", type=_choices(MODES), help="file, row (stdin row reader), or both (default)"
+        "--modes", type=choices(MODES), help="file, row (stdin row reader), or both (default)"
     )
     parser.add_argument(
-        "--scenarios", type=_choices(tuple(model.SCENARIOS)), help="run these only; each has to have a pair"
+        "--scenarios", type=choices(tuple(model.SCENARIOS)), help="run these only; each has to have a pair"
     )
     parser.add_argument("--out", type=Path, help="directory for failing pairs and summary.json")
     parser.add_argument("--shrink", action="store_true", help="also write smaller pairs (needs --out)")
@@ -583,7 +501,7 @@ def parse_arguments(argv):
     if args.out:
         try:
             args.out.mkdir(parents=True, exist_ok=True)
-            earlier_files(args.out)
+            earlier_files(args.out, (FORMAT, SUMMARY))
         except (OSError, ValueError) as exc:
             parser.error(f"--out: {exc}")
     return args

@@ -1,0 +1,486 @@
+{
+ "format": "logq-optimizer-error-case",
+ "version": 1,
+ "commit": "6c1d421389dd07ebd4d9532d5ee9ff6cf2db36b7",
+ "changed": true,
+ "runner_sha256": "c8bacafde6112517b3c66d8dcf46a2ae43213f61d36ccc54cf456acc7d13229f",
+ "seed": 42,
+ "index": 2,
+ "scenario": "reverse",
+ "sql": "select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2",
+ "tables": {
+  "a": {
+   "base64": "eyJpZCI6MSwiayI6MSwicyI6IjQyIiwidSI6Ijc2In0KeyJpZCI6MiwiayI6MSwicyI6ImJhZCIsInUiOiJ4In0KeyJpZCI6MywiayI6MiwicyI6IjQyIiwidSI6IjU1In0KeyJpZCI6NCwiayI6MiwicyI6IjE5IiwidSI6IjEifQo="
+  },
+  "b": {
+   "base64": "eyJpZCI6MSwiayI6MywicyI6IjM3IiwidSI6IjI4In0KeyJpZCI6MiwiayI6MSwicyI6IjMxIiwidSI6IjkxIn0KeyJpZCI6MywiayI6bnVsbCwicyI6IjI1IiwidSI6IjMwIn0KeyJpZCI6NCwiayI6MiwicyI6IjgyIiwidSI6IjI5In0K"
+  }
+ },
+ "modes": [
+  "file",
+  "row"
+ ],
+ "masks": [
+  "000",
+  "100",
+  "110",
+  "111"
+ ],
+ "expected": {
+  "exit": 1,
+  "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+  "error": "cast:45",
+  "rules": {
+   "000": {
+    "limit": "off",
+    "having": "off",
+    "filters": "off"
+   },
+   "100": {
+    "limit": "idle",
+    "having": "off",
+    "filters": "off"
+   },
+   "110": {
+    "limit": "idle",
+    "having": "idle",
+    "filters": "off"
+   },
+   "111": {
+    "limit": "idle",
+    "having": "idle",
+    "filters": "refused"
+   }
+  }
+ },
+ "classes": [
+  "plan",
+  "rule_difference"
+ ],
+ "blamed": [
+  "filters"
+ ],
+ "failures": [
+  {
+   "mode": "file",
+   "mask": "111",
+   "kinds": [
+    "missing_error",
+    "rewritten:filters"
+   ]
+  },
+  {
+   "mode": "row",
+   "mask": "111",
+   "kinds": [
+    "missing_error",
+    "rewritten:filters"
+   ]
+  }
+ ],
+ "plan_differences": {
+  "100": [],
+  "110": [],
+  "111": [
+   "--- 000",
+   "+++ 111",
+   "@@ -1,5 +1,6 @@",
+   " Map([b.id AS v, b.id AS z])",
+   "-\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+   "+\u2514\u2500 Filter(CAST(a.s AS Int) != 0)",
+   "    \u2514\u2500 CrossJoin",
+   "-      \u251c\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+   "+      \u251c\u2500 Filter(a.id < 2)",
+   "+      \u2502  \u2514\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+   "       \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+  ]
+ },
+ "runs": [
+  {
+   "mode": "file",
+   "mask": "000",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "file",
+   "mask": "100",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "file",
+   "mask": "110",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "file",
+   "mask": "111",
+   "exit": 0,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "",
+   "error": "",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "rewrote"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "refused"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter(CAST(a.s AS Int) != 0)",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 Filter(a.id < 2)",
+    "      \u2502  \u2514\u2500 DataSource(a:jsonl=a.jsonl AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "row",
+   "mask": "000",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=stdin AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "row",
+   "mask": "100",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=stdin AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "row",
+   "mask": "110",
+   "exit": 1,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "error: Type Mismatch\n  --> query:1:45\n  |\n1 | select b.id as v, b.id as z from a, b where cast(a.s as int) <> 0 and a.id < 2\n  |                                             ^~~~ expression type mismatch\n  = hint: check the value and target types\n",
+   "error": "cast:45",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "off"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "off"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter((CAST(a.s AS Int) != 0 AND a.id < 2))",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 DataSource(a:jsonl=stdin AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  },
+  {
+   "mode": "row",
+   "mask": "111",
+   "exit": 0,
+   "problem": "",
+   "stdout": "{\"v\":1,\"z\":1}\n{\"v\":2,\"z\":2}\n{\"v\":3,\"z\":3}\n{\"v\":4,\"z\":4}\n",
+   "stderr": "",
+   "error": "",
+   "events": [
+    {
+     "pass": 0,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 0,
+     "rule": "filters",
+     "outcome": "rewrote"
+    },
+    {
+     "pass": 1,
+     "rule": "limit",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "having",
+     "outcome": "idle"
+    },
+    {
+     "pass": 1,
+     "rule": "filters",
+     "outcome": "refused"
+    }
+   ],
+   "plan": [
+    "Map([b.id AS v, b.id AS z])",
+    "\u2514\u2500 Filter(CAST(a.s AS Int) != 0)",
+    "   \u2514\u2500 CrossJoin",
+    "      \u251c\u2500 Filter(a.id < 2)",
+    "      \u2502  \u2514\u2500 DataSource(a:jsonl=stdin AS [a])",
+    "      \u2514\u2500 DataSource(b:jsonl=b.jsonl AS [b])"
+   ]
+  }
+ ]
+}
