@@ -19,3 +19,8 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# GitHub no longer runs `macos-14`, which dist 0.32 picks for this target. A job without a runner cancels the
+# release: v0.4.0 and v0.5.0 have no binaries for that reason.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
