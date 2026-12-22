@@ -1,6 +1,6 @@
 # CHANGELOG — PartiQL Implementation Progress
 
-## Unreleased
+## 0.6.0 - 2026-12-21
 
 ### Breaking Changes
 
@@ -29,6 +29,8 @@
 
 ### Bug Fixes
 
+- **Releases have binaries again (`dist-workspace.toml`)**:
+  - 0.4.0 and 0.5.0 reached crates.io only. GitHub no longer runs `macos-14`, on which the Apple Silicon build was to run, and a build without a runner cancels the release, so the installers of the README still gave 0.3.0. That build now asks for `macos-15`.
 - **A runtime error marks the operation that failed**:
   - `SELECT CAST(s AS INT) AS z FROM t WHERE CAST(u AS INT) <> 0` marked the first `CAST` where the second one failed. The plan kept no positions, so the message looked for its place in the text of the query and took the first operation of the kind. The same went for the second of two `abs(...)`, `+`, `*`, `SUM` or scalar subqueries. A comparison, `LIKE` or `BETWEEN` that failed was marked at whatever `CAST` or operator the query had, or at `SELECT`.
   - Every operation carries the place where the query writes it, from the parser to the error. Calls, `CAST`, operators, comparisons, `LIKE`, `BETWEEN`, `SUM`, `AVG`, `approx_percentile`, scalar subqueries and `IN (SELECT ...)` are marked where they stand, alike on the row, batch and parallel pipelines. Of two aggregates that fail, the one that fails in the earlier row is marked.
@@ -162,6 +164,7 @@
 
 ### Testing, Refactoring & Documentation
 
+- **Clippy is clean on x86-64 again**: `LikeShape` (`src/execution/batch_predicate.rs`) has a variant that is large there only, which the lint of an Apple Silicon machine does not show.
 - **Fuzzer for the errors of optimized queries (`scripts/optimizer_error_fuzz.py`)**:
   - Random queries, about half of which fail, run with and without the three rules that push down `LIMIT`, `HAVING` and join conditions. Each run is held against an answer worked out from the input lines: the rows before the error, which error comes first, and where. So it also sees what a comparison with another build cannot: both wrong alike. It reads from the trace and from the plan that each rule rewrote what it has to, and nothing else.
   - `examples/optimizer_rules.rs` (feature `bench-internals`) plans one query with chosen rules (`src/logical/pushdowns.rs`). The rules are part of the query, its subqueries and branches; the program has no switch for them, and its plans are the same as before.
@@ -182,7 +185,7 @@
   - The streaming, aggregation and top-N sinks and the parallel sort output share `MorselWindow`, `OrderedExchange` and one way to end a scan, instead of four windows and three shutdowns. What a batch or chunk does that finds no room is one function (`Turn::when_refused`). Waiting for memory has no timeout any more: a release cannot be missed.
   - A model of a budgeted scan tries every order of events with these rules and finds none that hangs. It finds one for each of the four rules that did.
   - Only a worker can wait for the window of morsels (`progress::Worker`, which does not leave its thread). The thread that starts the workers is the consumer, which alone moves the window; it hands out first morsels with `OrderedExchange::claim_first`, which never waits. A first version of this refactoring claimed them as a worker does and could hang an aggregation over several small files; the differential test against the Lean model found it before it was committed.
-- **Architecture contracts (`scripts/architecture_harness.py`)**: 64 tests by name in three suites. The run fails if one is missing, ignored, failing or too slow. CI runs them on Linux. One of them (`app/reservation_tests.rs`) runs a query for each stateful operator and each parallel sink to its end, to an input error and to a reader that goes away, and expects every byte charged to `--max-memory` back when the stream is dropped.
+- **Architecture contracts (`scripts/architecture_harness.py`)**: 90 tests by name in five suites. The run fails if one is missing, ignored, failing or too slow. CI runs them on Linux. One of them (`app/reservation_tests.rs`) runs a query for each stateful operator and each parallel sink to its end, to an input error and to a reader that goes away, and expects every byte charged to `--max-memory` back when the stream is dropped.
 - **Modularized `having.rs` and unified planner expression matching (`src/logical/expr_match.rs`)** (superseded by `src/logical/binding/`, above):
   - Extracted shared `TableScope`, `same_expression`, `read_from_scoped`, `find_group_key`, and single-pass `resolve_ast_group_keys` into `src/logical/expr_match.rs`, split `src/logical/having.rs` into focused submodules, and added a modular metamorphic planner test suite (`tests/planner_metamorphic/`) verifying function-case, single-table qualifier, column-order, derived-table, `ORDER BY`, and 2-/3-branch set-operation invariants across `batch1`, `batch4`, `row`, and forced-spill pipelines.
 - **DuckDB fuzzer distinguishes `HUGEINT` from numeric `VARCHAR` strings (`scripts/duckdb_diff_fuzz.py`)**:
