@@ -45,8 +45,11 @@ class Answers(unittest.TestCase):
     """Each answer is worked out from the SQL, not from logq."""
 
     def expect(self, shape, *rows):
-        held = case_of(shape, a=A, b=B if SHAPES[shape].operator in ("join", "setop") else ())
-        self.assertEqual([json.loads(line) for line in held.answer.splitlines()], list(rows))
+        b = B if SHAPES[shape].operator in ("join", "setop") else ()
+        self.assertEqual(self.rows(shape, a=A, b=b), list(rows))
+
+    def rows(self, shape, **tables):
+        return [json.loads(line) for line in case_of(shape, **tables).answer.splitlines()]
 
     def test_order_by_breaks_ties_with_the_id(self):
         ids = [{"id": 2, "s": "x"}, {"id": 3, "s": "x"}, {"id": 3, "s": "x"}, {"id": 1, "s": "y"}]
@@ -76,6 +79,34 @@ class Answers(unittest.TestCase):
         self.expect("join_left", *two, {"x": 2, "y": "z"}, *three, {"x": 4, "y": None}, *three)
         self.expect("join_text", *({"x": x, "y": y} for x in (2, 3, 3) for y in (7, 9)))
 
+    def test_a_full_join_ends_with_the_right_rows_that_nobody_has(self):
+        pairs = [{"x": 1, "y": "x"}] * 2 + [{"x": 2, "y": "z"}] + [{"x": 3, "y": "x"}] * 2
+        pairs += [{"x": 4, "y": None}] + [{"x": 3, "y": "x"}] * 2
+        self.assertEqual(self.rows("join_full", a=A, b=B), pairs)
+        lonely = (*B, Row(10, 8, "lonely"), Row(11, 7, "too"))
+        rest = [{"x": None, "y": "lonely"}, {"x": None, "y": "too"}]
+        self.assertEqual(self.rows("join_full", a=A, b=lonely), pairs + rest)
+        everything = [{"x": None, "y": row.s} for row in B]
+        self.assertEqual(self.rows("join_full", a=(), b=B), everything)
+
+    def test_aggregates_of_the_whole_table(self):
+        self.expect("distinct_count", {"n": 2})
+        self.expect("distinct_sums", {"n": 2, "t": 6, "m": 2.0})
+        self.expect("median", {"m": "x"})
+        self.expect("group_median", {"k": 2, "m": "x"}, {"k": 1, "m": "x"}, {"k": 3, "m": "y"})
+        for shape, row in {
+            "distinct_count": {"n": 0},
+            "distinct_sums": {"n": 0, "t": None, "m": None},
+            "median": {"m": None},
+        }.items():
+            self.assertEqual(self.rows(shape, a=()), [row], shape)
+        self.assertEqual(self.rows("group_median", a=()), [])
+
+    def test_a_median_is_a_value_of_the_table(self):
+        for count, expected in {1: "a", 2: "a", 3: "b", 4: "b", 5: "c"}.items():
+            rows = tuple(Row(number, 1, text) for number, text in enumerate("edcba"[5 - count :]))
+            self.assertEqual(self.rows("median", a=rows), [{"m": expected}], count)
+
     def test_set_operations(self):
         self.expect("except_number", {"k": 3})
         self.expect("intersect_pair", {"k": 2, "s": "x"})
@@ -85,7 +116,14 @@ class Answers(unittest.TestCase):
     def test_what_an_operator_holds(self):
         for shape, held in {"sort_text": 5, "group_sum": 3, "group_distinct": 4, "distinct_text": 2}.items():
             self.assertEqual(case_of(shape, a=A).held, held, shape)
-        for shape, held in {"join_number": 3, "except_number": 2, "intersect_pair": 2}.items():
+        for shape, held in {"distinct_count": 2, "distinct_sums": 5, "median": 5, "group_median": 3}.items():
+            self.assertEqual(case_of(shape, a=A).held, held, shape)
+        for shape, held in {
+            "join_number": 3,
+            "join_full": 3,
+            "except_number": 2,
+            "intersect_pair": 2,
+        }.items():
             self.assertEqual(case_of(shape, a=A, b=B).held, held, shape)
 
 
@@ -107,8 +145,9 @@ class Boundaries(unittest.TestCase):
                 replace(side, name="", budget=0, settings=()) for side in model.sides(case, 50_000)
             )
             seen.add(case.boundary)
-            if (case.boundary, case.operator) == ("rows", "sort"):
-                # The hook of a sort takes its number for full, so its strategy changes above it.
+            is_full_at = case.operator == "sort" or case.query.counts_the_new_row
+            if case.boundary == "rows" and is_full_at:
+                # The hook takes its number for full, so the strategy changes above it.
                 self.assertEqual(at.spills, True)
             else:
                 self.assertNotEqual(below, at, (case.boundary, case.operator))
@@ -221,11 +260,13 @@ class Generation(unittest.TestCase):
 class Refusals(unittest.TestCase):
     """What a refused charge has to lead to. Not every error is a right one, nor every answer."""
 
-    def expect(self, wanted, site, shape="group_sum", budget=262_144, before=None, after=0, rank=1, **more):
+    def expect(
+        self, wanted, site, shape="group_sum", budget=262_144, before=None, after=0, rank=1, held=0, **more
+    ):
         case = case_of(shape, b=B, **more)
         owner = {"rank": rank, "before": before or {}, "after": after}
         side = replace(model.undivided(case), budget=budget)
-        hit = {"site": site, "bytes": 100}
+        hit = {"site": site, "bytes": 100, "held": held}
         self.assertEqual(model.after_refusal(case, side, hit, owner, True), wanted, site)
 
     def test_a_table_goes_to_a_file_if_there_is_something_in_it(self):
@@ -252,6 +293,24 @@ class Refusals(unittest.TestCase):
         self.expect(model.FAILS, site, "distinct_text")
         join = "batch_hash_join/table::build_in_with_plan"
         self.expect(model.SPLITS_OR_FAILS, join, "join_number")
+
+    def test_a_partition_of_an_ungrouped_aggregate_is_divided_too(self):
+        for name in ("count_distinct_partition", "dedup_num_partition"):
+            site = f"batch_groupby/ungrouped_spill::{name}"
+            self.expect(model.SPLITS, site, "distinct_sums", before={site: 1})
+            self.expect(model.FAILS, site, "distinct_sums")
+
+    def test_the_values_of_a_median_are_written_if_there_are_any(self):
+        site = "batch_groupby/ungrouped_spill::push_value"
+        # It may have had some before, which are in a file by now.
+        for held, wanted in {100: model.ASIDE, 0: model.FAILS}.items():
+            self.expect(wanted, site, "median", before={site: 3}, held=held)
+
+    def test_an_aggregate_of_the_whole_table_can_be_put_aside(self):
+        site = "batch_groupby/mod::update_charge"
+        for shape in ("distinct_sums", "median", "group_median"):
+            self.expect(model.ASIDE, site, shape, before={"batch_groupby/state::find_or_insert": 1})
+            self.expect(model.FAILS, site, shape, budget=131_071)
 
     def test_an_item_in_flight_asks_again(self):
         self.expect(model.AGAIN, "pipeline/streaming_sink::reserve", threads=2)
@@ -531,10 +590,20 @@ class Judge(unittest.TestCase):
     def test_rows_that_come_after_the_error(self):
         two = fuzz.first_lines(self.case.answer, 2)
         self.expect("rows_after_error", wrong=lambda r: r.get("hits") and r.update(stdout=two, rows=2))
-        # The partitions of a join are read before its rows are put in order.
-        join = self.with_fault("read", "fail", "last", shape="join_number", b=B)
-        two = fuzz.first_lines(join.answer, 2)
-        self.expect(case=join, wrong=lambda r: r.get("hits") and r.update(stdout=two, rows=2))
+
+    def test_some_operators_return_what_they_have_and_then_the_error(self):
+        """The partitions of a join are read before its rows are put in order. A set operation, or the
+        DISTINCT that it needs, keeps the error of its input for when its own rows are out."""
+        for shape in ("join_number", "except_all_text"):
+            case = self.with_fault("read", "fail", "last", shape=shape, b=B)
+            two = fuzz.first_lines(case.answer, 2)
+            self.expect(case=case, wrong=lambda r: r.get("hits") and r.update(stdout=two, rows=2))
+            # These rows are the first of the answer all the same, and the error does come.
+            wrong = two.splitlines(keepends=True)[0] + "{}\n"
+            self.expect(
+                "wrong_prefix", case=case, wrong=lambda r: r.get("hits") and r.update(stdout=wrong, rows=2)
+            )
+            self.expect("hidden_error", case=case, wrong=lambda r: r.get("hits") and r.update(error=None))
 
     def test_a_short_transfer_is_not_seen_outside(self):
         for action in ("short", "interrupt"):
@@ -547,6 +616,17 @@ class Judge(unittest.TestCase):
                 "unexpected_error", case=case, wrong=lambda r: r.get("hits") and r.update(error="error: x")
             )
             self.expect("wrong_answer", case=case, wrong=lambda r: r.get("hits") and r.update(stdout=""))
+
+    def test_zeros_in_a_file_are_never_a_value(self):
+        case = self.with_fault("read", "hole")
+        self.expect(case=case)
+        self.expect("hidden_error", case=case, wrong=lambda r: r.get("hits") and r.update(error=None))
+        zeros = {"error": None, "stdout": '{"k":0}\n'}
+        self.expect(
+            "hidden_error", "wrong_prefix", case=case, wrong=lambda r: r.get("hits") and r.update(zeros)
+        )
+        for text in ("a row has the wrong number of columns", "failed to fill whole buffer"):
+            self.expect("wrong_error", case=case, wrong=lambda r: r.get("hits") and r.update(error=text))
 
     def test_a_run_that_nobody_disturbs(self):
         # All others are held against this one.

@@ -36,6 +36,7 @@ SPILL = "src/execution/spill/mod.rs"
 FILES = "src/execution/spill/io.rs"
 SORT = "src/execution/sort_spill.rs"
 GROUPS = "src/execution/batch_groupby/state.rs"
+UNGROUPED = "src/execution/batch_groupby/ungrouped_spill.rs"
 PROGRESS = "src/execution/pipeline/progress.rs"
 FEED = "src/execution/pipeline/feed.rs"
 
@@ -116,6 +117,18 @@ MUTANTS: Dict[str, Mutant] = {
             ),
         ),
     ),
+    "checksum_is_not_looked_at": Mutant(
+        "a block of a temporary file is decoded, whatever its checksum says",
+        "hidden_error",
+        (
+            (
+                FILES,
+                "        if frame_checksum(&header[..8], payload) != checksum {\n",
+                '        if frame_checksum(&header[..8], payload) != checksum && !crate::mutant("checksum_is_not_looked_at") {\n',
+            ),
+        ),
+        ("--every-event",),
+    ),
     # Something of the query is left behind.
     "charge_leaks": Mutant(
         "a reservation gives back what it uses, and not what it took ahead for the next rows",
@@ -180,7 +193,7 @@ MUTANTS: Dict[str, Mutant] = {
                 PROGRESS,
                 "    fn drop(&mut self) {\n        let mut slots = self.exchange.lock();\n        slots.workers -= 1;\n",
                 "    fn drop(&mut self) {\n"
-                '        if crate::mutant("workers_outlive_the_query") {\n            std::thread::sleep(std::time::Duration::from_millis(20));\n        }\n'
+                '        if crate::mutant("workers_outlive_the_query") {\n            std::thread::sleep(std::time::Duration::from_millis(200));\n        }\n'
                 "        let mut slots = self.exchange.lock();\n        slots.workers -= 1;\n",
             ),
         ),
@@ -210,6 +223,19 @@ MUTANTS: Dict[str, Mutant] = {
                 "                    let charge = estimate_group(bytes.len(), &self.accumulators[first..], exact.as_deref());\n"
                 "                    let done = self.reservation.add_buffered(charge);\n"
                 '                    if let Err(error) = if crate::mutant("refused_group_goes_in") { Ok(()) } else { done } {\n',
+            ),
+        ),
+        ("--every-event",),
+    ),
+    "refused_partition_is_done": Mutant(
+        "COUNT(DISTINCT) stops at the value of a partition for which there is no room",
+        "refusal_ignored",
+        (
+            (
+                UNGROUPED,
+                "            if mem.is_enabled() && mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {\n                return Ok(None);\n            }\n",
+                "            if mem.is_enabled() && mem.add(KEY_OVERHEAD.saturating_add(key.len())).is_err() {\n"
+                '                return Ok(if crate::mutant("refused_partition_is_done") { Some(seen.len() as u64) } else { None });\n            }\n',
             ),
         ),
         ("--every-event",),

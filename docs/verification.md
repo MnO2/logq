@@ -900,11 +900,15 @@ undisturbed run has to show that the strategy changed there; if not, the case fa
 | `workers` | n times the budget of a worker | n workers, or n - 1 (and no parallel scan for one) |
 
 **Faults.** A file cannot be made. A write fails, is short, is interrupted or moves nothing. A read
-fails, finds the file cut, is short, is interrupted or moves nothing. A charge is refused. No disk is
-filled and no memory is used up for this. What has to follow is decided for each of them:
+fails, finds the file cut, finds a hole (it works, and the bytes are zeros), is short, is interrupted or
+moves nothing. A charge is refused. No disk is filled and no memory is used up for this. What has to
+follow is decided for each of them:
 
 - A file or a transfer that fails: the error of that event, after exactly the rows that were out by
-  then. A join that reads its partitions back may still return the rows before the one that failed.
+  then. A join that reads its partitions back may still return the rows before the one that failed, and
+  so may a set operation, or the `DISTINCT` above it, that has kept the error of its input until its own
+  rows are out. They have to be the first rows of the answer, and the error has to follow.
+- A hole: the error `corrupt spill data`, after the same rows. Zeros are never a value.
 - A short or an interrupted transfer: a second call, and the same rows and the same work as before.
 - A refused charge depends on the function that asked and on what its reservation holds
   (`after_refusal` in [`fault_boundary_model.py`](../scripts/fault_boundary_model.py)): the table goes to
@@ -925,14 +929,28 @@ be hit:
 
 | Run | Cases | Queries | create | write | read | reserve |
 | --- | --- | --- | --- | --- | --- | --- |
-| `--seed 42 --cases 100` | 100 | 1,796 | 50 / 66 | 51 / 66 | 52 / 69 | 90 / 99 |
-| `--seed 137 --cases 100` | 100 | 1,794 | 50 / 66 | 51 / 66 | 53 / 69 | 87 / 99 |
-| `--every-event` | 18 | 3,773 | 50 / 54 | 920 / 216 | 1,070 / 270 | 455 / 54 |
+| `--seed 42 --cases 100` | 100 | 1,797 | 51 / 66 | 51 / 66 | 52 / 69 | 90 / 99 |
+| `--seed 137 --cases 100` | 100 | 1,795 | 50 / 66 | 52 / 66 | 53 / 69 | 87 / 99 |
+| `--every-event` | 23 | 5,265 | 67 / 69 | 1,176 / 276 | 1,632 / 414 | 619 / 69 |
 
 The other faults that were set up had no event on their side of the boundary, such as a write where
-nothing spills (57, 55 and 0); they are counted apart and are neither. Of the 90 refused charges of seed
-42, 47 ended the query, 36 were asked for again, 6 went to a file, and one was an error at a later row.
-The sweep has 262 that went to a file, 159 that ended the query and 34 that divided a partition.
+nothing spills (56, 58 and 0); they are counted apart and are neither. Of the 90 refused charges of seed
+42, 45 ended the query, 36 were asked for again, 6 went to a file, 2 divided a partition, and one was an
+error at a later row. The sweep has 351 that went to a file, 213 that ended the query and 55 that
+divided a partition.
+
+The sweep has every query that spills with a row hook, so also `FULL JOIN`, `PERCENTILE_DISC` with and
+without groups, and `COUNT`, `SUM` and `AVG(DISTINCT)` of a whole table, whose values go to files of
+their own (`ungrouped_spill.rs`).
+
+**What it found.** The bytes of a temporary file were taken for right. A write that is lost leaves a hole,
+which reads as zeros, and zeros are valid to a decoder: a row without columns, an empty text, a group
+that no row belongs to. With each read of 21 queries zeroed in turn, a release build without the
+checksum panicked for top-N, `GROUP BY`, `LEFT JOIN` and `FULL JOIN`, and returned a wrong answer without
+an error for `percentile_disc` (6 of 12 reads), `SELECT * ... EXCEPT` (6 of 164) and `SELECT DISTINCT *`
+(1 of 92). Every block now has a CRC-32 ([architecture](architecture.md#5-execution)), and each of
+these reads ends the query with `corrupt spill data`. A disk or a file system has to lose the bytes for
+this to happen. No case was found where the engine damages its own files.
 
 What the undisturbed runs of seed 42 did, below | at the number (above it was like at it, except for
 `rows` of a sort, whose hook counts the row that reaches it):
@@ -942,31 +960,33 @@ What the undisturbed runs of seed 42 did, below | at the number (above it was li
 | sort, `fan_in` | fan-in 6, 6 runs | 2 files: 6 runs, 5 at a time, then 2 | 1 file, one merge of 6 |
 | sort, `reservation` | 12,288 bytes | budget error, no merge | peak 12,288, merges of 3 and 2 runs |
 | top-N, `hash_spill` | 131,072 bytes | budget error, no file | 1 file, a merge of 2 runs |
-| `GROUP BY`, `reservation` | 52,846 bytes | one charge refused, budget error | peak 52,846 |
+| `count(DISTINCT s)`, `reservation` | 58,057 bytes | one charge refused, budget error | peak 58,057 |
 | `DISTINCT`, `hash_spill` | 131,072 bytes | budget error, no file | 3 files, 4 partitions merged |
-| join, `rows` | hook 13 / 14, 14 rows | 4 files | no file |
-| set operation, `workers` | 3,145,728 bytes | 2 workers | 3 workers |
+| join, `rows` | hook 13 / 14, 14 rows | 3 files | no file |
+| set operation, `workers` | 3,145,728 bytes | 2 workers for each input | 3 workers for each input |
 | parallel scan, `chunked` | 2,097,152 bytes | no parallel scan | `ChunkedStream` |
 
 **Does it detect bugs?** [`fault_boundary_mutants.py`](../scripts/fault_boundary_mutants.py) builds a copy
-of the source with 18 defects, one of which is active at a time. It is found if the fuzzer fails in the
+of the source with 20 defects, one of which is active at a time. It is found if the fuzzer fails in the
 way that is declared for it, and if each case that was made smaller fails again with the defect and
-passes without it. Seed 42, 100 cases, and the sweep for `refused_group_goes_in`:
+passes without it. Seed 42, 100 cases, and the sweep for the three defects with 23 cases:
 
 | Defect | What it does | Declared failure, cases | Failed cases | Smaller ones |
 | --- | --- | --- | --- | --- |
 | `fault_never_fires` | the event that is to fail is counted, and does not fail | `missed_hit` 99 | 99 of 100 | 1 |
 | `failed_run_is_dropped` | a sort takes a run that it could not write for one that it wrote, and the rows are gone | `hidden_error` 6 | 6 of 100 | 2 |
-| `failed_read_is_the_end` | a run that cannot be read any further is taken for one that is over | `hidden_error` 2 | 2 of 100 | 1 |
-| `error_drops_rows` | a query that fails does not show the rows that came before | `wrong_prefix` 9 | 9 of 100 | 1 |
+| `failed_read_is_the_end` | a run that cannot be read any further is taken for one that is over | `hidden_error` 6 | 6 of 100 | 1 |
+| `error_drops_rows` | a query that fails does not show the rows that came before | `wrong_prefix` 11 | 11 of 100 | 1 |
 | `one_write_is_enough` | a write is not repeated for the bytes that are left, nor after an interruption | `unexpected_error` 11 | 17 of 100 | 4 |
-| `charge_leaks` | a reservation gives back what it uses, and not what it took ahead for the next rows | `left_charge` 10 | 10 of 100 | 1 |
+| `checksum_is_not_looked_at` | a block of a temporary file is decoded, whatever its checksum says | `hidden_error` 7 | 13 of 23 | 7 |
+| `charge_leaks` | a reservation gives back what it uses, and not what it took ahead for the next rows | `left_charge` 8 | 8 of 100 | 1 |
 | `refusal_keeps_the_charge` | a refused charge is counted all the same | `left_charge` 54 | 54 of 100 | 6 |
 | `charge_released_twice` | a reservation that takes over another leaves that one its charge, which goes back twice | `released_too_much` 2 | 2 of 100 | 1 |
 | `failed_file_stays_open` | a file that cannot be written is never closed | `left_file` 8 | 8 of 100 | 1 |
-| `workers_outlive_the_query` | nobody waits for the workers of a scan, and the last thing they do takes a while | `left_thread` 40 | 40 of 100 | 3 |
-| `due_batch_waits` | the batch that the reader waits for waits for memory, which only that reader gives back | `timeout` 4 | 4 of 100 | 1 |
-| `refused_group_goes_in` | a group for which there is no room is kept all the same | `refusal_ignored` 4 | 4 of 18 | 1 |
+| `workers_outlive_the_query` | nobody waits for the workers of a scan, and the last thing they do takes a while | `left_thread` 40 | 40 of 100 | 5 |
+| `due_batch_waits` | the batch that the reader waits for waits for memory, which only that reader gives back | `timeout` 5 | 5 of 100 | 1 |
+| `refused_group_goes_in` | a group for which there is no room is kept all the same | `refusal_ignored` 8 | 8 of 23 | 1 |
+| `refused_partition_is_done` | `COUNT(DISTINCT)` stops at the value of a partition for which there is no room | `refusal_ignored` 1 | 1 of 23 | 1 |
 | `budget_is_one_less` | a query that needs exactly its budget is refused | `boundary_lost:peak` 9 | 9 of 100 | 4 |
 | `budget_is_one_more` | a query gets one byte more than its budget | `boundary_lost:refusal` 9 | 9 of 100 | 1 |
 | `spills_above_128_kib` | a budget of exactly 128 KiB is taken for one that is too small to spill | `boundary_lost:spills` 9 | 9 of 100 | 5 |
@@ -974,10 +994,10 @@ passes without it. Seed 42, 100 cases, and the sweep for `refused_group_goes_in`
 | `chunks_above_2_mib` | a budget of exactly 2 MiB is taken for one that is too small for chunks | `boundary_lost:source` 21 | 21 of 100 | 2 |
 | `worker_needs_a_byte_more` | a budget that is exactly enough for its workers gives one fewer | `boundary_lost:workers` 21 | 37 of 100 | 4 |
 
-All 18 were found. The build without a defect passes, as does the real one. What else goes wrong after a
+All 20 were found. The build without a defect passes, as does the real one. What else goes wrong after a
 defect depends on the order of the workers, so in a parallel scan only the declared failure has to come
 back; elsewhere all of them have to. For the same reason the counts of a defect that shows in parallel
-scans, such as `due_batch_waits`, change by a few from run to run. Seed 137 finds all 18 as well.
+scans, such as `due_batch_waits`, change by a few from run to run. Seed 137 finds all 20 as well.
 At first it did not find `failed_read_is_the_end`: a run has one frame unless a merge pass with little
 memory made it, and one frame is read when the run is opened. `fan_in` now has such a pass.
 
@@ -985,7 +1005,7 @@ memory made it, and one frame is read when the run is opened. `fan_in` now has s
 of them as it was found and as it was reduced. With the defect `error_drops_rows`, a query that fails
 does not write the rows that it had already found:
 
-| | Found (seed 42, index 13) | Reduced, in 9 attempts |
+| | Found | Reduced, in 9 attempts |
 | --- | --- | --- |
 | Query | `select distinct * from a` | the same |
 | Rows, bytes of input | 21, 515 | 3, 66 |
@@ -1018,14 +1038,16 @@ python3 scripts/fault_boundary_harness.py target/debug/logq --seed 137 --rounds 
 **Not covered.** A framer that waits for the writer of a silent pipe is left behind when its scan stops,
 with what it holds of the tracker; only the writer or the end of the process ends that wait
 (`a_silent_pipe_keeps_the_thread_that_reads_it`). Reading the input fails nowhere here, only temporary
-files do. `approx_*`, `PERCENTILE_DISC` and `FULL JOIN` have spill paths of their own that no query here
-takes. A parallel join is only refused memory: with the hook that makes it spill it is planned on one
-thread. A temporary file whose bytes are wrong, and not missing, is not among the faults either.
+files do. No query here has `approx_*`, whose answers cannot be worked out from the rows; the Rust tests
+let the reads of one find holes. A parallel join is only refused memory: with the hook that makes it
+spill it is planned on one thread. Of the ways in which the bytes of a file can be wrong, queries meet
+zeros only. A unit test changes each bit of a block (`each_changed_bit_of_a_frame_is_reported`). A block
+that is whole and stands in the wrong place has a right checksum, and nothing looks for it.
 
 **CI.** The two seeds and the sweep run on Linux after `cargo test --all-features`, which has built the
-runner: 7,363 queries for 75 s of CPU time on the M4 Pro, which is about 7 s, 7 s and 2 s there when
-nothing else runs, and 33 s, 24 s and 4 s beside a load of 100. The defects are not built in CI. That check takes
-some minutes for a build of the copy and 19 runs of the fuzzer, and belongs to a change of the fuzzer, of
+runner: 8,857 queries for 59 s of CPU time on the M4 Pro, which is about 7 s, 7 s and 2 s there. The
+defects are not built in CI. That check takes some minutes for a build of the copy and 21 runs of the
+fuzzer, and belongs to a change of the fuzzer, of
 the probe, or of a file that a defect changes (its unit test says when a defect no longer fits).
 
 ### Metamorphic fuzzing of grouped queries (`scripts/metamorphic_fuzz.py`)

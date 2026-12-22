@@ -40,10 +40,12 @@ SIDES = {"below": -1, "at": 0, "above": 1}
 KINDS = {
     "create": ("fail",),
     "write": ("fail", "short", "interrupt", "zero"),
-    "read": ("fail", "truncate", "interrupt", "short", "zero"),
+    "read": ("fail", "truncate", "hole", "interrupt", "short", "zero"),
     "reserve": ("refuse",),
 }
-FATAL = ("fail", "zero", "truncate")
+# These may return rows after an event failed, and before its error: the ones that they had found.
+HANDS_ON_FIRST = ("join", "setop")
+FATAL = ("fail", "zero", "truncate", "hole")
 POSITIONS = ("first", "middle", "last")
 HOOKS = {
     "sort": "LOGQ_SORT_RUN_ROWS",
@@ -84,8 +86,10 @@ class Shape:
     # Bytes of text that it has to hold, at the least.
     text: Callable[[Rows, Rows], int] = lambda a, b: 0
     in_batches: bool = True
-    # One group alone can be put aside: its aggregates are sets of values.
+    # One group alone can be put aside: its aggregates keep every value, or a set of them.
     splits_a_group: bool = False
+    # The hook looks when a row is in, and not at what is there before the next one.
+    counts_the_new_row: bool = False
     key: str = ""  # of a join
     # What each worker of a parallel scan has to have.
     worker_budget: int = STREAMING_WORKER_BUDGET
@@ -108,6 +112,12 @@ def _pairs(a: Rows, b: Rows, key: str) -> List[Tuple[Row, Row]]:
     return [(left, right) for left in a for right in matches.get(getattr(left, key), ())]
 
 
+def _median(values) -> object:
+    """PERCENTILE_DISC(0.5): the first value that has half of them up to it."""
+    ordered = sorted(values)
+    return next((value for number, value in enumerate(ordered, 1) if 2 * number >= len(ordered)), None)
+
+
 def _setop(a: Rows, b: Rows, key: Callable, keeps_matches: bool, every: bool) -> list:
     """EXCEPT, or INTERSECT if `keeps_matches`. With ALL, a row of `b` stands for one row of `a`."""
     if not every:
@@ -120,6 +130,11 @@ def _setop(a: Rows, b: Rows, key: Callable, keeps_matches: bool, every: bool) ->
         if is_match == keeps_matches:
             kept.append(key(row))
     return kept
+
+
+def _distinct_sums(texts: set, numbers: set) -> dict:
+    total = sum(numbers) if numbers else None
+    return {"n": len(texts), "t": total, "m": total / len(numbers) if numbers else None}
 
 
 def _text(rows: Rows) -> int:
@@ -204,6 +219,44 @@ SHAPES: Dict[str, Shape] = {
         splits_a_group=True,
         worker_budget=AGGREGATE_WORKER_BUDGET,
     ),
+    "group_median": Shape(
+        "group",
+        "select k, percentile_disc(0.5) within group (order by s asc) as m from a group by k",
+        lambda a, b: [
+            {"k": k, "m": _median(r.s for r in rows)} for k, rows in _groups(a, lambda r: r.k).items()
+        ],
+        lambda a, b: len({r.k for r in a}),
+        lambda a, b: _text(a),
+        splits_a_group=True,
+    ),
+    # Grouped by s first, and then the groups are counted.
+    "distinct_count": Shape(
+        "group",
+        "select count(distinct s) as n from a",
+        lambda a, b: [{"n": len({r.s for r in a})}],
+        lambda a, b: len({r.s for r in a}),
+        lambda a, b: _distinct_text(a),
+        worker_budget=AGGREGATE_WORKER_BUDGET,
+    ),
+    # One row of aggregates, each with files of its own.
+    "distinct_sums": Shape(
+        "group",
+        "select count(distinct s) as n, sum(distinct k) as t, avg(distinct k) as m from a",
+        lambda a, b: [_distinct_sums({r.s for r in a}, {r.k for r in a})],
+        lambda a, b: len(a),
+        lambda a, b: _distinct_text(a),
+        splits_a_group=True,
+        counts_the_new_row=True,
+    ),
+    "median": Shape(
+        "group",
+        "select percentile_disc(0.5) within group (order by s asc) as m from a",
+        lambda a, b: [{"m": _median(r.s for r in a)}],
+        lambda a, b: len(a),
+        lambda a, b: _text(a),
+        splits_a_group=True,
+        counts_the_new_row=True,
+    ),
     "distinct_text": Shape(
         "distinct",
         "select distinct s from a",
@@ -250,6 +303,22 @@ SHAPES: Dict[str, Shape] = {
             for x in a
             for y in ([right for right in b if right.k == x.k] or [None])
         ],
+        lambda a, b: len(b),
+        lambda a, b: _text(b),
+        key="k",
+    ),
+    # The rows of the right table that no row matched come last.
+    "join_full": Shape(
+        "join",
+        "select a.id as x, b.s as y from a full join b on a.k = b.k",
+        lambda a, b: (
+            [
+                {"x": x.id, "y": y.s if y else None}
+                for x in a
+                for y in ([right for right in b if right.k == x.k] or [None])
+            ]
+            + [{"x": None, "y": y.s} for y in b if y.k not in {x.k for x in a}]
+        ),
         lambda a, b: len(b),
         lambda a, b: _text(b),
         key="k",
@@ -367,6 +436,11 @@ class Case:
     def held(self) -> int:
         return self.query.held(self.a, self.b)
 
+    def is_reached(self, limit: int) -> bool:
+        """Whether the hook of the operator makes it spill, if it is `limit`."""
+        counts_the_new_row = self.operator == "sort" or self.query.counts_the_new_row
+        return self.held >= limit if counts_the_new_row else self.held > limit
+
 
 def to_lines(rows) -> bytes:
     return "".join(json.dumps(row, separators=(",", ":")) + "\n" for row in rows).encode()
@@ -407,7 +481,7 @@ def undivided(case: Case) -> Side:
         settings["LOGQ_PARALLEL_SCAN_MIN_BYTES"] = 1
     if case.spill_rows:
         settings[HOOKS[case.operator]] = case.spill_rows
-    spills = (case.held > case.spill_rows) if case.spill_rows else None
+    spills = case.is_reached(case.spill_rows) if case.spill_rows else None
     return Side("measure", case.budget, tuple(settings.items()), spills)
 
 
@@ -417,11 +491,9 @@ def sides(case: Case, peak: Optional[int] = None) -> List[Side]:
     for name, delta in SIDES.items():
         side = replace(undivided(case), name=name)
         if case.boundary == "rows":
-            # The hook of a sort looks at the rows that it has, the others before one more comes in.
             limit = case.held + delta
-            is_reached = case.held >= limit if case.operator == "sort" else case.held > limit
             hook = ((HOOKS[case.operator], limit),)
-            side = replace(side, settings=(*side.settings, *hook), spills=is_reached)
+            side = replace(side, settings=(*side.settings, *hook), spills=case.is_reached(limit))
         elif case.boundary == "fan_in":
             runs = runs_of(case)
             hook = ((FAN_IN, runs + delta),)
@@ -515,6 +587,8 @@ WRITERS = {
 # One partition, which is charged key by key. With one key only there is nothing to divide.
 PARTITIONS_BY_KEY = {
     "batch_distinct::dedup_spilled_partition",
+    "batch_groupby/ungrouped_spill::count_distinct_partition",
+    "batch_groupby/ungrouped_spill::dedup_num_partition",
     "setop_spill::eval_spilled_setop_partition",
     "stream/setop::try_dedup_row_distinct_partition",
 }
@@ -532,6 +606,8 @@ GROUPS = (
     "batch_groupby/state::find_or_insert_utf8",
 )
 AGGREGATES = "batch_groupby/mod::update_charge"
+# The values of a percentile, once it has a file. They go there together, as a sorted run.
+PERCENTILE = "batch_groupby/ungrouped_spill::push_value"
 # What has to be there for the query to go on.
 NEEDED = {
     "batch_groupby/state::finish",
@@ -590,6 +666,8 @@ def after_refusal(case: Case, side: Side, hit: dict, owner: dict, has_spilled: b
         # The first charge of a merge is for the empty table.
         charges = own + later + 1 if site == MERGED_GROUPS else before[MERGED_GROUPS]
         return SPLITS if case.query.splits_a_group or charges >= 3 else FAILS
+    if site == PERCENTILE:
+        return ASIDE if hit["held"] else FAILS
     if site in PARTITIONS_BY_KEY:
         return SPLITS if own + later >= 1 else FAILS
     if site in PARTITIONS_BY_ROW:
@@ -611,7 +689,7 @@ _BY_OPERATOR = {
 def _shapes(operator: str, boundary: str, kind: str) -> List[str]:
     names = _BY_OPERATOR[operator]
     if boundary in PARALLEL:
-        return [name for name in names if SHAPES[name].in_batches and name != "group_sets"]
+        return [name for name in names if SHAPES[name].in_batches and not SHAPES[name].splits_a_group]
     if boundary == "hash_spill" or (boundary, kind) == ("fan_in", "read"):
         return [name for name in names if SHAPES[name].text([Row(1, 1, "x")], [Row(1, 1, "x")])]
     return names

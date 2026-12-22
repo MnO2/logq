@@ -236,6 +236,8 @@ def fault_message(fault: dict) -> str:
     """The error that a fault makes, as the engine has to pass it on."""
     if fault["action"] == "fail":
         return f"injected {fault['kind']} failure"
+    if fault["action"] == "hole":  # the read works, and what it read is not what was written
+        return "corrupt spill data"
     return "failed to write whole buffer" if fault["kind"] == "write" else "failed to fill whole buffer"
 
 
@@ -498,8 +500,7 @@ class Judge:
             self.fail("fault", "hidden_error", json.dumps(hit))
         elif fault_message(report["fault"]) not in error:
             self.fail("fault", "wrong_error", error)
-        # A join that is read in partitions still returns what comes before the row that failed.
-        self.prefix(report, "fault", hit["rows"], defers=self.case.operator == "join")
+        self.prefix(report, "fault", hit["rows"], defers=self.case.operator in model.HANDS_ON_FIRST)
 
     def refusal(self, report: dict, hit: dict, before: dict) -> None:
         has_spilled = before["created"] > 0
