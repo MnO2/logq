@@ -330,7 +330,7 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
                     let raw = &lines[row].as_ref()[start..end];
                     match std::str::from_utf8(raw)
                         .ok()
-                        .and_then(|s| crate::common::types::parse_nullable_http_request(s).ok())
+                        .map(crate::common::types::parse_nullable_http_request)
                     {
                         Some(Some(req)) => data.push(Value::HttpRequest(Box::new(req))),
                         Some(None) => {

@@ -7,7 +7,7 @@ use super::{
     TAG_FALSE, TAG_FLOAT, TAG_HOST, TAG_HTTP_REQUEST, TAG_INT, TAG_MISSING, TAG_NULL, TAG_OBJECT, TAG_STRING, TAG_TRUE,
     corrupt,
 };
-use crate::common::types::{Host, HttpRequest, Value, parse_http_method, parse_http_version};
+use crate::common::types::{Host, HttpRequest, Value};
 use crate::execution::batch::{ColumnBatch, TypedColumn};
 use crate::execution::types::{StreamError, StreamResult};
 use crate::simd::bitmap::Bitmap;
@@ -44,11 +44,8 @@ impl SpillBlockReader {
                 let method = self.string()?;
                 let url_raw = self.string()?;
                 let version = self.string()?;
-                Value::HttpRequest(Box::new(HttpRequest {
-                    http_method: parse_http_method(&method).map_err(|_| corrupt("method"))?,
-                    url_raw,
-                    http_version: parse_http_version(&version).map_err(|_| corrupt("version"))?,
-                }))
+                let request = HttpRequest::from_parts(&method, url_raw, &version).map_err(|_| corrupt("request"))?;
+                Value::HttpRequest(Box::new(request))
             }
             TAG_OBJECT => {
                 let count = self.len()?;

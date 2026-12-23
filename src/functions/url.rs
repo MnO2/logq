@@ -1,7 +1,7 @@
 //! URL functions over HTTP request fields and URL strings: host, port, path, query,
 //! query parameter extraction, fragment, segments and path bucketing.
 
-use crate::common::types::Value;
+use crate::common::types::{Value, url_of_request_line};
 use crate::execution::types::ExpressionError;
 use crate::functions::registry::{Arity, FunctionDef, FunctionRegistry, NullHandling, RegistryError};
 
@@ -85,15 +85,9 @@ impl<'a> ParsedUrl<'a> {
     }
 }
 
-/// Parse a URL from either an `HttpRequest` or a `String` (full URL or leading-`/` relative path).
-/// Relative paths are kept verbatim without calling `Url::join` so leading slashes (`//wp-login.php`,
+/// Parse a full URL or a leading-`/` relative path, or `None` if `raw` is neither. Relative paths are kept verbatim without calling `Url::join` so leading slashes (`//wp-login.php`,
 /// `///etc/passwd`) and dot-segments (`/static/../../etc/passwd`) are preserved unchanged.
-fn parse_url_arg(val: &Value) -> Result<ParsedUrl<'_>, ExpressionError> {
-    let raw = match val {
-        Value::HttpRequest(r) => r.url_raw.as_str(),
-        Value::String(s) => s.as_str(),
-        _ => return Err(ExpressionError::InvalidArguments),
-    };
+fn parse_url(raw: &str) -> Option<ParsedUrl<'_>> {
     if raw.starts_with('/') {
         let (before_frag, fragment) = match raw.split_once('#') {
             Some((p, f)) => (p, Some(f)),
@@ -103,10 +97,21 @@ fn parse_url_arg(val: &Value) -> Result<ParsedUrl<'_>, ExpressionError> {
             Some((p, q)) => (p, Some(q)),
             None => (before_frag, None),
         };
-        return Ok(ParsedUrl::Relative { path, query, fragment });
+        return Some(ParsedUrl::Relative { path, query, fragment });
     }
-    let parsed = url::Url::parse(raw).map_err(|_| ExpressionError::InvalidArguments)?;
-    Ok(ParsedUrl::Absolute { url: parsed, raw })
+    let url = url::Url::parse(raw).ok()?;
+    Some(ParsedUrl::Absolute { url, raw })
+}
+
+/// The URL of an `HttpRequest` or of text: a URL, or a request line (`request_uri` of S3 logs). It is
+/// `None`, and the functions are `NULL`, if there is none in it: what a client sent is no mistake of
+/// the query.
+fn parse_url_arg(val: &Value) -> Result<Option<ParsedUrl<'_>>, ExpressionError> {
+    match val {
+        Value::HttpRequest(request) => Ok(parse_url(&request.url_raw)),
+        Value::String(text) => Ok(parse_url(text).or_else(|| parse_url(url_of_request_line(text)?))),
+        _ => Err(ExpressionError::InvalidArguments),
+    }
 }
 
 pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
@@ -116,7 +121,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match parse_url_arg(&args[0])? {
-            ParsedUrl::Absolute { url, .. } => {
+            Some(ParsedUrl::Absolute { url, .. }) => {
                 if let Some(host) = url.host_str() {
                     let unbracketed = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
                     Ok(Value::String(unbracketed.into()))
@@ -124,7 +129,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                     Ok(Value::Null)
                 }
             }
-            ParsedUrl::Relative { .. } => Ok(Value::Null),
+            _ => Ok(Value::Null),
         }),
     })?;
 
@@ -134,11 +139,11 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| match parse_url_arg(&args[0])? {
-            ParsedUrl::Absolute { url, raw } => match url.port().or_else(|| explicit_authority_port(raw)) {
+            Some(ParsedUrl::Absolute { url, raw }) => match url.port().or_else(|| explicit_authority_port(raw)) {
                 Some(port) => Ok(Value::Int(i64::from(port))),
                 None => Ok(Value::Null),
             },
-            ParsedUrl::Relative { .. } => Ok(Value::Null),
+            _ => Ok(Value::Null),
         }),
     })?;
 
@@ -149,7 +154,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
             let parsed = parse_url_arg(&args[0])?;
-            Ok(Value::String(parsed.path().into()))
+            Ok(parsed.map_or(Value::Null, |url| Value::String(url.path().into())))
         }),
     })?;
 
@@ -160,7 +165,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
             let parsed = parse_url_arg(&args[0])?;
-            match parsed.fragment() {
+            match parsed.as_ref().and_then(ParsedUrl::fragment) {
                 Some(url_fragment) => Ok(Value::String(url_fragment.into())),
                 None => Ok(Value::Null),
             }
@@ -174,7 +179,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
             let parsed = parse_url_arg(&args[0])?;
-            match parsed.query() {
+            match parsed.as_ref().and_then(ParsedUrl::query) {
                 Some(url_query) => Ok(Value::String(url_query.into())),
                 None => Ok(Value::Null),
             }
@@ -191,7 +196,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             let Value::String(param) = &args[1] else {
                 return Err(ExpressionError::InvalidArguments);
             };
-            if let Some(q) = parsed.query() {
+            if let Some(q) = parsed.as_ref().and_then(ParsedUrl::query) {
                 for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
                     if k == param.as_str() {
                         return Ok(Value::String(v.as_ref().into()));
@@ -215,7 +220,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             let Ok(idx) = usize::try_from(*idx) else {
                 return Ok(Value::Null);
             };
-            if let Some(url_path_segments) = parsed.path_segments() {
+            if let Some(url_path_segments) = parsed.as_ref().and_then(ParsedUrl::path_segments) {
                 for (i, segment) in url_path_segments.enumerate() {
                     if i == idx {
                         return Ok(Value::String(segment.into()));
@@ -239,7 +244,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
                 return Err(ExpressionError::InvalidArguments);
             };
             let idx_opt = usize::try_from(*idx).ok();
-            if let Some(url_path_segments) = parsed.path_segments() {
+            if let Some(url_path_segments) = parsed.as_ref().and_then(ParsedUrl::path_segments) {
                 let mut res = String::new();
                 for (i, segment) in url_path_segments.enumerate() {
                     if idx_opt == Some(i) {
@@ -477,8 +482,20 @@ mod tests {
         assert_eq!(r.call("url_fragment", &[rel]), Ok(Value::String("frag".into())));
 
         assert_eq!(
-            r.call("url_host", &[Value::String("not a url".into())]),
+            r.call("url_host", &[Value::Int(1)]),
             Err(ExpressionError::InvalidArguments)
         );
+    }
+
+    #[test]
+    fn a_request_line_that_is_text_has_a_url() {
+        let r = make_registry();
+        let path = |text: &str| r.call("url_path", &[Value::String(text.into())]).unwrap();
+        for line in ["GET /a/b?c HTTP/1.1", "GET https://e.com/a/b?c HTTP/2.0"] {
+            assert_eq!(path(line), Value::String("/a/b".into()), "{line}");
+        }
+        for text in ["not a url", "GET /a/b", "GET a/b HTTP/1.1", "say /a/b twice", "-", ""] {
+            assert_eq!(path(text), Value::Null, "{text}");
+        }
     }
 }

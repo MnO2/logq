@@ -819,7 +819,7 @@ impl RecordStream for MergedRecords {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::types::{Host, HttpRequest};
+    use crate::common::types::{Host, HttpRequest, parse_nullable_http_request};
     use crate::execution::prefix_sort::compare_values;
     use ordered_float::OrderedFloat;
 
@@ -865,6 +865,8 @@ mod tests {
                 url_raw: "https://example.com/a b?c=雪".into(),
                 http_version: "HTTP/2.0".into(),
             })),
+            Value::HttpRequest(Box::new(parse_nullable_http_request("- http://e.com:80- ").unwrap())),
+            Value::HttpRequest(Box::new(parse_nullable_http_request("").unwrap())),
             Value::Object(Box::new(object)),
             Value::Array(vec![Value::Array(vec![]), Value::Float(OrderedFloat(-0.0))]),
         ]

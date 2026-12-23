@@ -116,7 +116,9 @@ All timestamp functions accept both native `DateTime` values (from ELB/ALB/S3/Sq
 
 ## URL, Host & Network (Log Inspection)
 
-URL functions accept `HttpRequest` values (ELB/ALB/CLF/combined `request` column) or URL strings (including path-relative strings such as `'/api/v1/users?id=42'`). Host and IP functions accept `Host` (`host:port`) values or strings.
+URL functions accept `HttpRequest` values (the `request` column of ELB and ALB logs) or strings: a URL, a path-relative URL such as `'/api/v1/users?id=42'` (the `path` column of CLF and combined logs), or a request line such as `'GET /a?b=c HTTP/1.1'` (the `request_uri` column of S3 logs). Host and IP functions accept `Host` (`host:port`) values or strings, with or without a port.
+
+What a client sends can be anything, so text that is no URL, host or address does not end the query: the function is `NULL` for that row, as in `is_private_ip('-')` or `url_host('not a url')`. A URL needs its scheme: `url_host('example.com/a')` is `NULL`. To find such rows, write `WHERE is_private_ip(ip) IS NULL AND ip IS NOT NULL`. A value of another type (`is_private_ip(7)`) and a malformed CIDR block (`cidr_match(ip, '10.0.0.0/33')`) are errors.
 
 | Function | Arity | Description |
 | --- | --- | --- |

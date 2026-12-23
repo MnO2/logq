@@ -297,7 +297,7 @@ Select output mode with `--output`:
 - **`json`** — JSON array of objects (written incrementally)
 - **`ndjson`** — one JSON object per line (streamed)
 
-JSON and NDJSON encode both `NULL` and explicitly projected `MISSING` as `null`; `SELECT *` omits absent fields. Errors exit nonzero with a diagnostic on stderr (pass `--on-error skip` to skip malformed input lines and report the skipped count on stderr). Streaming formats may emit rows before a later input error occurs, so check the exit status before treating output as complete.
+JSON and NDJSON encode both `NULL` and explicitly projected `MISSING` as `null`; `SELECT *` omits absent fields. Errors exit nonzero with a diagnostic on stderr (pass `--on-error skip` to skip malformed input lines and report the skipped count on stderr). A client's request that is no request line does not make its line malformed: load balancers log these (`"- http://example.com:80- "`), and `request` holds the text as it is, for which the `url_*` functions are `NULL`. Streaming formats may emit rows before a later input error occurs, so check the exit status before treating output as complete.
 
 ## Memory Ceiling and External Spill (`--max-memory`)
 

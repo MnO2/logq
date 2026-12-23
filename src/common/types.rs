@@ -256,6 +256,9 @@ pub enum ParseHttpRequestError {
 pub(crate) type HttpMethod = std::borrow::Cow<'static, str>;
 pub(crate) type HttpVersion = std::borrow::Cow<'static, str>;
 
+/// The request line of a client. Clients send anything, and a load balancer logs it: a line that is
+/// not `METHOD URL VERSION` is in `url_raw` as it is, and the other two are empty, which they never
+/// are in a request line.
 #[derive(PartialEq, Eq, Hash, Clone, Debug)]
 pub struct HttpRequest {
     pub http_method: std::borrow::Cow<'static, str>,
@@ -268,10 +271,33 @@ impl HttpRequest {
     pub fn parsed_url(&self) -> Result<url::Url, url::ParseError> {
         url::Url::parse(&self.url_raw)
     }
+
+    fn unread(line: String) -> Self {
+        HttpRequest {
+            http_method: "".into(),
+            url_raw: line,
+            http_version: "".into(),
+        }
+    }
+
+    /// The parts of a request that was written to a temporary file.
+    pub(crate) fn from_parts(method: &str, url_raw: String, version: &str) -> ParseHttpRequestResult<Self> {
+        if method.is_empty() && version.is_empty() {
+            return Ok(Self::unread(url_raw));
+        }
+        Ok(HttpRequest {
+            http_method: parse_http_method(method)?,
+            url_raw,
+            http_version: parse_http_version(version)?,
+        })
+    }
 }
 
 impl fmt::Display for HttpRequest {
     fn fmt(&self, fmt: &mut fmt::Formatter) -> fmt::Result {
+        if self.http_method.is_empty() && self.http_version.is_empty() {
+            return fmt.write_str(&self.url_raw);
+        }
         fmt.write_str(&self.http_method)?;
         fmt.write_str(" ")?;
         fmt.write_str(&self.url_raw)?;
@@ -290,7 +316,7 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
-pub(crate) fn parse_http_method(s: &str) -> ParseHttpRequestResult<HttpMethod> {
+fn parse_http_method(s: &str) -> ParseHttpRequestResult<HttpMethod> {
     use std::borrow::Cow;
     match s {
         "GET" => Ok(Cow::Borrowed("GET")),
@@ -307,7 +333,7 @@ pub(crate) fn parse_http_method(s: &str) -> ParseHttpRequestResult<HttpMethod> {
     }
 }
 
-pub(crate) fn parse_http_version(s: &str) -> ParseHttpRequestResult<HttpVersion> {
+fn parse_http_version(s: &str) -> ParseHttpRequestResult<HttpVersion> {
     use std::borrow::Cow;
     match s {
         "HTTP/1.1" => Ok(Cow::Borrowed("HTTP/1.1")),
@@ -348,6 +374,11 @@ fn http_request_parts(s: &str) -> ParseHttpRequestResult<(HttpMethod, &str, Http
     Ok((http_method, url_raw, http_version))
 }
 
+/// The URL of a `METHOD URL VERSION` line, or `None` if `s` is something else.
+pub(crate) fn url_of_request_line(s: &str) -> Option<&str> {
+    http_request_parts(s).ok().map(|(_, url, _)| url)
+}
+
 pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest> {
     let (http_method, url_raw, http_version) = http_request_parts(s)?;
     Ok(HttpRequest {
@@ -357,15 +388,15 @@ pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest>
     })
 }
 
-/// Parse a fixed-format `request` field, treating ELB/ALB sentinel values `"-"` and `"- - -"`
-/// (emitted for TCP/SSL listeners) as SQL `NULL`.
-pub(crate) fn parse_nullable_http_request(s: &str) -> ParseHttpRequestResult<Option<HttpRequest>> {
+/// Read a fixed-format `request` field, treating ELB/ALB sentinel values `"-"` and `"- - -"`
+/// (emitted for TCP/SSL listeners) as SQL `NULL`. Anything else that is no request line is kept.
+pub(crate) fn parse_nullable_http_request(s: &str) -> Option<HttpRequest> {
     let inner = s.trim_matches('"');
     let trimmed = inner.trim();
     if trimmed == "-" || trimmed == "- - -" {
-        return Ok(None);
+        return None;
     }
-    parse_http_request(inner).map(Some)
+    Some(parse_http_request(inner).unwrap_or_else(|_| HttpRequest::unread(inner.to_string())))
 }
 
 pub(crate) type ParseTimeIntervalResult<T> = result::Result<T, ParseTimeIntervalError>;

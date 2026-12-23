@@ -108,8 +108,6 @@ pub enum ReaderError {
     #[error("{0}")]
     ParseHost(#[from] common::types::ParseHostError),
     #[error("{0}")]
-    ParseHttpRequest(#[from] common::types::ParseHttpRequestError),
-    #[error("{0}")]
     ParseJson(#[from] serde_json::Error),
     /// A JSONL line that holds another JSON value than an object (`json_reader::line_error`).
     #[error("{0}")]
@@ -158,7 +156,6 @@ impl ReaderError {
             ReaderError::ParseFloat(_) | ReaderError::NumericOutOfRange => "invalid float field".to_string(),
             ReaderError::ParseUrl(err) => err.to_string(),
             ReaderError::ParseHost(_) => "invalid host field".to_string(),
-            ReaderError::ParseHttpRequest(_) => "invalid HTTP request field".to_string(),
             ReaderError::ParseJson(_) => json_reader::INVALID_JSON.to_string(),
             ReaderError::JsonRecord(detail) => detail.to_string(),
             ReaderError::CsvParse(_) => "invalid CSV/TSV input".to_string(),
@@ -541,9 +538,8 @@ impl<R: io::Read> Reader<R> {
                         .map_err(Into::into)
                 }
             }
-            DataType::HttpRequest => common::types::parse_nullable_http_request(s)
-                .map(|req| req.map_or(Value::Null, |request| Value::HttpRequest(Box::new(request))))
-                .map_err(Into::into),
+            DataType::HttpRequest => Ok(common::types::parse_nullable_http_request(s)
+                .map_or(Value::Null, |request| Value::HttpRequest(Box::new(request)))),
         }
     }
 

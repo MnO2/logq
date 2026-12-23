@@ -870,6 +870,13 @@ enum Value {
 }
 ```
 
+An `HttpRequest` is what a client sent, so it need not be a request line. One that is not is held as
+it is in `url_raw`, with an empty method and version, which no request line has; `Display`, which
+output and ordering use, then gives that text, and `HttpRequest::from_parts` reads it back from a
+temporary file. Reading a `request` field therefore never fails. In the same way, a function over a
+URL or an address in a log is `NULL` if it cannot read it, and an error only if the query is wrong: a
+value of another type, or a malformed CIDR block (`functions/url.rs`, `functions/host.rs`).
+
 `Record` wraps an insertion-ordered `Variables` map. Object and array paths resolve
 nested JSON values. Integers are signed 64-bit (`i64`); floats are IEEE 754 binary64
 (`f64`). Integer-only `SUM` accumulates in exact checked `i128` state and finalizes

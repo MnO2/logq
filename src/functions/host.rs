@@ -9,52 +9,44 @@ fn strip_ipv6_brackets(s: &str) -> &str {
     s.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')).unwrap_or(s)
 }
 
-/// Parse a `Host` or string (`host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or bare `ipv6`).
-fn parse_host_arg(val: &Value) -> Result<(&str, Option<u16>), ExpressionError> {
-    match val {
-        Value::Host(h) => Ok((strip_ipv6_brackets(h.hostname.as_str()), Some(h.port))),
-        Value::String(s) => {
-            let s = s.as_str();
-            if s.is_empty() {
-                return Err(ExpressionError::InvalidArguments);
-            }
-            if let Some(rest) = s.strip_prefix('[') {
-                let (addr, tail) = rest.split_once(']').ok_or(ExpressionError::InvalidArguments)?;
-                if addr.is_empty() {
-                    return Err(ExpressionError::InvalidArguments);
-                }
-                if tail.is_empty() {
-                    return Ok((addr, None));
-                }
-                let port_str = tail.strip_prefix(':').ok_or(ExpressionError::InvalidArguments)?;
-                let port = port_str.parse::<u16>().map_err(|_| ExpressionError::InvalidArguments)?;
-                return Ok((addr, Some(port)));
-            }
-            if s.parse::<Ipv6Addr>().is_ok() {
-                return Ok((s, None));
-            }
-            if let Some((host, port_str)) = s.rsplit_once(':') {
-                if host.is_empty() || host.contains(':') {
-                    return Err(ExpressionError::InvalidArguments);
-                }
-                let port = port_str.parse::<u16>().map_err(|_| ExpressionError::InvalidArguments)?;
-                return Ok((host, Some(port)));
-            }
-            Ok((s, None))
+/// Split `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or a bare `ipv6`, or `None` if `s` is none of
+/// them.
+fn split_host(s: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(rest) = s.strip_prefix('[') {
+        let (addr, tail) = rest.split_once(']').filter(|(addr, _)| !addr.is_empty())?;
+        if tail.is_empty() {
+            return Some((addr, None));
         }
+        return Some((addr, Some(tail.strip_prefix(':')?.parse().ok()?)));
+    }
+    if s.parse::<Ipv6Addr>().is_ok() {
+        return Some((s, None));
+    }
+    match s.rsplit_once(':') {
+        Some((host, _)) if host.is_empty() || host.contains(':') => None,
+        Some((host, port)) => Some((host, Some(port.parse().ok()?))),
+        None => (!s.is_empty()).then_some((s, None)),
+    }
+}
+
+/// The host and the port of a `Host` or of text, or `None` if the text has none. The functions are
+/// `NULL` then: what a log holds is no mistake of the query.
+fn parse_host_arg(val: &Value) -> Result<Option<(&str, Option<u16>)>, ExpressionError> {
+    match val {
+        Value::Host(h) => Ok(Some((strip_ipv6_brackets(h.hostname.as_str()), Some(h.port)))),
+        Value::String(s) => Ok(split_host(s)),
         _ => Err(ExpressionError::InvalidArguments),
     }
 }
 
-fn parse_ip_arg(val: &Value) -> Result<IpAddr, ExpressionError> {
-    let raw = match val {
-        Value::Host(h) => h.hostname.as_str(),
-        Value::String(s) => s.as_str(),
-        _ => return Err(ExpressionError::InvalidArguments),
-    };
-    strip_ipv6_brackets(raw)
-        .parse::<IpAddr>()
-        .map_err(|_| ExpressionError::InvalidArguments)
+/// The address of a `Host` or of text, with or without a port, or `None` as in [`parse_host_arg`].
+fn parse_ip_arg(val: &Value) -> Result<Option<IpAddr>, ExpressionError> {
+    if let Value::String(s) = val {
+        if let Ok(ip) = s.parse() {
+            return Ok(Some(ip));
+        }
+    }
+    Ok(parse_host_arg(val)?.and_then(|(host, _)| host.parse().ok()))
 }
 
 fn ipv4_is_private(v4: Ipv4Addr) -> bool {
@@ -78,44 +70,30 @@ fn ip_is_private(ip: IpAddr) -> bool {
     }
 }
 
-fn cidr_contains(ip: IpAddr, cidr: &str) -> Result<bool, ExpressionError> {
-    let (net_str, prefix_str) = cidr.split_once('/').ok_or(ExpressionError::InvalidArguments)?;
-    let net: IpAddr = net_str.parse().map_err(|_| ExpressionError::InvalidArguments)?;
-    let prefix: u32 = prefix_str.parse().map_err(|_| ExpressionError::InvalidArguments)?;
+fn parse_cidr(cidr: &str) -> Result<(IpAddr, u32), ExpressionError> {
+    let (net, prefix) = cidr.split_once('/').ok_or(ExpressionError::InvalidArguments)?;
+    let net: IpAddr = net.parse().map_err(|_| ExpressionError::InvalidArguments)?;
+    let prefix: u32 = prefix.parse().map_err(|_| ExpressionError::InvalidArguments)?;
+    if prefix > if net.is_ipv4() { 32 } else { 128 } {
+        return Err(ExpressionError::InvalidArguments);
+    }
+    Ok((net, prefix))
+}
+
+/// Whether `ip` is in the block of `net` with `prefix` bits, as [`parse_cidr`] returns them.
+fn cidr_contains(ip: IpAddr, (net, prefix): (IpAddr, u32)) -> bool {
+    // A shift by all the bits, for a prefix of 0, leaves nothing to compare.
     match (ip, net) {
-        (IpAddr::V4(addr), IpAddr::V4(network)) => {
-            if prefix > 32 {
-                return Err(ExpressionError::InvalidArguments);
-            }
-            if prefix == 0 {
-                return Ok(true);
-            }
-            let mask = !0u32 << (32 - prefix);
-            Ok((u32::from(addr) & mask) == (u32::from(network) & mask))
+        (IpAddr::V4(ip), IpAddr::V4(net)) => {
+            (u32::from(ip) ^ u32::from(net)).checked_shr(32 - prefix).unwrap_or(0) == 0
         }
-        (IpAddr::V6(addr), IpAddr::V6(network)) => {
-            if prefix > 128 {
-                return Err(ExpressionError::InvalidArguments);
-            }
-            if prefix == 0 {
-                return Ok(true);
-            }
-            let mask = !0u128 << (128 - prefix);
-            Ok((u128::from(addr) & mask) == (u128::from(network) & mask))
+        (IpAddr::V6(ip), IpAddr::V6(net)) => {
+            (u128::from(ip) ^ u128::from(net))
+                .checked_shr(128 - prefix)
+                .unwrap_or(0)
+                == 0
         }
-        // Validate CIDR prefix range even when address families differ.
-        (IpAddr::V4(_), IpAddr::V6(_)) => {
-            if prefix > 128 {
-                return Err(ExpressionError::InvalidArguments);
-            }
-            Ok(false)
-        }
-        (IpAddr::V6(_), IpAddr::V4(_)) => {
-            if prefix > 32 {
-                return Err(ExpressionError::InvalidArguments);
-            }
-            Ok(false)
-        }
+        _ => false,
     }
 }
 
@@ -126,8 +104,8 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
-            let (hostname, _) = parse_host_arg(&args[0])?;
-            Ok(Value::String(hostname.into()))
+            let host = parse_host_arg(&args[0])?;
+            Ok(host.map_or(Value::Null, |(name, _)| Value::String(name.into())))
         }),
     })?;
 
@@ -137,7 +115,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         arity: Arity::Exact(1),
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
-            let (_, port) = parse_host_arg(&args[0])?;
+            let port = parse_host_arg(&args[0])?.and_then(|(_, port)| port);
             Ok(port.map_or(Value::Null, |p| Value::Int(i64::from(p))))
         }),
     })?;
@@ -152,7 +130,9 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
             let Value::String(cidr) = &args[1] else {
                 return Err(ExpressionError::InvalidArguments);
             };
-            Ok(Value::Boolean(cidr_contains(ip, cidr.as_str())?))
+            // The block is what the query asks for: a bad one is an error, whatever the address is.
+            let block = parse_cidr(cidr)?;
+            Ok(ip.map_or(Value::Null, |ip| Value::Boolean(cidr_contains(ip, block))))
         }),
     })?;
 
@@ -163,7 +143,7 @@ pub fn register(registry: &mut FunctionRegistry) -> Result<(), RegistryError> {
         null_handling: NullHandling::Propagate,
         func: Box::new(|args| {
             let ip = parse_ip_arg(&args[0])?;
-            Ok(Value::Boolean(ip_is_private(ip)))
+            Ok(ip.map_or(Value::Null, |ip| Value::Boolean(ip_is_private(ip))))
         }),
     })?;
 
@@ -272,7 +252,7 @@ mod tests {
         );
         assert_eq!(
             r.call("host_port", &[Value::String("bad:99999".into())]),
-            Err(ExpressionError::InvalidArguments)
+            Ok(Value::Null)
         );
     }
 
