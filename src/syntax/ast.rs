@@ -54,8 +54,11 @@ pub(crate) enum JoinType {
 
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub(crate) enum FromClause {
-    /// Single table or comma-separated tables (existing behavior)
+    /// Tables without a condition between them: one, or several separated by `,` or `CROSS JOIN`
     Tables(Vec<TableReference>),
+    /// What the commas separate, when a `JOIN` with a condition is part of it. A `JOIN` binds tighter
+    /// than a comma: `a, b JOIN c ON p` is `a, (b JOIN c ON p)`.
+    Comma(Vec<FromClause>),
     /// JOIN: left source, right table, join type, ON condition or USING column list
     Join {
         left: Box<FromClause>,
@@ -71,6 +74,7 @@ impl FromClause {
     pub(crate) fn collect_table_references(&self) -> Vec<&TableReference> {
         match self {
             FromClause::Tables(refs) => refs.iter().collect(),
+            FromClause::Comma(operands) => operands.iter().flat_map(FromClause::collect_table_references).collect(),
             FromClause::Join { left, right, .. } => {
                 let mut refs = left.collect_table_references();
                 refs.push(right);

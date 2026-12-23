@@ -740,6 +740,100 @@ theorem cross_push_semifilters (semiL : α → Bool) (semiR : β → Bool) (outL
   rw [cross_push_filters merge semiL semiR outL outR hl hr,
     filterList_filter_of_sound outL outer hsoundL, filterList_filter_of_sound outR outer hsoundR]
 
+/-- **A comma before an inner or a left join.** `a, b JOIN c ON p` is `a, (b JOIN c ON p)`: every row
+of `a` with every row of the join. Joining `c` to the pairs of `a` and `b` instead returns the same
+rows in the same order, and the same first error of an `ON` that can fail. If `a` is empty, no pair
+is tested, so there is no error either: `joinSpec` of no rows is `[]`.
+(`from::join_tables` in `src/logical/parser/from.rs`.) -/
+theorem joinSpec_cross_assoc {κ δ ω : Type} (leftKey : β → List Value) (rightKey : κ → List Value)
+    (join : β → κ → δ) (pad : β → δ) (merge : α → δ → ω)
+    (residual : β → κ → Except ε Truth) (jt : JoinType)
+    (a : α) (as : List α) (bs : List β) (cs : List κ) :
+    joinSpec (fun p : α × β => leftKey p.2) rightKey (fun p c => merge p.1 (join p.2 c))
+        (fun p => merge p.1 (pad p.2)) (fun p c => residual p.2 c) jt
+        (crossRows Prod.mk (a :: as) bs) cs =
+      (joinSpec leftKey rightKey join pad residual jt bs cs).map (crossRows merge (a :: as)) := by
+  have hprobe : ∀ (a : α) (b : β) (cs : List κ),
+      probeCandidates (fun (p : α × β) c => merge p.1 (join p.2 c)) (fun p c => residual p.2 c) (a, b) cs =
+        (probeCandidates join residual b cs).map fun out => (out.1.map (merge a), out.2) := by
+    intro a b cs
+    induction cs with
+    | nil => rfl
+    | cons c cs ih =>
+      simp only [probeCandidates, ih]
+      cases residual b c with
+      | error e => rfl
+      | ok t =>
+        cases probeCandidates join residual b cs with
+        | error e => rfl
+        | ok out =>
+          simp only [Except.map]
+          cases passes t <;> rfl
+  have hrow : ∀ (a : α) (b : β),
+      joinRowSpec (fun p : α × β => leftKey p.2) rightKey (fun p c => merge p.1 (join p.2 c))
+          (fun p => merge p.1 (pad p.2)) (fun p c => residual p.2 c) jt cs (a, b) =
+        (joinRowSpec leftKey rightKey join pad residual jt cs b).map (List.map (merge a)) := by
+    intro a b
+    simp only [joinRowSpec, finishRow, hprobe]
+    cases probeCandidates join residual b (cs.filter fun c => keysMatch (leftKey b) (rightKey c)) with
+    | error e => rfl
+    | ok out =>
+      obtain ⟨rows, matched⟩ := out
+      cases jt <;> cases matched <;> rfl
+  have hone : ∀ (a : α) (bs : List β),
+      joinRows (joinRowSpec (fun p : α × β => leftKey p.2) rightKey (fun p c => merge p.1 (join p.2 c))
+          (fun p => merge p.1 (pad p.2)) (fun p c => residual p.2 c) jt cs) (bs.map (Prod.mk a)) =
+        (joinSpec leftKey rightKey join pad residual jt bs cs).map (List.map (merge a)) := by
+    intro a bs
+    induction bs with
+    | nil => rfl
+    | cons b bs ih =>
+      simp only [joinSpec] at ih
+      simp only [List.map_cons, joinRows, joinSpec, hrow, ih]
+      cases joinRowSpec leftKey rightKey join pad residual jt cs b with
+      | error e => rfl
+      | ok out =>
+        simp only [Except.map]
+        cases joinRows (joinRowSpec leftKey rightKey join pad residual jt cs) bs with
+        | error e => rfl
+        | ok rest => simp
+  induction as generalizing a with
+  | nil =>
+    have hsingle : crossRows merge [a] = List.map (merge a) := by
+      funext rows
+      simp [crossRows]
+    have hpairs : crossRows Prod.mk [a] bs = bs.map (Prod.mk a) := by simp [crossRows]
+    rw [hsingle, hpairs]
+    exact hone a bs
+  | cons a' as ih =>
+    have hcross : crossRows Prod.mk (a :: a' :: as) bs = bs.map (Prod.mk a) ++ crossRows Prod.mk (a' :: as) bs := by
+      simp only [crossRows, List.flatMap_cons]
+    have ih' := ih a'
+    unfold joinSpec at ih' ⊢
+    rw [hcross, joinRows_append, ih', hone a bs]
+    unfold joinSpec
+    cases joinRows (joinRowSpec leftKey rightKey join pad residual jt cs) bs with
+    | error e => rfl
+    | ok rows => simp [Except.map, crossRows]
+
+/-- **Counterexample: a comma before a `RIGHT JOIN` is not a join from left to right.** With
+`a = [1, 2]`, `b = []` and `c = [5]`, `a, b RIGHT JOIN c` has the row of `c` for each row of `a`.
+Joined to the pairs of `a` and `b` (there are none), it is returned once and without a row of `a`.
+`RIGHT JOIN` is the swapped `LEFT JOIN`. -/
+theorem rightJoin_cross_assoc_unsound :
+    let key : Int → List Value := fun x => [Value.int x]
+    let on : Int → Int → Except Unit Truth := fun _ _ => .ok (some true)
+    let a : List Int := [1, 2]
+    let b : List Int := []
+    let c : List Int := [5]
+    (joinSpec key key (fun c b => (some b, c)) (fun c => (none, c)) on .left c b).map
+        (crossRows (fun a (bc : Option Int × Int) => (some a, bc.1, bc.2)) a) =
+        .ok [(some 1, none, 5), (some 2, none, 5)] ∧
+      joinSpec key (fun p : Int × Int => key p.2) (fun c p => (some p.1, some p.2, c))
+        (fun c => (none, none, c)) (fun c p => on c p.2) .left c (crossRows Prod.mk a b) =
+        .ok [((none : Option Int), (none : Option Int), 5)] := by
+  constructor <;> rfl
+
 end CrossJoin
 
 /-! ## Building on the left input
@@ -2470,6 +2564,23 @@ theorem join_push_right_filter_full_unsound :
     simp [fullJoinSpec, indexRightFrom, fullJoinPass, fullFinishRow, fullProbeCandidates,
       emitUnmatchedRight, keysMatch, hasAbsent, joinKey, isAbsent, Truth.passes, List.filter,
       Bind.bind, Except.bind, Except.map]
+
+/-- **Counterexample: a comma before a `FULL JOIN` is not a join from left to right**, as for a
+`RIGHT JOIN` (`rightJoin_cross_assoc_unsound`). -/
+theorem fullJoin_cross_assoc_unsound :
+    let key : Int → List Value := fun x => [Value.int x]
+    let on : Int → Int → Except Unit Truth := fun _ _ => .ok (some true)
+    let a : List Int := [1, 2]
+    let b : List Int := []
+    let c : List Int := [5]
+    (fullJoinSpec key key (fun b c => (some b, some c)) (fun b => (some b, none)) (fun c => (none, some c))
+        on b c).map (crossRows (fun a (bc : Option Int × Option Int) => (some a, bc.1, bc.2)) a) =
+        .ok [(some 1, none, some 5), (some 2, none, some 5)] ∧
+      fullJoinSpec (fun p : Int × Int => key p.2) key (fun p c => (some p.1, some p.2, some c))
+        (fun p => (some p.1, some p.2, none)) (fun c => (none, none, some c)) (fun p c => on p.2 c)
+        (crossRows Prod.mk a b) c =
+        .ok [((none : Option Int), (none : Option Int), some 5)] := by
+  constructor <;> rfl
 
 end FullOuter
 

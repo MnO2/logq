@@ -8594,6 +8594,60 @@ fn a_filter_above_a_cross_join_is_an_inner_join_without_keys() {
     }
 }
 
+/// `a, b JOIN c ON p` is `a, (b JOIN c ON p)`, here with the join in a derived table: the same rows in
+/// the same order, or the same error. An inner and a left join are planned from left to right all the
+/// same (`Join.joinSpec_cross_assoc`), which a right and a full join cannot be
+/// (`Join.rightJoin_cross_assoc_unsound`, `Join.fullJoin_cross_assoc_unsound`).
+#[test]
+fn a_comma_joins_what_the_joins_after_it_return() {
+    let rows_of_a = "{\"i\":1}\n{\"i\":2}\n{\"i\":3}\n";
+    let rows_of_b = "{\"j\":1,\"k\":1}\n{\"j\":2,\"k\":null}\n{\"j\":3,\"k\":1}\n{\"j\":4,\"k\":9}\n{\"j\":5}\n";
+    let rows_of_c =
+        "{\"m\":1,\"k\":1}\n{\"m\":2,\"k\":2}\n{\"m\":3,\"k\":null}\n{\"m\":4,\"k\":1}\n{\"m\":\"x\",\"k\":7}\n";
+    let run = |a: &str, b: &str, c: &str, sql: &str, threads: usize| {
+        let out = query_tables(
+            &[("a", a, false), ("b", b, false), ("c", c, false)],
+            sql,
+            threads,
+            "query",
+        );
+        match out.status.success() {
+            true => Ok(String::from_utf8(out.stdout).unwrap()),
+            // The error, without the place in the query.
+            false => Err(String::from_utf8(out.stderr)
+                .unwrap()
+                .lines()
+                .next()
+                .map(str::to_string)),
+        }
+    };
+    let mut errors = 0;
+    for join in ["join", "left join", "right join", "full join"] {
+        for on in [
+            "b.k = c.k",
+            "b.k > c.k",
+            "b.k = c.k and b.j > c.k",
+            "b.k = c.k and b.j < c.m",
+            "b.j < c.m",
+        ] {
+            let comma = format!("select a.i as i, b.j as j, c.m as m from a, b {join} c on {on}");
+            let derived = format!(
+                "select a.i as i, s.j as j, s.m as m from a, (select b.j as j, c.m as m from b {join} c on {on}) as s"
+            );
+            for (b, c) in [(rows_of_b, rows_of_c), ("", rows_of_c), (rows_of_b, "")] {
+                for threads in [1, 4] {
+                    let expected = run(rows_of_a, b, c, &derived, threads);
+                    errors += expected.is_err() as usize;
+                    assert_eq!(run(rows_of_a, b, c, &comma, threads), expected, "{comma}");
+                }
+            }
+        }
+    }
+    // `b.j < c.m` compares a number with the text in `m`, also where a `NULL` in `k` decides nothing:
+    // two of the conditions, for each join and number of threads.
+    assert_eq!(errors, 2 * 4 * 2);
+}
+
 /// Verified semantics for Lean-proved optimizer upgrades (`compareRel_int_numeric_ok`,
 /// `finalize_count_isInt`, `Form.eval_and_short_circuit_of_false`, `Form.eval_and_split_of_twoValued`,
 /// `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible`):

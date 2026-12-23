@@ -31,6 +31,7 @@ fn empty_plan_ctx<'a>(
         forbidden_outer_aliases: aliases,
         enclosing_aliases: aliases,
         local_alias_counts: alias_counts,
+        unseen_tables: None,
     }
 }
 

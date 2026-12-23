@@ -94,9 +94,10 @@ assert_standard_axioms Join.lookupTable_buildTable Join.probeRow_eq_joinRowSpec
   Join.join_push_right_filter_left_unsound Join.join_push_left_semifilter_fallible
   Join.join_push_right_semifilter_fallible
 
--- A filter above a cross join: an inner join without keys, whose inputs can be filtered.
+-- A filter above a cross join: an inner join without keys, whose inputs can be filtered. A comma before a
+-- join: from left to right for an inner and a left join, not for a right one.
 assert_standard_axioms Join.filterList_append Join.joinSpec_no_keys Join.cross_push_filters
-  Join.cross_push_semifilters
+  Join.cross_push_semifilters Join.joinSpec_cross_assoc Join.rightJoin_cross_assoc_unsound
 
 -- Join build side: the build-left join keeps the nested-loop order; swapping the inputs does not.
 assert_standard_axioms Join.lookupTable_bucketTable Join.lookupTable_bucketTable_tagRows
@@ -115,7 +116,7 @@ assert_standard_axioms Join.semiJoin_eq_inSubquery Join.antiJoin_eq_notInSubquer
   Join.scopedRightJoin_qualified_eq Join.gatherBarePreferLeft_eq_merge
   Join.gatherBareLeftJoin_eq_merge Join.gatherBareFullUnmatchedLeft_eq_merge
   Join.fullHashJoin_eq_fullJoinSpec Join.join_push_left_filter_full_unsound
-  Join.join_push_right_filter_full_unsound
+  Join.join_push_right_filter_full_unsound Join.fullJoin_cross_assoc_unsound
   Join.chainedHashJoin_eq_chainedJoinSpec
   Join.chainedHashJoin_chunks Join.chainedJoin_eq_materialized_of_ok Join.prepend_chains
 

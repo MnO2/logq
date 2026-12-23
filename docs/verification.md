@@ -114,7 +114,7 @@ operations Rust uses; the theorems never depend on the values of scalar float ar
 ## 3. What is proved
 
 Statements are summarised; the exact forms are in the files named, and
-[`Audit.lean`](../lean/Logq/Audit.lean) lists the 371 headline theorems.
+[`Audit.lean`](../lean/Logq/Audit.lean) lists the 374 headline theorems.
 
 ### Three-valued logic and predicates
 
@@ -448,6 +448,13 @@ found so far (the frontier).
   condition that can fail, can filter that table below the cross join. That a pair reads like the
   merged row (`EvalEnv::of_pair`) is not modelled; `a_pair_of_rows_reads_like_the_merged_row`
   compares the two on random rows.
+* `Join.joinSpec_cross_assoc`: `a, b JOIN c ON p` is `a, (b JOIN c ON p)`, and for an inner or a left
+  join that is what joining `c` to the pairs of `a` and `b` returns: the same rows in the same order,
+  and the same first error, if `a` has a row. So `from::join_tables` joins from left to right there.
+  `Join.rightJoin_cross_assoc_unsound` and `Join.fullJoin_cross_assoc_unsound` are counterexamples for
+  the other two joins, which are planned by themselves and then joined to `a`. How the parser groups
+  the tables is not modelled; `join_binds_tighter_than_comma`, `a_comma_joins_what_the_joins_after_it_return`
+  and the DuckDB fuzzer test it.
 * `Join.bucketJoin_eq_joinSpec`: the join built on its **left** input — build the table on
   `left`, tag each row of `right` with the bucket of that table its key falls in and drop the
   rows without one (`tagRow`), collect the tagged rows per bucket in arrival order
@@ -559,7 +566,7 @@ found so far (the frontier).
 ## 4. Axioms
 
 [`lean/Logq/Audit.lean`](../lean/Logq/Audit.lean) runs as part of `lake build` and fails the
-build if any of the 371 headline theorems depends on anything other than Lean's three standard
+build if any of the 374 headline theorems depends on anything other than Lean's three standard
 axioms, `propext`, `Classical.choice` and `Quot.sound` — in particular on `sorry` or on
 `native_decide`:
 
@@ -571,8 +578,9 @@ info: Logq/Audit.lean: 28 theorems checked: standard axioms only    -- aggregati
 info: Logq/Audit.lean: 12 theorems checked: standard axioms only    -- parallel grouping & verified HAVING group-key pushdown
 info: Logq/Audit.lean:  5 theorems checked: standard axioms only    -- parallel DISTINCT, partitioned hash-spill DISTINCT & DISTINCT over returned GROUP BY keys
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- hash join, morsel probing, pure filter & pure-prefix semi-filter pushdown
+info: Logq/Audit.lean:  6 theorems checked: standard axioms only    -- cross joins: conditions above them & a comma before a join
 info: Logq/Audit.lean: 13 theorems checked: standard axioms only    -- join build side: bucketed left build & swap
-info: Logq/Audit.lean: 22 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT/FULL JOIN, FULL OUTER JOIN & 3-table chained joins
+info: Logq/Audit.lean: 23 theorems checked: standard axioms only    -- semi/anti-join, EXISTS, Grace spill, ColumnScope, unmatched LEFT/RIGHT/FULL JOIN, FULL OUTER JOIN & 3-table chained joins
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- scalar subqueries
 info: Logq/Audit.lean:  4 theorems checked: standard axioms only    -- COUNT(DISTINCT) rewrite & parallel partitioned distinct merge
 info: Logq/Audit.lean:  1 theorems checked: standard axioms only    -- PERCENTILE_DISC selection rank
@@ -723,7 +731,8 @@ nested-path `ORDER BY` + Top-N against DuckDB `STRUCT`s), three-valued logic, `G
 aliases, compound aggregates, `DISTINCT` aggregates, `PERCENTILE_DISC`, `HAVING`, and the grouped
 expressions in `SELECT [DISTINCT]`, `HAVING` and `ORDER BY`, in other spellings and beside output
 columns named like a key or its inputs),
-2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, CTEs, derived tables,
+2-table/3-table/self `INNER`/`LEFT`/`RIGHT`/`FULL OUTER` joins, joins of three or four tables beside a
+comma or `CROSS JOIN`, CTEs, derived tables,
 `IN`/`NOT IN`/`EXISTS`/scalar subqueries, set operations, and datetime/string functions — plus
 PartiQL-specific pipeline parity shapes (schemaless/heterogeneous nested paths and nested
 `ORDER BY`, `x.*`, `DISTINCT *`, `LEFT`/`FULL JOIN *`, `IS MISSING`, `approx_*`), and
@@ -1488,6 +1497,7 @@ comment, rebuild the model, and run `./scripts/verify.sh`:
 | `AccumulatorState`, `SumState`, `DistinctKeySet`, `DistinctNumState`, `ExtremumState`, `merge_accumulator` | `Acc.step`, `Acc.merge`, `SumState.combine`, `insertDistinctKey`/`mergeDistinctKeys`, `insertDistinctVal`/`mergeDistinctVals`, `ExtremumState.merge`, `finalize` |
 | `PartialAggregateState::merge` | `Group.mergeGroups` |
 | `HashJoinTable`, `BatchHashJoinOperator`, `FullJoinProbeState`, `gather_bare_prefer_left`, `push_filters_below_joins`, `CrossJoinStream` | `Join.buildTable`, `Join.probeRow`, `Join.hashJoin`, `Join.fullHashJoin_eq_fullJoinSpec`, `Join.scopedRightJoin_bare_eq`, `Join.gatherBarePreferLeft_eq_merge`, `Join.join_push_left_filter_pure`, `Join.join_push_left_semifilter_fallible`, `Join.join_push_right_semifilter_fallible`, `Join.joinSpec_no_keys`, `Join.cross_push_semifilters` |
+| `from::join_tables` | `Join.joinSpec_cross_assoc`, `Join.rightJoin_cross_assoc_unsound`, `Join.fullJoin_cross_assoc_unsound` |
 | `JoinKeyTagOperator`, `HashJoinTable::build_bucketed`, `TableReplayStream`, `BucketJoinSource`, `join_build::bucket_join_source` | `Join.tagRow`, `Join.tagRows`, `Join.bucketTable`, `Join.bucketJoin`, `Join.bucketJoin_chunks` |
 | `SemiJoinSet` (`semi_join.rs`), `evaluate_column_in_set_truth` (`batch_predicate.rs`), `Node::materialize_subqueries` | `Join.buildSemiJoinSet`, `Join.probeSemiJoin`, `Join.probeAntiJoin`, `Join.semiJoin_eq_inSubquery`, `Join.antiJoin_eq_notInSubquery`, `Join.exists_eq_limit_one` |
 | `SemiJoinSet::eval_scalar`, `Expression::materialize_subqueries` (scalar subqueries) | `scalarValue`, `bindScalar`, `MultiQuery.scalarSubquery`, `bindScalar_eq_perRow` |

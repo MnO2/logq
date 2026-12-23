@@ -9,7 +9,7 @@ nested-path ORDER BY + Top-N), expressions, three-valued NULL logic, GROUP BY
 HAVING, DISTINCT aggregates, PERCENTILE_DISC, compound aggregates, and the grouped
 expressions in SELECT, HAVING and ORDER BY, written in other ways and beside output
 columns of the same name),
-INNER/LEFT/RIGHT/FULL/3-table joins, CTEs (WITH), derived tables,
+INNER/LEFT/RIGHT/FULL/3-table joins, joins beside a comma or CROSS JOIN, CTEs (WITH), derived tables,
 IN/NOT IN/EXISTS/scalar subqueries, set operations (UNION/INTERSECT/EXCEPT),
 datetime/string functions, TIME_BUCKET, CAST(... AS TIMESTAMP), computed and
 nested columns over a larger table (wide batches beside a tight budget), unnamed
@@ -78,6 +78,7 @@ class FuzzCase:
     check_col_names: bool = True
     check_col_order: bool = True
     allow_approx: bool = False
+    budget: str | None = None  # `--max-memory` of `spill` and `budget`, if theirs is too small
 
 
 def make_datasets(tmpdir: Path, seed: int) -> dict[str, Path]:
@@ -645,6 +646,62 @@ def gen_join(idx: int, rng: random.Random) -> FuzzCase:
     lq = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} {lq_ord} {lim}".strip()
     dk = f"SELECT {sel} FROM t {jt} u ON {on_sql} {where_sql} {dk_ord} {lim}".strip()
     return FuzzCase(idx, "join_2table", lq, dk, ("t", "u"), True)
+
+
+def gen_comma_join(idx: int, rng: random.Random) -> FuzzCase:
+    """Joins beside a comma, which binds looser than they do, or beside a CROSS JOIN, which does not."""
+
+    def join(left: str, right: str, kinds: tuple[str, ...], using: bool = True, table: str = "") -> str:
+        on = rng.choice([
+            f"ON {left}.id = {right}.id",
+            f"ON {left}.k = {right}.k",
+            f"ON {left}.k = {right}.k AND {left}.id < {right}.id",
+            f"ON {left}.id > {right}.id + 30",
+            "USING (id)" if using else f"ON {left}.id = {right}.id",
+        ])
+        return f"{rng.choice(kinds)} {table or right} {on}"
+
+    any_join = ("JOIN", "LEFT JOIN", "RIGHT JOIN", "RIGHT JOIN", "FULL JOIN", "FULL OUTER JOIN")
+    a, b, c = rng.sample(["t", "u", "w"], 3)
+    shape = rng.choice(["comma_first", "comma_first", "comma_last", "cross_first", "on_before", "four"])
+    if shape == "comma_first":
+        from_sql = f"{a}, {b} {join(b, c, any_join)}"
+    elif shape == "comma_last":
+        from_sql = f"{a} {join(a, b, any_join)}, {c}"
+    elif shape == "cross_first":
+        # USING would be ambiguous: the tables on its left have two columns `id`.
+        from_sql = f"{a} CROSS JOIN {b} {join(b, c, any_join, using=False)}"
+    elif shape == "on_before":
+        # The ON of an inner or a left join may read the table before the comma.
+        from_sql = f"{a}, {b} {join(a, c, ('JOIN', 'LEFT JOIN'), using=False)}"
+    else:
+        fourth = join(c, "e", any_join, using=False, table="w AS e")
+        from_sql = f"{a}, {b} {join(b, c, any_join)} {fourth}"
+    where_sql = rng.choice([
+        "",
+        "",
+        f"WHERE {a}.id <= 12",
+        f"WHERE {b}.id IS NULL",
+        f"WHERE {a}.id = {c}.id",
+        f"WHERE {a}.id <= 20 AND {c}.id IS NOT NULL",
+    ])
+    # A cross join and a join without an equality retain the rows of an input, and do not spill.
+    options: dict[str, Any] = {"tables": (a, b, c), "ordered": True, "budget": "16MiB"}
+    if rng.random() < 0.3:
+        sel = f"{a}.k AS gk, COUNT(*) AS n, COUNT({b}.id) AS nb, COUNT({c}.id) AS nc"
+        lq_ord, dk_ord = duck_order([("gk", "ASC")])
+        body = f"SELECT {sel} FROM {from_sql} {where_sql} GROUP BY {a}.k"
+        return FuzzCase(idx, "comma_join_groupby", f"{body} {lq_ord}", f"{body} {dk_ord}", **options)
+    row_ids = {"t": "t.id AS tid", "u": "u.uid AS uid", "w": "w.wid AS wid"}
+    names = ["tid", "uid", "wid"]
+    sel = ", ".join(row_ids.values())
+    if shape == "four":
+        sel += ", e.wid AS eid"
+        names.append("eid")
+    lq_ord, dk_ord = duck_order([(name, "ASC") for name in names])
+    lim = "LIMIT 40" if rng.random() < 0.3 else ""
+    body = f"SELECT {sel} FROM {from_sql} {where_sql}"
+    return FuzzCase(idx, "comma_join", f"{body} {lq_ord} {lim}".strip(), f"{body} {dk_ord} {lim}".strip(), **options)
 
 
 def gen_derived_and_cte(idx: int, rng: random.Random) -> FuzzCase:
@@ -1553,7 +1610,13 @@ def generate_cases(n: int, seed: int) -> list[FuzzCase]:
     ]
     funcs = [f for f, _ in generators]
     weights = [w for _, w in generators]
-    return [rng.choices(funcs, weights=weights, k=1)[0](i, rng) for i in range(n)]
+    cases = [rng.choices(funcs, weights=weights, k=1)[0](i, rng) for i in range(n)]
+    # Every 16th query is a comma join, from random numbers of its own: the others of a seed stay as they
+    # were before there were any.
+    joins = random.Random(f"comma joins {seed}")
+    for i in range(7, n, 16):
+        cases[i] = gen_comma_join(i, joins)
+    return cases
 
 
 DEFAULT_SUBPROCESS_TIMEOUT = 30.0
@@ -1637,10 +1700,10 @@ def run_logq(
         env["LOGQ_PARALLEL_SCAN_MIN_BYTES"] = "1"
     elif pipeline == "budget":
         threads, budget = BUDGETS[case.idx % len(BUDGETS)]
-        args += ["--threads", threads, "--max-memory", budget]
+        args += ["--threads", threads, "--max-memory", case.budget or budget]
         env["LOGQ_PARALLEL_SCAN_MIN_BYTES"] = "1"
     elif pipeline == "spill":
-        args += ["--threads", "2", "--max-memory", "256KiB"]
+        args += ["--threads", "2", "--max-memory", case.budget or "256KiB"]
         env["LOGQ_SPILL_GROUP_ROWS"] = "4"
         env["LOGQ_SPILL_JOIN_ROWS"] = "4"
         env["LOGQ_SPILL_DISTINCT_ROWS"] = "4"

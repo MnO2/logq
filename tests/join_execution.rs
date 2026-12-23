@@ -1360,6 +1360,264 @@ fn three_table_using_rejects_ambiguity_and_preserves_chained_using() {
     );
 }
 
+/// Runs `sql` over the tables `a` to `d` with their files in `dir`: on one thread and on eight, with
+/// each table in turn from `stdin`, and with joins that spill. Every run has to agree.
+fn run_abcd(dir: &Path, sql: &str) -> Result<serde_json::Value, String> {
+    let tables: Vec<(&str, std::path::PathBuf)> = ["a", "b", "c", "d"]
+        .into_iter()
+        .map(|name| (name, dir.join(format!("{name}.jsonl"))))
+        .collect();
+    let run = |threads: &str, piped: Option<&str>, spill: bool| {
+        let mut args: Vec<String> = ["query", "--output", "json", "--threads", threads]
+            .map(String::from)
+            .to_vec();
+        for (name, path) in &tables {
+            let source = if piped == Some(*name) {
+                "stdin".to_string()
+            } else {
+                path.display().to_string()
+            };
+            args.extend(["--table".to_string(), format!("{name}:jsonl={source}")]);
+        }
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_logq"));
+        if spill {
+            args.extend(["--max-memory", "4MiB"].map(String::from));
+            cmd.env("LOGQ_SPILL_JOIN_ROWS", "1");
+        }
+        args.push(sql.to_string());
+        let input = piped.map(|name| fs::read(dir.join(format!("{name}.jsonl"))).unwrap());
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_cli_with_cmd(cmd, &args, input.as_deref());
+        if out.status.success() {
+            Ok(serde_json::from_slice(&out.stdout).unwrap())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let first = run("1", None, false);
+    assert_eq!(run("8", None, false), first, "8 threads: {sql}");
+    assert_eq!(run("1", None, true), first, "spilled: {sql}");
+    for (name, _) in &tables {
+        if sql.contains(&format!("{name}.id")) {
+            assert_eq!(run("1", Some(name), false), first, "`{name}` from stdin: {sql}");
+        }
+    }
+    first
+}
+
+fn write_abcd(dir: &Path) {
+    for (name, rows) in [
+        (
+            "a",
+            "{\"id\":1,\"x\":10,\"items\":[1,5]}\n{\"id\":2,\"x\":20,\"items\":[]}\n",
+        ),
+        ("b", "{\"id\":1,\"y\":100}\n"),
+        ("c", "{\"id\":1,\"z\":7}\n{\"id\":5,\"z\":8}\n"),
+        ("d", "{\"id\":5,\"w\":0}\n{\"id\":6,\"w\":1}\n"),
+    ] {
+        fs::write(dir.join(format!("{name}.jsonl")), rows).unwrap();
+    }
+}
+
+/// `a, b RIGHT JOIN c ON p` is `a, (b RIGHT JOIN c ON p)`: a `JOIN` binds tighter than a comma. The
+/// rows are DuckDB's, in the order of the tables before the comma, then of the joined ones.
+#[test]
+fn join_binds_tighter_than_comma() {
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    write_abcd(dir.path());
+    let abc = "a.id as a, b.id as b, c.id as c";
+    let abcd = "a.id as a, b.id as b, c.id as c, d.id as d";
+    let n = json!(null);
+
+    for (select, from, expected) in [
+        // One equality is a hash join, and an order is a nested loop.
+        (
+            abc,
+            "a, b right join c on b.id = c.id",
+            json!([[1, 1, 1], [1, n, 5], [2, 1, 1], [2, n, 5]]),
+        ),
+        (
+            abc,
+            "a, b full join c on b.id = c.id",
+            json!([[1, 1, 1], [1, n, 5], [2, 1, 1], [2, n, 5]]),
+        ),
+        (
+            abc,
+            "a, b right join c on b.id > c.id",
+            json!([[1, n, 1], [1, n, 5], [2, n, 1], [2, n, 5]]),
+        ),
+        (
+            abc,
+            "a, b full join c on b.id > c.id",
+            json!([[1, 1, n], [1, n, 1], [1, n, 5], [2, 1, n], [2, n, 1], [2, n, 5]]),
+        ),
+        // `USING` reads the tables of its own join, so `a.id` does not make it ambiguous.
+        (
+            abc,
+            "a, b right join c using (id)",
+            json!([[1, 1, 1], [1, n, 5], [2, 1, 1], [2, n, 5]]),
+        ),
+        (abc, "a, b join c using (id)", json!([[1, 1, 1], [2, 1, 1]])),
+        (abc, "a, b left join c using (id)", json!([[1, 1, 1], [2, 1, 1]])),
+        // Joins, commas and `CROSS JOIN` before and after it.
+        (
+            abcd,
+            "a, b right join c on b.id = c.id left join d on c.id = d.id",
+            json!([[1, 1, 1, n], [1, n, 5, 5], [2, 1, 1, n], [2, n, 5, 5]]),
+        ),
+        (
+            abcd,
+            "a, b right join c on b.id = c.id full join d on c.id = d.id",
+            json!([
+                [1, 1, 1, n],
+                [1, n, 5, 5],
+                [1, n, n, 6],
+                [2, 1, 1, n],
+                [2, n, 5, 5],
+                [2, n, n, 6]
+            ]),
+        ),
+        (
+            abcd,
+            "a, b cross join d right join c on b.id = c.id and d.id = 6",
+            json!([[1, 1, 1, 6], [1, n, 5, n], [2, 1, 1, 6], [2, n, 5, n]]),
+        ),
+        (
+            abcd,
+            "a, d, b right join c on b.id = c.id",
+            json!([
+                [1, 1, 1, 5],
+                [1, n, 5, 5],
+                [1, 1, 1, 6],
+                [1, n, 5, 6],
+                [2, 1, 1, 5],
+                [2, n, 5, 5],
+                [2, 1, 1, 6],
+                [2, n, 5, 6]
+            ]),
+        ),
+        (
+            abcd,
+            "a, b right join c on b.id = c.id, d",
+            json!([
+                [1, 1, 1, 5],
+                [1, 1, 1, 6],
+                [1, n, 5, 5],
+                [1, n, 5, 6],
+                [2, 1, 1, 5],
+                [2, 1, 1, 6],
+                [2, n, 5, 5],
+                [2, n, 5, 6]
+            ]),
+        ),
+        (
+            abcd,
+            "a full join b on a.id = b.id, c right join d on c.id = d.id",
+            json!([[1, 1, 5, 5], [1, 1, n, 6], [2, n, 5, 5], [2, n, n, 6]]),
+        ),
+        // A condition and a grouping above it.
+        (
+            abc,
+            "a, b right join c on b.id = c.id where a.id = 2 and b.id is null",
+            json!([[2, n, 5]]),
+        ),
+        (
+            "a.id as a, count(b.id) as n, count(*) as m",
+            "a, b right join c on b.id = c.id group by a.id",
+            json!([[1, 1, 2], [2, 1, 2]]),
+        ),
+        // Unlike a comma, `CROSS JOIN` is a join as the others are: left to right.
+        (
+            abc,
+            "a cross join b right join c on b.id = c.id",
+            json!([[1, 1, 1], [2, 1, 1], [n, n, 5]]),
+        ),
+    ] {
+        let sql = format!("select {select} from {from}");
+        let rows = run_abcd(dir.path(), &sql).unwrap_or_else(|error| panic!("{sql}: {error}"));
+        let values: Vec<Vec<&serde_json::Value>> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row.as_object().unwrap().values().collect())
+            .collect();
+        assert_eq!(json!(values), expected, "{sql}");
+    }
+
+    // All columns, in the order of the tables.
+    let star = run_abcd(
+        dir.path(),
+        "select * from (select id as aid from a) as p, (select id as bid from b) as q right join \
+         (select id as cid from c) as r on q.bid = r.cid",
+    );
+    assert_eq!(
+        serde_json::to_string(&star.unwrap()).unwrap(),
+        "[{\"aid\":1,\"bid\":1,\"cid\":1},{\"aid\":1,\"bid\":null,\"cid\":5},\
+         {\"aid\":2,\"bid\":1,\"cid\":1},{\"aid\":2,\"bid\":null,\"cid\":5}]"
+    );
+}
+
+/// The `ON` of a `RIGHT` or `FULL JOIN` cannot read a table before the comma, which is joined later.
+/// An inner or a left join can: joined left to right, it returns the same rows.
+#[test]
+fn tables_before_a_comma_in_on_and_lateral_unnest() {
+    use serde_json::json;
+    let dir = tempdir().unwrap();
+    write_abcd(dir.path());
+
+    for (from, table) in [
+        ("a, b right join c on a.id = c.id", "`a.id`"),
+        ("a, b full join c on b.id = c.id and a.x > c.z", "`a.x`"),
+        ("a, b join d on a.id = d.id right join c on b.id = c.id", "`a.id`"),
+        (
+            "a, d, b left join c on b.id = c.id full join d as e on d.w = e.w",
+            "`d.w`",
+        ),
+    ] {
+        let error = run_abcd(dir.path(), &format!("select a.id, b.id, c.id from {from}")).unwrap_err();
+        assert!(
+            error.contains(table) && error.contains("comma"),
+            "{from}: the error should name {table}: {error}"
+        );
+    }
+    for from in [
+        "a, a.items as i right join c on i = c.id",
+        "a, a.items as i join b on i = b.id full join c on i = c.id",
+        "a, b left join a.items as i on true right join c on i = c.id",
+    ] {
+        let error = run_abcd(dir.path(), &format!("select a.id, i, c.id from {from}")).unwrap_err();
+        assert!(error.contains("lateral unnest"), "{from}: {error}");
+    }
+
+    for (sql, expected) in [
+        (
+            "select a.id as a, b.id as b, c.id as c from a, b left join c on a.id = c.id",
+            json!([{"a": 1, "b": 1, "c": 1}, {"a": 2, "b": 1, "c": null}]),
+        ),
+        (
+            "select a.id as a, b.id as b, c.id as c from a, b join c on a.id = c.id",
+            json!([{"a": 1, "b": 1, "c": 1}]),
+        ),
+        (
+            "select a.id as a, i, c.id as c from a, a.items as i left join c on i = c.id",
+            json!([{"a": 1, "i": 1, "c": 1}, {"a": 1, "i": 5, "c": 5}]),
+        ),
+        // After the last `RIGHT` or `FULL JOIN`, the tables before the comma are back.
+        (
+            "select a.id as a, c.id as c, i from a, b right join c on b.id = c.id left join a.items as i on i = c.id",
+            json!([
+                {"a": 1, "c": 1, "i": 1},
+                {"a": 1, "c": 5, "i": 5},
+                {"a": 2, "c": 1, "i": null},
+                {"a": 2, "c": 5, "i": null}
+            ]),
+        ),
+    ] {
+        assert_eq!(run_abcd(dir.path(), sql), Ok(expected), "{sql}");
+    }
+}
+
 #[test]
 fn hash_join_null_key_preserves_trailing_residual_errors_and_short_circuits_false() {
     let dir = tempdir().unwrap();

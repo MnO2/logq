@@ -340,6 +340,11 @@ fn collect_from_identifiers(from: &ast::FromClause, recurse_subqueries: bool, ou
                 collect_table_ref_identifiers(r, recurse_subqueries, out);
             }
         }
+        ast::FromClause::Comma(operands) => {
+            for operand in operands {
+                collect_from_identifiers(operand, recurse_subqueries, out);
+            }
+        }
         ast::FromClause::Join {
             left,
             right,

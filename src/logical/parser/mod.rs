@@ -76,6 +76,9 @@ struct PlanCtx<'a> {
     /// Occurrence counts of each alias in this block's own `FROM` clause, so derived tables
     /// shadowing a sibling table alias still reject correlated references to that sibling.
     local_alias_counts: &'a HashMap<String, usize>,
+    /// The tables of this block that the tables being joined cannot read, though the names are taken:
+    /// those before a comma, for a `RIGHT` or `FULL JOIN` after it (see `from::join_tables`).
+    unseen_tables: Option<&'a HashSet<String>>,
 }
 
 impl<'a> PlanCtx<'a> {
@@ -380,6 +383,7 @@ fn parse_query_top_aligned(
                 forbidden_outer_aliases: &scope.forbidden_outer_aliases,
                 enclosing_aliases: &scope.enclosing_aliases,
                 local_alias_counts: &scope.local_alias_counts,
+                unseen_tables: None,
             };
             let mut names = PrivateNames::default();
             for column in list.projection().map_or(&[][..], Projection::columns) {
@@ -451,7 +455,7 @@ fn expr_references_single_table_alias(expr: &ast::Expression, alias: &str, has_e
 /// - `TableScopeMode::Full` when an explicit `AS` alias (`FROM it AS x`) is referenced, either
 ///   qualified or bare (`SELECT x FROM it AS x`).
 ///
-/// Multi-table `FROM` clauses always bind full table scopes inside `build_from_node`.
+/// Multi-table `FROM` clauses always bind full table scopes inside `from::join_tables`.
 fn single_table_scope_mode(query: &ast::SelectStatement) -> from::TableScopeMode {
     let ast::FromClause::Tables(refs) = &query.from_clause else {
         return from::TableScopeMode::None;
@@ -667,6 +671,7 @@ fn parse_query_with_ctes_aligned(
         forbidden_outer_aliases: &scope.forbidden_outer_aliases,
         enclosing_aliases: &scope.enclosing_aliases,
         local_alias_counts: &scope.local_alias_counts,
+        unseen_tables: None,
     };
 
     let comma_join_aliases = match &query.from_clause {

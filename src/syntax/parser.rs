@@ -811,40 +811,6 @@ fn table_reference(i: &str) -> IResult<&str, ast::TableReference, nom::error::Er
     ))(i)
 }
 
-fn table_reference_separator(i: &str) -> IResult<&str, (), nom::error::Error<&str>> {
-    alt((
-        map(preceded(ws0, char(',')), |_| ()),
-        map(
-            tuple((ws1, tag_no_case("cross"), ws1, tag_no_case("join"), keyword_boundary)),
-            |_| (),
-        ),
-    ))(i)
-}
-
-/// Parse a comma-separated or CROSS JOIN separated list of table references into FromClause::Tables,
-/// bounded by `ChainGuard` (`MAX_CHAIN_LENGTH`) so pathological comma-join chains fail cleanly.
-fn table_reference_list(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
-    let (i, _) = ws0(i)?;
-    let (mut i, first) = table_reference(i)?;
-    let mut tables = vec![first];
-    let mut chain = ChainGuard::new();
-    loop {
-        match table_reference_separator(i) {
-            Ok((next_i, ())) => {
-                chain.step(i)?;
-                let (next_i, _) = ws0(next_i)?;
-                let (next_i, tr) = table_reference(next_i)?;
-                tables.push(tr);
-                i = next_i;
-            }
-            Err(nom::Err::Error(_)) => break,
-            Err(err) => return Err(err),
-        }
-    }
-    let (i, _) = ws0(i)?;
-    Ok((i, FromClause::Tables(tables)))
-}
-
 type ParsedJoin = (JoinType, ast::TableReference, Option<ast::Expression>, Vec<String>);
 
 fn join_on_or_using(i: &str) -> IResult<&str, (Option<ast::Expression>, Vec<String>), nom::error::Error<&str>> {
@@ -918,19 +884,54 @@ fn qualified_join_clause(i: &str) -> IResult<&str, ParsedJoin, nom::error::Error
     Ok((i, (join_type, right_ref, on_condition, using_columns)))
 }
 
-/// Parse CROSS JOIN or `,` chained after an earlier JOIN clause.
-fn cross_join_clause(i: &str) -> IResult<&str, ParsedJoin, nom::error::Error<&str>> {
-    let (i, _) = ws0(i)?;
-    let (i, _) = alt((
-        map(char(','), |_| ()),
-        map(
-            tuple((tag_no_case("cross"), ws1, tag_no_case("join"), keyword_boundary)),
-            |_| (),
-        ),
-    ))(i)?;
-    let (i, _) = ws0(i)?;
-    let (i, right_ref) = table_reference(i)?;
-    Ok((i, (JoinType::Cross, right_ref, None, Vec::new())))
+/// Parse what stands between two commas of a `FROM`: a table and the tables joined to it, from left
+/// to right. `chain` counts the joins of the whole `FROM`, whose plan is as deep as they are many.
+fn joined_tables<'a>(i: &'a str, chain: &mut ChainGuard) -> IResult<&'a str, FromClause, nom::error::Error<&'a str>> {
+    let cross_join = |i| {
+        tuple((
+            ws0,
+            tag_no_case("cross"),
+            ws1,
+            tag_no_case("join"),
+            keyword_boundary,
+            ws0,
+        ))(i)
+    };
+    let (mut i, first) = table_reference(i)?;
+    let mut result = FromClause::Tables(vec![first]);
+    loop {
+        if let (next_i, Some(_)) = opt(cross_join)(i)? {
+            chain.step(i)?;
+            let (next_i, right) = table_reference(next_i)?;
+            i = next_i;
+            result = match result {
+                FromClause::Tables(mut tables) => {
+                    tables.push(right);
+                    FromClause::Tables(tables)
+                }
+                left => FromClause::Join {
+                    left: Box::new(left),
+                    right,
+                    join_type: JoinType::Cross,
+                    condition: None,
+                    using_columns: Vec::new(),
+                },
+            };
+        } else if let (next_i, Some(join)) = opt(qualified_join_clause)(i)? {
+            chain.step(i)?;
+            i = next_i;
+            let (join_type, right, condition, using_columns) = join;
+            result = FromClause::Join {
+                left: Box::new(result),
+                right,
+                join_type,
+                condition,
+                using_columns,
+            };
+        } else {
+            return Ok((i, result));
+        }
+    }
 }
 
 fn having_expression(i: &str) -> IResult<&str, ast::WhereExpression, nom::error::Error<&str>> {
@@ -1031,30 +1032,28 @@ fn from_clause(i: &str) -> IResult<&str, FromClause, nom::error::Error<&str>> {
     let (i, _) = tag_no_case("from")(i)?;
     let (i, _) = keyword_boundary(i)?;
     let (i, _) = ws0(i)?;
-    let (mut i, mut result) = table_reference_list(i)?;
-
-    // Parse zero or more JOIN clauses (LEFT, RIGHT, FULL, INNER, CROSS, `,`, or bare JOIN) chained after the base
+    // Bounded by `ChainGuard` (`MAX_CHAIN_LENGTH`), so that a pathological chain of joins fails cleanly.
     let mut chain = ChainGuard::new();
-    loop {
-        match alt((qualified_join_clause, cross_join_clause))(i) {
-            Ok((next_i, (join_type, right_ref, on_expr, using_columns))) => {
-                chain.step(i)?;
-                result = FromClause::Join {
-                    left: Box::new(result),
-                    right: right_ref,
-                    join_type,
-                    condition: on_expr,
-                    using_columns,
-                };
-                i = next_i;
+    let (mut i, mut from) = joined_tables(i, &mut chain)?;
+    while let (next_i, Some(_)) = opt(tuple((ws0, char(','), ws0)))(i)? {
+        chain.step(i)?;
+        let (next_i, operand) = joined_tables(next_i, &mut chain)?;
+        i = next_i;
+        from = match (from, operand) {
+            // Without a condition, it makes no difference which of the tables are joined first.
+            (FromClause::Tables(mut tables), FromClause::Tables(more)) => {
+                tables.extend(more);
+                FromClause::Tables(tables)
             }
-            Err(nom::Err::Error(_)) => break,
-            Err(err) => return Err(err),
-        }
+            (FromClause::Comma(mut operands), operand) => {
+                operands.push(operand);
+                FromClause::Comma(operands)
+            }
+            (first, second) => FromClause::Comma(vec![first, second]),
+        };
     }
-
     let (i, _) = ws0(i)?;
-    Ok((i, result))
+    Ok((i, from))
 }
 
 fn cast_expression(i: &str) -> IResult<&str, ast::Expression, nom::error::Error<&str>> {

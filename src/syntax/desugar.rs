@@ -89,6 +89,7 @@ fn desugar_table_ref(mut table_ref: TableReference) -> TableReference {
 fn desugar_from_clause(from: FromClause) -> FromClause {
     match from {
         FromClause::Tables(refs) => FromClause::Tables(refs.into_iter().map(desugar_table_ref).collect()),
+        FromClause::Comma(operands) => FromClause::Comma(operands.into_iter().map(desugar_from_clause).collect()),
         FromClause::Join {
             left,
             right,

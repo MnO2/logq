@@ -233,7 +233,8 @@ order by time_bucket('5m', timestamp)
 
 ```sql
 -- INNER, LEFT [OUTER], RIGHT [OUTER], FULL [OUTER], CROSS, and comma joins
--- (with optional AS aliases, ON residuals, or USING (col1, ...))
+-- (with optional AS aliases, ON residuals, or USING (col1, ...)); as in SQL, a JOIN binds tighter
+-- than a comma: `a, b RIGHT JOIN c ON ...` is `a, (b RIGHT JOIN c ON ...)`
 select req.path, rt.service
 from requests req
 left join routes as rt
@@ -340,12 +341,12 @@ logq schema regex --format-file examples/formats/nginx-combined.toml
 
 ## Formal Verification (Lean 4)
 
-Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **371 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation (including error-preserving constant folding and short-circuit/two-valued splitting), batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown (including `COUNT(*)`/`COUNT(expr)` vs numeric constants), `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`), parallel `FULL OUTER JOIN` probe, and Grace Hash Join, join pure-prefix semi-filter pushdown with fallible residuals, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
+Core query semantics are formalized and machine-checked in Lean 4 (`lean/`, **374 audited theorems** using standard axioms only): three-valued Kleene logic and predicate evaluation (including error-preserving constant folding and short-circuit/two-valued splitting), batch bitmap evaluation, exact `Int64`/`Float64` comparison, unary negation, `%` modulo, `NULLS FIRST`/`NULLS LAST` ordering, and key encoding, `LIKE`/`ILIKE`, parallel & spilled aggregation (`GROUP BY`) with order-independent exact float summation (`ExactSum`), `HAVING` hidden-aggregate rewriting & group-key pushdown (including `COUNT(*)`/`COUNT(expr)` vs numeric constants), `DISTINCT`, stable sorting, top-N & mid-stream `ColumnTopN` spill, `ORDER BY` on input columns, left-build (`INNER`/`LEFT`), parallel `FULL OUTER JOIN` probe, and Grace Hash Join, join pure-prefix semi-filter pushdown with fallible residuals, `ColumnScope` / unmatched `LEFT`/`RIGHT`/`FULL` JOIN shadowing & 3-table chained joins, set operations (positional alignment, `EXCEPT` deduplication, `UNION ALL` `LIMIT` pushdown & `INTERSECT` precedence), nested JSON projection pruning, and vectorized column kernels (`DictUtf8`, `CAST`, `CASE` branch merging).
 
 The Lean model also compiles to a reference executable (`logq-model`). A randomized differential test (`tests/lean_differential.rs`) runs generated single-table (including `ILIKE`, unary `-`, `%`, `NULLS FIRST`/`NULLS LAST`, `ORDER BY` expressions/aliases & 1-based ordinals, `FROM it [AS] t` aliases, compound aggregates with `HAVING` aliases, and `SELECT VALUE ... ORDER BY`), `HAVING`, `SELECT * [FROM it [AS] t]` (mixed clean/dirty JSONL, byte-exact against the row oracle), fixed-format file/stdin/shards parity, 2- and 3-table chained join (including bare-column `RIGHT JOIN` and `FULL OUTER JOIN`), CTE, subquery, and heterogeneous-column set-operation queries across row, batch, parallel, and forced-spill pipelines and requires every pipeline to match the Lean reference interpreter identically. In addition, [`scripts/duckdb_diff_fuzz.py`](scripts/duckdb_diff_fuzz.py) runs randomized SQL differential fuzzing directly against DuckDB across row, batch, parallel, and spill pipelines. See [docs/verification.md](docs/verification.md).
 
 ```bash
-./scripts/verify.sh   # lake build (371 proofs + axiom audit) + full test suite + Lean differential test
+./scripts/verify.sh   # lake build (374 proofs + axiom audit) + full test suite + Lean differential test
 ```
 
 ## Development

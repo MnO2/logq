@@ -4,6 +4,11 @@
 
 ### Bug Fixes
 
+- **`a, b RIGHT JOIN c` and `a, b FULL JOIN c` returned too few rows**:
+  - A `JOIN` binds tighter than a comma, so `FROM a, b RIGHT JOIN c ON b.id = c.id` is `a` with every row of `b RIGHT JOIN c`. logq joined `a` and `b` first. A row of `c` without a match was then returned once, with `NULL` for `a`, and not once for each row of `a`, and counts and sums over it were wrong. The same goes for a comma anywhere before a `RIGHT` or `FULL JOIN`. `CROSS JOIN` is a join like the others and still goes from left to right, as in SQL.
+  - `USING` after a comma reads the tables of its own join: `FROM a, b JOIN c USING (id)` was rejected as ambiguous.
+  - The `ON` of a `RIGHT` or `FULL JOIN` cannot read a table before the comma, nor can a lateral unnest in it (`FROM a, a.items AS i RIGHT JOIN c ON ...`). Both are errors now that say so. `CROSS JOIN` in the place of the comma gives the result of before.
+  - Queries with only `INNER`, `LEFT` and `CROSS` joins beside a comma have the same plan and rows as before, and their `ON` can still read a table before the comma (`joinSpec_cross_assoc` in the Lean model).
 - **A damaged temporary file is an error, and no longer a panic or a wrong answer**:
   - A query under `--max-memory` writes what does not fit to a temporary file. If the file system gave back other bytes than were written, without an error, the query took them for values. Zeros, as a lost write leaves them, are a row without columns, an empty text or an empty group: `ORDER BY ... LIMIT`, `GROUP BY`, `count(DISTINCT ...)` and `LEFT`/`FULL JOIN` could panic, and `percentile_disc`, `SELECT DISTINCT *` and `SELECT * ... EXCEPT` could return a wrong result without a word.
   - Every block of these files now has a CRC-32 of its lengths and bytes, which is checked before anything is decoded. The query ends with `temporary sort file: corrupt spill data (checksum)`, or `temporary spill file: ...`, after the rows that come before.
@@ -11,6 +16,8 @@
 
 ### Testing, Refactoring & Documentation
 
+- **The DuckDB fuzzer joins beside a comma (`scripts/duckdb_diff_fuzz.py`)**: every 16th query mixes commas, `CROSS JOIN` and the other joins, with `ON` and `USING`. No test had a comma before a `RIGHT` or `FULL JOIN`. The other queries of a seed are the same as before.
+- **The Lean model has 374 audited theorems** (`Join.joinSpec_cross_assoc`, `Join.rightJoin_cross_assoc_unsound`, `Join.fullJoin_cross_assoc_unsound`): joining from left to right after a comma is the same for an inner and a left join, errors included, and not for a right or a full one.
 - **A fuzzer fails one file, transfer or charge of a query on both sides of a boundary (`scripts/fault_boundary_fuzz.py`)**:
   - 90 combinations of an operator (sort, top-N, `GROUP BY`, `DISTINCT`, join, set operation, plain parallel scan), a number at which its strategy changes (row hooks, fan-in, 128 KiB, the exact peak of the query, 2 MiB, the budget of one more worker) and a kind of event (making, writing or reading a temporary file, a charge). Each runs one below, at and one above the number, and the undisturbed run has to show that the strategy changed.
   - After an event that fails, the rows, the error and what the operator did next are held against a contract, and the query runs once more. After every run, with the process still there, no charge, file, worker, waiter or descriptor of the query may be left.

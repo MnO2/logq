@@ -107,6 +107,22 @@ pub(super) fn check_not_correlated(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> P
     Ok(())
 }
 
+/// Reject `a.x` in an `ON` that cannot read `a` (see [`PlanCtx::unseen_tables`]). It would be `MISSING`
+/// for every pair of rows.
+fn check_seen_by_join(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
+    if let (Some(unseen), [PathSegment::AttrName(table), _, ..]) =
+        (ctx.unseen_tables, path_expr.path_segments.as_slice())
+    {
+        if unseen.contains(table) {
+            return Err(ParseError::UnsupportedJoinType(format!(
+                "`{}` cannot be read in the ON of a RIGHT or FULL JOIN after a comma, which joins `{table}` last; write CROSS JOIN instead of the comma to join it first",
+                display(path_expr)
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn fixed_format_of_source(data_source: &common::DataSource) -> Option<&str> {
     let format = match data_source {
         common::DataSource::File(_, format, _)
@@ -191,13 +207,15 @@ pub(super) fn validate_fixed_schema_column(ctx: &PlanCtx<'_>, path_expr: &PathEx
     Ok(())
 }
 
-/// Validate an input column reference for both non-correlation and fixed-schema existence. Bound
-/// columns are the planner's own choice: their names say nothing about tables or schemas.
+/// Validate an input column reference: that it is not correlated, that the join it is in can read its
+/// table, and that a fixed schema has it. Bound columns are the planner's own choice: their names say
+/// nothing about tables or schemas.
 pub(super) fn validate_input_column(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()> {
     if ctx.names == NameScope::Bound {
         return Ok(());
     }
     check_not_correlated(ctx, path_expr)?;
+    check_seen_by_join(ctx, path_expr)?;
     validate_fixed_schema_column(ctx, path_expr)
 }
 

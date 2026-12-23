@@ -66,6 +66,9 @@ searched and simple `CASE` (`CASE expr WHEN ...`), full-`Query` scalar subquerie
 `--` / `/* ... */` comments, and optional trailing `;` are supported; the application rejects
 unconsumed query text.
 
+In `FROM`, a `JOIN` binds tighter than a comma: `a, b JOIN c ON p` is `FromClause::Comma` of `a` and
+the join. `CROSS JOIN` binds like the other joins, from left to right.
+
 The AST types in `syntax/ast.rs` are the source of truth for supported syntax;
 `tests/conformance/` records selected PartiQL examples and explicit exclusions.
 

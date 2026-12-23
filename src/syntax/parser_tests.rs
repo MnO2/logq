@@ -1645,6 +1645,42 @@ fn test_cross_join_three_way() {
     }
 }
 
+/// A `JOIN` binds tighter than a comma, and as tightly as `CROSS JOIN`.
+#[test]
+fn test_comma_separates_joins() {
+    /// The tables of a `FROM`, with brackets around what a `JOIN` or a comma holds together.
+    fn shape(from: &FromClause) -> String {
+        let name = |table: &ast::TableReference| table.as_clause.clone().unwrap();
+        match from {
+            FromClause::Tables(tables) => tables.iter().map(name).collect::<Vec<_>>().join(" "),
+            FromClause::Comma(operands) => operands.iter().map(shape).collect::<Vec<_>>().join(", "),
+            FromClause::Join {
+                left, right, join_type, ..
+            } => format!("({} {join_type:?} {})", shape(left), name(right)),
+        }
+    }
+    for (from, expected) in [
+        ("it a, it b join it c on true", "a, (b Inner c)"),
+        ("it a , it b right join it c using (x)", "a, (b Right c)"),
+        ("it a cross join it b right join it c on true", "(a b Right c)"),
+        ("it a, it b cross join it c full join it d on true", "a, (b c Full d)"),
+        ("it a, it b, it c left join it d on true", "a b, (c Left d)"),
+        (
+            "it a join it b on true cross join it c, it d",
+            "((a Inner b) Cross c), d",
+        ),
+        (
+            "it a join it b on true, it c, it d join it e on true",
+            "(a Inner b), c, (d Inner e)",
+        ),
+        ("it a, it b cross join it c, it d", "a b c d"),
+    ] {
+        let sql = format!("select * from {from} where true");
+        let stmt = assert_full_parse(select_query(&sql), &sql);
+        assert_eq!(shape(&stmt.from_clause), expected, "{from}");
+    }
+}
+
 #[test]
 fn test_left_join_parsing() {
     let stmt = assert_full_parse(
