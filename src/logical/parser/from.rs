@@ -1,11 +1,14 @@
 //! `FROM` clause resolution, table/CTE binding, equi-join extraction, and stdin read checks.
 
+use super::binder::fixed_format_of_source;
 use super::error::{ParseError, ParseResult};
 use super::expr::parse_logic_ctx;
 use super::setop::DerivedSchema;
+use super::status_code::StatusColumns;
 use super::{CteBinding, PlanCtx};
 use crate::common::position::Position;
 use crate::common::types as common;
+use crate::execution::log_schema::LogSchema;
 use crate::logical::types;
 use crate::syntax::ast::{self, FromClause, JoinType, PathExpr, PathSegment, TableReference};
 use hashbrown::{HashMap, HashSet};
@@ -494,11 +497,20 @@ fn rebuild_and_tree(conjuncts: Vec<ast::Expression>) -> Option<ast::Expression> 
     }
 }
 
+/// The rows of a `FROM`, or of one table in it.
+pub(super) struct Source {
+    pub(super) node: types::Node,
+    pub(super) schema: DerivedSchema,
+    pub(super) status_codes: StatusColumns,
+}
+
 fn build_table_ref_node(
     ctx: &PlanCtx<'_>,
     table_ref: TableReference,
     scope_mode: TableScopeMode,
-) -> ParseResult<(types::Node, DerivedSchema)> {
+) -> ParseResult<Source> {
+    let table = get_alias_for_ref(&table_ref);
+    let of_table = |names| StatusColumns::of_table(table.as_deref(), names);
     match table_ref.source {
         ast::TableSource::Subquery(sub_query) => {
             if table_ref.at_clause.is_some() {
@@ -514,18 +526,21 @@ fn build_table_ref_node(
                     sub_outer_aliases.remove(own_alias);
                 }
             }
-            let (sub_node, derived_schema) =
-                super::parse_query_top_finalized(*sub_query, ctx.env(), ctx.ctes, &sub_outer_aliases)?;
+            let plan = super::parse_query_top_with_ctes(*sub_query, ctx.env(), ctx.ctes, &sub_outer_aliases)?;
             let node = if scope_mode != TableScopeMode::None {
                 if let Some(alias) = table_ref.as_clause {
-                    types::Node::Alias(alias, true, scope_mode == TableScopeMode::Full, Box::new(sub_node))
+                    types::Node::Alias(alias, true, scope_mode == TableScopeMode::Full, Box::new(plan.node))
                 } else {
-                    sub_node
+                    plan.node
                 }
             } else {
-                sub_node
+                plan.node
             };
-            Ok((node, derived_schema))
+            Ok(Source {
+                node,
+                schema: plan.derived_schema,
+                status_codes: of_table(plan.status_codes),
+            })
         }
         ast::TableSource::Path(ref path_expr) => {
             if let Some((_, head)) = lateral_path_head(&table_ref) {
@@ -562,12 +577,23 @@ fn build_table_ref_node(
                     } else {
                         cte.node.clone()
                     };
-                    return Ok((node, derived_schema));
+                    return Ok(Source {
+                        node,
+                        schema: derived_schema,
+                        status_codes: of_table(cte.status_codes.clone()),
+                    });
                 }
             }
             let ds = lookup_data_source(&ctx.parsing.data_sources, path_expr)?;
             let bindings = to_bindings_for_ref(&ctx.parsing.data_sources, &table_ref, path_expr, scope_mode);
-            Ok((types::Node::DataSource(ds, bindings), DerivedSchema::Dynamic))
+            let whole_rows = (path_expr.path_segments.len() == 1).then_some(&ds);
+            let schema = whole_rows.and_then(fixed_format_of_source).map(LogSchema::from_format);
+            let status_codes = schema.iter().flat_map(LogSchema::status_codes).map(str::to_string);
+            Ok(Source {
+                status_codes: of_table(status_codes.collect()),
+                node: types::Node::DataSource(ds, bindings),
+                schema: DerivedSchema::Dynamic,
+            })
         }
     }
 }
@@ -576,13 +602,20 @@ pub(super) fn build_from_node(
     ctx: &PlanCtx<'_>,
     from_clause: FromClause,
     scope_mode: TableScopeMode,
-) -> ParseResult<(types::Node, DerivedSchema)> {
+) -> ParseResult<Source> {
     match from_clause {
         FromClause::Tables(mut table_references) if table_references.len() == 1 => {
             let ref0 = table_references.pop().unwrap();
             build_table_ref_node(ctx, ref0, scope_mode)
         }
-        from_clause => Ok((join_tables(ctx, None, from_clause)?.node, DerivedSchema::Dynamic)),
+        from_clause => {
+            let joined = join_tables(ctx, None, from_clause)?;
+            Ok(Source {
+                node: joined.node,
+                schema: DerivedSchema::Dynamic,
+                status_codes: joined.status_codes,
+            })
+        }
     }
 }
 
@@ -597,6 +630,7 @@ fn names_of_ref(table_ref: &TableReference) -> impl Iterator<Item = String> + us
 struct Joined {
     node: types::Node,
     aliases: HashSet<String>,
+    status_codes: StatusColumns,
 }
 
 /// Join the tables of `from_clause`, after those `before` the comma in front of it.
@@ -617,9 +651,12 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                     let first = table_references
                         .next()
                         .ok_or(ParseError::FromClausePathInvalidTableReference)?;
+                    let aliases = names_of_ref(&first).collect();
+                    let source = build_table_ref_node(ctx, first, TableScopeMode::Full)?;
                     Joined {
-                        aliases: names_of_ref(&first).collect(),
-                        node: build_table_ref_node(ctx, first, TableScopeMode::Full)?.0,
+                        node: source.node,
+                        aliases,
+                        status_codes: source.status_codes,
                     }
                 }
             };
@@ -640,8 +677,9 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                         source: Box::new(joined.node),
                     };
                 } else {
-                    let (right, _) = build_table_ref_node(ctx, table_ref, TableScopeMode::Full)?;
-                    joined.node = types::Node::CrossJoin(Box::new(joined.node), Box::new(right));
+                    let right = build_table_ref_node(ctx, table_ref, TableScopeMode::Full)?;
+                    joined.node = types::Node::CrossJoin(Box::new(joined.node), Box::new(right.node));
+                    joined.status_codes.extend(&right.status_codes);
                 }
             }
             Ok(joined)
@@ -653,7 +691,11 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
             joined.ok_or(ParseError::FromClausePathInvalidTableReference)
         }
         (
-            Some(Joined { node, mut aliases }),
+            Some(Joined {
+                node,
+                mut aliases,
+                mut status_codes,
+            }),
             own @ FromClause::Join {
                 join_type: JoinType::Right | JoinType::Full,
                 ..
@@ -665,9 +707,11 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
             };
             let own = join_tables(&own_ctx, None, own)?;
             aliases.extend(own.aliases);
+            status_codes.extend(&own.status_codes);
             Ok(Joined {
                 node: types::Node::CrossJoin(Box::new(node), Box::new(own.node)),
                 aliases,
+                status_codes,
             })
         }
         (
@@ -691,6 +735,7 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
             let Joined {
                 node: left_node,
                 aliases: left_aliases,
+                mut status_codes,
             } = join_tables(ctx, before, *left)?;
             let mut aliases = left_aliases.clone();
             aliases.extend(names_of_ref(&right));
@@ -713,7 +758,11 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                     JoinType::Cross => None,
                     JoinType::Inner | JoinType::Left => {
                         let on_expr = condition.as_ref().expect("JOIN requires ON condition");
-                        Some(parse_logic_ctx(ctx, on_expr)?)
+                        let on_ctx = PlanCtx {
+                            status_codes: &status_codes,
+                            ..*ctx
+                        };
+                        Some(parse_logic_ctx(&on_ctx, on_expr)?)
                     }
                     JoinType::Right | JoinType::Full => unreachable!(),
                 };
@@ -725,10 +774,20 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                     condition: cond_formula,
                     source: Box::new(left_node),
                 };
-                return Ok(Joined { node, aliases });
+                return Ok(Joined {
+                    node,
+                    aliases,
+                    status_codes,
+                });
             }
             let right_alias = get_alias_for_ref(&right);
-            let (right_node, _) = build_table_ref_node(ctx, right, TableScopeMode::Full)?;
+            let right = build_table_ref_node(ctx, right, TableScopeMode::Full)?;
+            let right_node = right.node;
+            status_codes.extend(&right.status_codes);
+            let on_ctx = PlanCtx {
+                status_codes: &status_codes,
+                ..*ctx
+            };
             let join_node = match join_type {
                 JoinType::Cross => types::Node::CrossJoin(Box::new(left_node), Box::new(right_node)),
                 JoinType::Left | JoinType::Inner | JoinType::Right | JoinType::Full => {
@@ -812,7 +871,7 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                     };
 
                     if equi_keys.is_empty() {
-                        let formula = parse_logic_ctx(ctx, on_expr)?;
+                        let formula = parse_logic_ctx(&on_ctx, on_expr)?;
                         match logical_join_type {
                             types::LogicalJoinType::Left => {
                                 types::Node::LeftJoin(Box::new(left_node), Box::new(right_node), formula)
@@ -829,7 +888,7 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                             }
                         }
                     } else {
-                        let residual_formula = residual.map(|r| parse_logic_ctx(ctx, &r)).transpose()?;
+                        let residual_formula = residual.map(|r| parse_logic_ctx(&on_ctx, &r)).transpose()?;
 
                         // RIGHT JOIN: swap left/right so the preserved original-right table is the
                         // probe side (`left`) and the nullable original-left table is the build
@@ -845,7 +904,11 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
                                 residual: residual_formula,
                                 join_type: types::LogicalJoinType::Right,
                             };
-                            return Ok(Joined { node, aliases });
+                            return Ok(Joined {
+                                node,
+                                aliases,
+                                status_codes,
+                            });
                         }
 
                         types::Node::HashJoin {
@@ -861,6 +924,7 @@ fn join_tables(ctx: &PlanCtx<'_>, before: Option<Joined>, from_clause: FromClaus
             Ok(Joined {
                 node: join_node,
                 aliases,
+                status_codes,
             })
         }
     }

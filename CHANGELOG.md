@@ -4,6 +4,12 @@
 
 ### Bug Fixes
 
+- **`elb_status_code = 200` returned no rows, without an error**:
+  - The status codes of ELB and ALB logs are text, because `-` stands where there was no response. Text is never equal to a number, so `= 200` and `IN (200, 302)` found nothing, `<> 200` found every row, and `>= 500` and `BETWEEN` ended with `Type Mismatch`. `backend_status_code` and `target_status_code` had the same problem.
+  - Beside a number that the query writes, such a column now compares as a number, and `-` is `NULL`. This holds for `=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] IN`, `[NOT] BETWEEN` and `CASE ... WHEN`, in every clause, and also behind a CTE, a subquery in `FROM`, a set operation or a join.
+  - `<> 200` therefore returns fewer rows than before: not those with status 200, nor those with `-`.
+  - Queries that compare with text (`= '200'`) or that cast the column have the same plans and results as before, and the columns still print as text. A column of numbers, or the result of a subquery, still needs `cast(nullif(elb_status_code, '-') as int)`.
+  - A condition with `NULLIF(column, constant)`, which is how such a comparison is planned, is now pushed below joins and below `GROUP BY` like one with the column.
 - **`a, b RIGHT JOIN c` and `a, b FULL JOIN c` returned too few rows**:
   - A `JOIN` binds tighter than a comma, so `FROM a, b RIGHT JOIN c ON b.id = c.id` is `a` with every row of `b RIGHT JOIN c`. logq joined `a` and `b` first. A row of `c` without a match was then returned once, with `NULL` for `a`, and not once for each row of `a`, and counts and sums over it were wrong. The same goes for a comma anywhere before a `RIGHT` or `FULL JOIN`. `CROSS JOIN` is a join like the others and still goes from left to right, as in SQL.
   - `USING` after a comma reads the tables of its own join: `FROM a, b JOIN c USING (id)` was rejected as ambiguous.

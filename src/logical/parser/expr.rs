@@ -4,7 +4,8 @@
 use super::CteBinding;
 use super::binder::validate_input_column;
 use super::error::{ParseError, ParseResult};
-use super::{PlanCtx, parse_query_top_with_arity, parse_query_top_with_ctes};
+use super::status_code;
+use super::{PlanCtx, parse_query_top_with_ctes};
 use crate::common::position::Position;
 use crate::common::types as common;
 #[cfg(test)]
@@ -32,8 +33,12 @@ fn empty_plan_ctx<'a>(
         enclosing_aliases: aliases,
         local_alias_counts: alias_counts,
         unseen_tables: None,
+        status_codes: &NO_STATUS_CODES,
     }
 }
+
+#[cfg(test)]
+static NO_STATUS_CODES: std::sync::LazyLock<status_code::StatusColumns> = std::sync::LazyLock::new(Default::default);
 
 #[cfg(test)]
 pub(super) fn parse_logic(ctx: &common::ParsingContext, expr: &ast::Expression) -> ParseResult<Box<types::Formula>> {
@@ -142,6 +147,9 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
             *position,
         ),
         ast::Expression::In(inner_expr, list) => {
+            if let Some(formula) = status_code::lower_in(ctx, inner_expr, list, false)? {
+                return Ok(Some(Box::new(formula)));
+            }
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
@@ -150,6 +158,9 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
             types::Formula::In(expr, list_exprs)
         }
         ast::Expression::NotIn(inner_expr, list) => {
+            if let Some(formula) = status_code::lower_in(ctx, inner_expr, list, true)? {
+                return Ok(Some(Box::new(formula)));
+            }
             let expr = parse_value_expression_ctx(ctx, inner_expr)?;
             let list_exprs: Vec<types::Expression> = list
                 .iter()
@@ -168,18 +179,18 @@ fn try_parse_predicate_formula(ctx: &PlanCtx<'_>, expr: &ast::Expression) -> Par
             types::Formula::NotInSubquery(expr, Box::new(sub_node), *position)
         }
         ast::Expression::Exists(subquery) => {
-            let sub_node = parse_query_top_with_ctes(*subquery.clone(), ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
-            types::Formula::Exists(Box::new(sub_node))
+            let plan = parse_query_top_with_ctes(*subquery.clone(), ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
+            types::Formula::Exists(Box::new(plan.node))
         }
         ast::Expression::Between(inner, lo, hi, position) => types::Formula::Between {
-            expr: parse_value_expression_ctx(ctx, inner)?,
+            expr: status_code::lower_between_value(ctx, inner, [lo, hi], *position)?,
             lower: parse_value_expression_ctx(ctx, lo)?,
             upper: parse_value_expression_ctx(ctx, hi)?,
             negated: false,
             position: *position,
         },
         ast::Expression::NotBetween(inner, lo, hi, position) => types::Formula::Between {
-            expr: parse_value_expression_ctx(ctx, inner)?,
+            expr: status_code::lower_between_value(ctx, inner, [lo, hi], *position)?,
             lower: parse_value_expression_ctx(ctx, lo)?,
             upper: parse_value_expression_ctx(ctx, hi)?,
             negated: true,
@@ -267,6 +278,15 @@ fn parse_case_when_expression(
     case_when_expr: &ast::CaseWhenExpression,
 ) -> ParseResult<Box<types::Expression>> {
     if let Some(operand_ast) = &case_when_expr.operand {
+        if let Some(conditions) = status_code::lower_case_conditions(ctx, operand_ast, &case_when_expr.branches)? {
+            let mut branches = Vec::with_capacity(conditions.len());
+            for (condition, (_, then_ast)) in conditions.into_iter().zip(&case_when_expr.branches) {
+                branches.push((Box::new(condition), parse_value_expression_ctx(ctx, then_ast)?));
+            }
+            let else_expr = case_when_expr.else_expr.as_deref();
+            let else_expr = else_expr.map(|e| parse_value_expression_ctx(ctx, e)).transpose()?;
+            return Ok(Box::new(types::Expression::Branch(branches, else_expr)));
+        }
         let operand = parse_value_expression_ctx(ctx, operand_ast)?;
         let mut branches = Vec::with_capacity(case_when_expr.branches.len());
         for (when_ast, then_ast) in &case_when_expr.branches {
@@ -464,8 +484,8 @@ pub(super) fn parse_value_expression_ctx(
 }
 
 fn parse_single_column_subquery(ctx: &PlanCtx<'_>, query: ast::Query, scalar: bool) -> ParseResult<types::Node> {
-    let (node, arity) = parse_query_top_with_arity(query, ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
-    if let Some(columns) = arity.filter(|&columns| columns != 1) {
+    let plan = parse_query_top_with_ctes(query, ctx.env(), ctx.ctes, ctx.enclosing_aliases)?;
+    if let Some(columns) = plan.arity.filter(|&columns| columns != 1) {
         return Err(if scalar {
             ParseError::ScalarSubqueryColumns(columns)
         } else {
@@ -474,7 +494,7 @@ fn parse_single_column_subquery(ctx: &PlanCtx<'_>, query: ast::Query, scalar: bo
             ))
         });
     }
-    Ok(node)
+    Ok(plan.node)
 }
 
 fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
@@ -492,6 +512,11 @@ fn parse_relation(op: &ast::BinaryOperator) -> ParseResult<types::Relation> {
 fn parse_condition_ctx(ctx: &PlanCtx<'_>, condition: &ast::Expression) -> ParseResult<Box<types::Formula>> {
     match condition {
         ast::Expression::BinaryOperator(op, left_expr, right_expr, position) => {
+            if let Ok(op) = parse_relation(op) {
+                if let Some(formula) = status_code::lower_comparison(ctx, &op, left_expr, right_expr, *position)? {
+                    return Ok(Box::new(formula));
+                }
+            }
             let left = parse_value_expression_ctx(ctx, left_expr)?;
             let right = parse_value_expression_ctx(ctx, right_expr)?;
             let rel_op = parse_relation(op)?;

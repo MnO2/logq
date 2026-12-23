@@ -108,6 +108,14 @@ fn error_free_classifier_accepts_pure_and_rejects_fallible_predicates() {
         scoped_var("a", "status"),
         vec![*int_const(500), *int_const(503)],
     )));
+    // `NULLIF` compares like `=`, but what it compares can fail.
+    let null_if = |value: Box<Expression>| Box::new(Expression::NullIf(value, str_const("-")));
+    assert!(is_error_free_formula(&Formula::In(
+        null_if(scoped_var("a", "code")),
+        vec![*int_const(500), *str_const("500")],
+    )));
+    let cast = Expression::Cast(scoped_var("a", "s"), CastType::Int, Position::UNKNOWN);
+    assert!(!is_error_free_formula(&Formula::IsNull(null_if(Box::new(cast)))));
     // Ordering comparisons, LIKE, and CAST can fail with TypeMismatch.
     assert!(!is_error_free_formula(&Formula::Predicate(
         Relation::MoreThan,
@@ -316,6 +324,70 @@ fn push_having_below_groupby_eliminates_filter_and_merges_existing_where() {
         },
         other => panic!("expected outer HAVING Filter to be eliminated, got {other:?}"),
     }
+}
+
+/// A status code beside a number is read through `NULLIF`, and filters its table as the text does.
+#[test]
+fn a_nullif_of_a_column_is_pushed_down_like_the_column() {
+    let code = |alias: &str| Expression::NullIf(scoped_var(alias, "code"), str_const("-"));
+    let is_404 = |value: Expression| Formula::In(Box::new(value), vec![*int_const(404), *str_const("404")]);
+    let less = || {
+        Formula::Predicate(
+            Relation::LessThan,
+            scoped_var("a", "k"),
+            scoped_var("b", "k"),
+            Position::UNKNOWN,
+        )
+    };
+    let filter = |formula: Formula, node: Node| Node::Filter(Box::new(formula), Box::new(node));
+    let cross = |left: Node, right: Node| Node::CrossJoin(Box::new(left), Box::new(right));
+    let table = |alias: &str| *aliased_source(alias);
+    let tables = || cross(table("a"), table("b"));
+
+    assert_eq!(
+        push_filters_below_joins(filter(is_404(code("b")), tables())),
+        cross(table("a"), filter(is_404(code("b")), table("b")))
+    );
+    // Beside a condition that can fail, a row whose code is NULL still has to reach it.
+    let both = || rebuild_conjunction(vec![is_404(code("a")), less()]);
+    let or_null = Formula::InfixOperator(
+        LogicInfixOp::Or,
+        Box::new(is_404(code("a"))),
+        Box::new(Formula::IsNull(Box::new(code("a")))),
+    );
+    assert_eq!(
+        push_filters_below_joins(filter(both(), tables())),
+        filter(both(), cross(filter(or_null, table("a")), table("b")))
+    );
+    // It reads both of its arguments.
+    let across = is_404(Expression::NullIf(scoped_var("a", "code"), scoped_var("b", "code")));
+    assert_eq!(
+        push_filters_below_joins(filter(across.clone(), tables())),
+        filter(across, tables())
+    );
+
+    // `HAVING` over a key reads the column that the key is.
+    let key = PathExpr::new(vec![PathSegment::AttrName("k".into())]);
+    let groups = |source: Node| {
+        let count = NamedAggregate::new(Aggregate::Count(Named::Star), Some("c".into()));
+        let columns = vec![Named::Expression(*var("code"), Some("k".into()))];
+        Node::GroupBy(
+            vec![key.clone()],
+            vec![count],
+            Box::new(Node::Map(columns, Box::new(source))),
+        )
+    };
+    let of = |name: &str| is_404(Expression::NullIf(var(name), str_const("-")));
+    assert_eq!(
+        push_having_below_groupby(filter(of("k"), groups(table("it")))),
+        groups(filter(of("code"), table("it")))
+    );
+    // `c` is the count, so this condition is not about a key.
+    let across = is_404(Expression::NullIf(var("k"), var("c")));
+    assert_eq!(
+        push_having_below_groupby(filter(across.clone(), groups(table("it")))),
+        filter(across, groups(table("it")))
+    );
 }
 
 /// A comma join without an equality is an inner join without keys: a condition on one table filters

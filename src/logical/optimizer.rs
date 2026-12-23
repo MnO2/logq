@@ -102,13 +102,18 @@ pub(crate) fn reorder_and_conjuncts(formula: Formula) -> Formula {
 
 /// Whether `expr` is guaranteed never to raise a runtime evaluation error.
 fn is_error_free_expr(expr: &Expression) -> bool {
-    matches!(expr, Expression::Constant(_) | Expression::Variable(_))
+    match expr {
+        Expression::Constant(_) | Expression::Variable(_) => true,
+        // It compares like `=`. A status code beside a number is read through it.
+        Expression::NullIf(value, null) => is_error_free_expr(value) && is_error_free_expr(null),
+        _ => false,
+    }
 }
 
 /// Whether `formula` is guaranteed never to raise a runtime evaluation error on any row.
 ///
 /// Mirrors `Form.ErrorFree` in `lean/Logq/Formula.lean`: equality (`=`, `!=`), `IN`/`NOT IN`,
-/// `IS [NOT] NULL/MISSING`, and boolean connectives over variables and constants never throw
+/// `IS [NOT] NULL/MISSING`, and boolean connectives over variables, constants and `NULLIF` never throw
 /// `TypeMismatch` (unlike `<, <=, >, >=`, `LIKE`, `CAST`, or function calls).
 pub(crate) fn is_error_free_formula(formula: &Formula) -> bool {
     match formula {
@@ -163,8 +168,13 @@ fn collect_join_aliases(node: &Node, out: &mut HashSet<String>) -> bool {
 /// Collect every `PathExpr` referenced in an error-free formula.
 fn collect_formula_paths<'a>(formula: &'a Formula, out: &mut Vec<&'a PathExpr>) {
     fn collect_expr<'a>(expr: &'a Expression, out: &mut Vec<&'a PathExpr>) {
-        if let Expression::Variable(path) = expr {
-            out.push(path);
+        match expr {
+            Expression::Variable(path) => out.push(path),
+            Expression::NullIf(value, null) => {
+                collect_expr(value, out);
+                collect_expr(null, out);
+            }
+            _ => {}
         }
     }
     match formula {
@@ -263,7 +273,8 @@ fn is_two_valued_formula(formula: &Formula) -> bool {
 }
 
 /// Build a two-valued semi-filter for a single-column error-free 3-valued conjunct `c`
-/// (e.g. `a.status = 500` -> `a.status = 500 OR a.status IS NULL`) that returns `FALSE` iff
+/// (e.g. `a.status = 500` -> `a.status = 500 OR a.status IS NULL`, or the same with
+/// `NULLIF(a.code, '-')` for `a.status`) that returns `FALSE` iff
 /// `c` is strictly `FALSE` (so `c AND fallible_tail` short-circuits to `FALSE` without error),
 /// and `TRUE` whenever `c` is `TRUE` or `UNKNOWN` (preserving `UNKNOWN AND error` above the join;
 /// verified by `Join.join_push_{left,right}_semifilter_fallible` in `lean/Logq/Join.lean`).
@@ -274,24 +285,25 @@ fn semi_filter_for_pure_conjunct(conjunct: &Formula) -> Option<Formula> {
             Expression::Constant(v) if !matches!(v, crate::common::types::Value::Null | crate::common::types::Value::Missing)
         )
     };
-    let col_path: &PathExpr = match conjunct {
+    let is_column = |e: &Expression| match e {
+        Expression::Variable(_) => true,
+        Expression::NullIf(value, null) => matches!(**value, Expression::Variable(_)) && is_non_null_const(null),
+        _ => false,
+    };
+    let column: &Expression = match conjunct {
         Formula::Predicate(Relation::Equal | Relation::NotEqual, l, r, _) => match (l.as_ref(), r.as_ref()) {
-            (Expression::Variable(p), c) if is_non_null_const(c) => p,
-            (c, Expression::Variable(p)) if is_non_null_const(c) => p,
+            (column, c) | (c, column) if is_column(column) && is_non_null_const(c) => column,
             _ => return None,
         },
         Formula::In(e, list) | Formula::NotIn(e, list) if !list.is_empty() && list.iter().all(is_non_null_const) => {
-            match e.as_ref() {
-                Expression::Variable(p) => p,
-                _ => return None,
-            }
+            Some(e.as_ref()).filter(|e| is_column(e))?
         }
         _ => return None,
     };
     Some(Formula::InfixOperator(
         LogicInfixOp::Or,
         Box::new(conjunct.clone()),
-        Box::new(Formula::IsNull(Box::new(Expression::Variable(col_path.clone())))),
+        Box::new(Formula::IsNull(Box::new(column.clone()))),
     ))
 }
 
@@ -690,6 +702,10 @@ fn rewrite_having_expr(expr: Expression, key_map: &HashMap<String, PathExpr>) ->
             }
             Expression::Variable(path)
         }
+        Expression::NullIf(value, null) => Expression::NullIf(
+            Box::new(rewrite_having_expr(*value, key_map)),
+            Box::new(rewrite_having_expr(*null, key_map)),
+        ),
         other => other,
     }
 }

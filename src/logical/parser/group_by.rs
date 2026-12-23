@@ -107,9 +107,10 @@ pub(super) fn lower_grouping(
 }
 
 /// The plan of a grouped block up to its projected rows, over `source`, the rows that `WHERE`
-/// leaves: `GroupBy`, `HAVING`, and the projection to the `SELECT` list.
+/// leaves: `GroupBy`, `HAVING`, and the projection to the `SELECT` list. `bound_ctx` is for the rows
+/// of the grouping.
 pub(super) fn plan_grouping(
-    plan_ctx: &PlanCtx<'_>,
+    bound_ctx: &PlanCtx<'_>,
     source: types::Node,
     grouping: LoweredGrouping,
     block: &GroupedBlock,
@@ -122,12 +123,11 @@ pub(super) fn plan_grouping(
     }
     let input = types::Node::Map(grouping.input, Box::new(source));
     let mut root = types::Node::GroupBy(grouping.keys, grouping.aggregates, Box::new(input));
-    let bound_ctx = plan_ctx.over(NameScope::Bound);
     if let Some(having) = &block.having {
-        root = types::Node::Filter(parse_logic_ctx(&bound_ctx, &having.0)?, Box::new(root));
+        root = types::Node::Filter(parse_logic_ctx(bound_ctx, &having.0)?, Box::new(root));
     }
     if let Some(path) = &block.unknown_in_having {
-        validate_input_column(plan_ctx, path)?;
+        validate_input_column(&bound_ctx.over(NameScope::Query), path)?;
         return Err(ParseError::HavingNotGrouped(display(path)));
     }
     if block.is_grouping_itself() {
@@ -135,11 +135,11 @@ pub(super) fn plan_grouping(
     }
     let mut projected = Vec::with_capacity(block.items.len() + block.carried.len());
     for (column, item) in block.projection.columns().iter().zip(&block.items) {
-        let expr = *parse_value_expression_ctx(&bound_ctx, &item.0)?;
+        let expr = *parse_value_expression_ctx(bound_ctx, &item.0)?;
         projected.push(types::Named::Expression(expr, Some(column.slot.clone())));
     }
     for carried in &block.carried {
-        let expr = *parse_value_expression_ctx(&bound_ctx, &carried.expr.0)?;
+        let expr = *parse_value_expression_ctx(bound_ctx, &carried.expr.0)?;
         projected.push(types::Named::Expression(expr, Some(carried.column.clone())));
     }
     Ok(types::Node::Map(projected, Box::new(root)))

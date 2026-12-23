@@ -637,7 +637,11 @@ impl Formula {
     /// (mirroring `logical::optimizer::is_error_free_formula` and `Form.ErrorFree` in Lean).
     pub(crate) fn is_error_free(&self) -> bool {
         fn is_simple(expr: &Expression) -> bool {
-            matches!(expr, Expression::Constant(_) | Expression::Variable(_))
+            match expr {
+                Expression::Constant(_) | Expression::Variable(_) => true,
+                Expression::NullIf(value, null) => is_simple(value) && is_simple(null),
+                _ => false,
+            }
         }
         match self {
             Formula::Constant(_) | Formula::SlotGroupIs(_) => true,

@@ -170,7 +170,8 @@ select * from it where status <> 200 and status != 204
 select * from it where user_agent like '%Chrome%'
 select * from it where user_agent ilike '%chrome%'
 select * from it where backend_processing_time between 0.1 and 0.5
-select * from it where elb_status_code in ('500', '502', '503')
+select * from it where elb_status_code >= 500                      -- elb, alb: see below
+select * from it where elb_status_code in (500, 502, 503)          -- or in ('500', '502', '503')
 select * from it where user_id in (select id from vip_users)
 select * from it where exists (select 1 from alerts where severity = 'high')
 select * from it where c is null or d is missing
@@ -182,6 +183,8 @@ select case when elb_status_code = '200' then 'ok'
        case elb_status_code when '200' then 1 else 0 end as is_ok
 from it
 ```
+
+The status codes of `elb` and `alb` logs (`elb_status_code`, `backend_status_code`, `target_status_code`) are text, because `-` stands where there was no response. Beside a number that the query writes, they compare as numbers (`=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] IN`, `[NOT] BETWEEN` and `CASE ... WHEN`), and `-` is `NULL`: neither `= 200` nor `<> 200` returns it. This also holds behind a CTE, a subquery in `FROM`, a set operation or a join. They stay text everywhere else, so `= '200'` works too, and results print as before. To compare one with a column of numbers or with the result of a subquery, write `cast(nullif(elb_status_code, '-') as int)`.
 
 Operator precedence (loosest to tightest, all left-associative except prefix unary `-`/`+`): `OR`; `AND`; `NOT`; `=`, `!=`, `<>`; `<`, `<=`, `>`, `>=`; `IS`, `[NOT] LIKE`, `[NOT] ILIKE`, `[NOT] IN`, `[NOT] BETWEEN`; `+`, `-`, `||`; `*`, `/`, `%`; unary `-`, `+`.
 

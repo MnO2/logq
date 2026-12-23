@@ -11,6 +11,7 @@ use super::binder::{
 use super::error::{ParseError, ParseResult};
 use super::expr::{parse_ordering, parse_value_expression_ctx};
 use super::setop::PendingCollapseRewriter;
+use super::status_code::StatusColumns;
 use crate::common::types::SlotCollapseRule;
 use crate::execution::log_schema::LogSchema;
 use crate::logical::binding::projection::pass_through;
@@ -53,6 +54,8 @@ pub(super) struct PostSelectClauses<'a> {
     pub(super) pending_collapse_rules: &'a [SlotCollapseRule],
     /// The `FROM` clause of this block.
     pub(super) tables: &'a TableScope,
+    /// The status codes among the columns of the projected rows.
+    pub(super) status_codes: StatusColumns,
 }
 
 /// The number of columns a plan returns when its SELECT list fixes it (no `*`), as
@@ -113,6 +116,8 @@ struct SortBinder<'a> {
     pending_collapses: PendingCollapseRewriter,
     select_hidden: HiddenColumns,
     projected_hidden: HiddenColumns,
+    /// The status codes among the columns of the projected rows, hidden ones included.
+    status_codes: StatusColumns,
 }
 
 impl<'a> SortBinder<'a> {
@@ -132,12 +137,16 @@ impl<'a> SortBinder<'a> {
     }
 
     fn hide_input(&mut self, path: &PathExpr) -> PathExpr {
-        self.hide(Stage::Select, types::Expression::Variable(path.clone()))
+        let hidden = self.hide(Stage::Select, types::Expression::Variable(path.clone()));
+        if self.plan_ctx.status_codes.has(path) {
+            self.status_codes.insert(&hidden);
+        }
+        hidden
     }
 
     /// The sort column of an expression over projected rows.
     fn hide_bound(&mut self, expr: &ast::Expression) -> ParseResult<PathExpr> {
-        let expr = *parse_value_expression_ctx(&self.plan_ctx.over(NameScope::Bound), expr)?;
+        let expr = *parse_value_expression_ctx(&self.plan_ctx.over_bound(&self.status_codes), expr)?;
         let expr = self.pending_collapses.rewrite_expr(expr);
         Ok(self.hide(Stage::Projected, expr))
     }
@@ -431,6 +440,7 @@ pub(super) fn apply_order_offset_limit(
             pending_collapses: PendingCollapseRewriter::from_rules(clauses.pending_collapse_rules),
             select_hidden: HiddenColumns::default(),
             projected_hidden: HiddenColumns::default(),
+            status_codes: clauses.status_codes,
         };
         let mut columns = Vec::new();
         let mut orderings = Vec::new();

@@ -10,6 +10,7 @@ mod group_by;
 mod post_select;
 mod select_names;
 mod setop;
+mod status_code;
 
 pub use error::{ParseError, ParseResult};
 pub(super) use expr::{is_aggregate_name, is_special_form_func};
@@ -28,6 +29,7 @@ use self::setop::{
     AlignedPlan, DerivedSchema, OutputLayout, SetOpContext, SlotAllocator, combine_setop, keep_positions,
 };
 
+use self::status_code::StatusColumns;
 use super::binding::{self, GroupedSelect, PrivateNames, Projection, SelectList};
 use super::expr_match::TableScope;
 use super::pushdowns::Pushdowns;
@@ -46,6 +48,8 @@ use std::sync::Arc;
 pub(in crate::logical::parser) struct CteBinding {
     pub(in crate::logical::parser) node: types::Node,
     pub(in crate::logical::parser) derived_schema: DerivedSchema,
+    /// The columns that can hold status codes as text.
+    pub(in crate::logical::parser) status_codes: HashSet<String>,
     pub(in crate::logical::parser) depth: usize,
 }
 
@@ -79,6 +83,8 @@ struct PlanCtx<'a> {
     /// The tables of this block that the tables being joined cannot read, though the names are taken:
     /// those before a comma, for a `RIGHT` or `FULL JOIN` after it (see `from::join_tables`).
     unseen_tables: Option<&'a HashSet<String>>,
+    /// The status codes among the columns that an expression can read.
+    status_codes: &'a StatusColumns,
 }
 
 impl<'a> PlanCtx<'a> {
@@ -211,24 +217,25 @@ pub(crate) fn parse_query_top(
         registry,
         pushdowns,
     };
-    parse_query_top_with_ctes(q, env, &HashMap::new(), &HashSet::new())
+    parse_query_top_with_ctes(q, env, &HashMap::new(), &HashSet::new()).map(|plan| plan.node)
 }
 
-pub(in crate::logical::parser) fn parse_query_top_finalized(
+/// The plan of a whole query: a CTE, a derived table, a subquery, or the query that is run.
+pub(in crate::logical::parser) struct QueryPlan {
+    pub(in crate::logical::parser) node: types::Node,
+    pub(in crate::logical::parser) derived_schema: DerivedSchema,
+    /// The columns that can hold status codes as text.
+    pub(in crate::logical::parser) status_codes: HashSet<String>,
+    /// The number of columns, if the query fixes it.
+    pub(in crate::logical::parser) arity: Option<usize>,
+}
+
+pub(in crate::logical::parser) fn parse_query_top_with_ctes(
     q: ast::Query,
     env: PlanEnv<'_>,
     outer_ctes: &HashMap<String, CteBinding>,
     outer_aliases: &HashSet<String>,
-) -> ParseResult<(types::Node, DerivedSchema)> {
-    parse_query_top_finalized_with_arity(q, env, outer_ctes, outer_aliases).map(|(node, schema, _)| (node, schema))
-}
-
-pub(in crate::logical::parser) fn parse_query_top_finalized_with_arity(
-    q: ast::Query,
-    env: PlanEnv<'_>,
-    outer_ctes: &HashMap<String, CteBinding>,
-    outer_aliases: &HashSet<String>,
-) -> ParseResult<(types::Node, DerivedSchema, Option<usize>)> {
+) -> ParseResult<QueryPlan> {
     let pushdowns = env.pushdowns;
     let mut slot_allocator = SlotAllocator::for_query(&q);
     let plan = parse_query_top_aligned(
@@ -246,28 +253,16 @@ pub(in crate::logical::parser) fn parse_query_top_finalized_with_arity(
         .layout
         .single_column_violation()
         .or_else(|| plan.layout.positional_arity());
+    let status_codes = plan.status_codes.clone();
     let (node, derived_schema) = setop::finalize_slots(plan);
-    let optimized = super::optimizer::optimize_plan(node, pushdowns);
-    let arity = positional_arity.or_else(|| post_select::output_arity(&optimized));
-    Ok((optimized, derived_schema, arity))
-}
-
-pub(in crate::logical::parser) fn parse_query_top_with_arity(
-    q: ast::Query,
-    env: PlanEnv<'_>,
-    outer_ctes: &HashMap<String, CteBinding>,
-    outer_aliases: &HashSet<String>,
-) -> ParseResult<(types::Node, Option<usize>)> {
-    parse_query_top_finalized_with_arity(q, env, outer_ctes, outer_aliases).map(|(node, _, arity)| (node, arity))
-}
-
-pub(in crate::logical::parser) fn parse_query_top_with_ctes(
-    q: ast::Query,
-    env: PlanEnv<'_>,
-    outer_ctes: &HashMap<String, CteBinding>,
-    outer_aliases: &HashSet<String>,
-) -> ParseResult<types::Node> {
-    parse_query_top_finalized(q, env, outer_ctes, outer_aliases).map(|(node, _)| node)
+    let node = super::optimizer::optimize_plan(node, pushdowns);
+    let arity = positional_arity.or_else(|| post_select::output_arity(&node));
+    Ok(QueryPlan {
+        node,
+        derived_schema,
+        status_codes,
+        arity,
+    })
 }
 
 fn parse_query_top_aligned(
@@ -286,17 +281,17 @@ fn parse_query_top_aligned(
                 if !local_names.insert(cte.name.clone()) {
                     return Err(ParseError::DuplicateCte(cte.name));
                 }
-                let (cte_node, derived_schema) =
-                    parse_query_top_finalized(*cte.query, env.clone(), &scoped_ctes, outer_aliases)?;
-                let depth = cte_node.depth_capped(MAX_PLAN_DEPTH + 1);
-                if depth > MAX_PLAN_DEPTH || cte_node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
+                let plan = parse_query_top_with_ctes(*cte.query, env.clone(), &scoped_ctes, outer_aliases)?;
+                let depth = plan.node.depth_capped(MAX_PLAN_DEPTH + 1);
+                if depth > MAX_PLAN_DEPTH || plan.node.node_count_capped(MAX_PLAN_NODES + 1) > MAX_PLAN_NODES {
                     return Err(ParseError::PlanSizeLimitExceeded);
                 }
                 scoped_ctes.insert(
                     cte.name,
                     CteBinding {
-                        node: cte_node,
-                        derived_schema,
+                        node: plan.node,
+                        derived_schema: plan.derived_schema,
+                        status_codes: plan.status_codes,
                         depth,
                     },
                 );
@@ -367,6 +362,7 @@ fn parse_query_top_aligned(
                 }
             }
             let list = inner_plan.layout.select_list();
+            let status_codes = StatusColumns::of_rows(inner_plan.status_codes.iter().cloned());
             let scope = QueryScope::for_ordered(&list, outer_aliases);
             let parsing_context = common::ParsingContext {
                 data_sources: env.data_sources,
@@ -384,6 +380,7 @@ fn parse_query_top_aligned(
                 enclosing_aliases: &scope.enclosing_aliases,
                 local_alias_counts: &scope.local_alias_counts,
                 unseen_tables: None,
+                status_codes: &status_codes,
             };
             let mut names = PrivateNames::default();
             for column in list.projection().map_or(&[][..], Projection::columns) {
@@ -400,12 +397,14 @@ fn parse_query_top_aligned(
                     distinct: false,
                     pending_collapse_rules: &pending_collapse_rules,
                     tables: &scope.tables,
+                    status_codes: status_codes.projected(&list).rows,
                 },
                 &mut names,
             )?;
             Ok(AlignedPlan {
                 node: super::optimizer::optimize_plan(root, pushdowns),
                 layout: inner_plan.layout,
+                status_codes: inner_plan.status_codes,
             })
         }
     }
@@ -661,7 +660,8 @@ fn parse_query_with_ctes_aligned(
         registry: env.registry,
         query_aliases: scope.query_aliases,
     };
-    let plan_ctx = PlanCtx {
+    let no_status_codes = StatusColumns::default();
+    let from_ctx = PlanCtx {
         parsing: &parsing_context,
         pushdowns,
         names: NameScope::Query,
@@ -672,6 +672,7 @@ fn parse_query_with_ctes_aligned(
         enclosing_aliases: &scope.enclosing_aliases,
         local_alias_counts: &scope.local_alias_counts,
         unseen_tables: None,
+        status_codes: &no_status_codes,
     };
 
     let comma_join_aliases = match &query.from_clause {
@@ -687,11 +688,18 @@ fn parse_query_with_ctes_aligned(
     let returns_whole_rows = grouped.is_none() && returns_whole_rows(&query, &scope.tables);
 
     // 2. Lower the clauses: FROM, WHERE, then the SELECT list with or without a grouping.
-    let (root, derived_source_schema) = build_from_node(&plan_ctx, query.from_clause, table_scope_mode)?;
-    let (root, list, slot_group, distinct, order_by) = if let Some((block, slot_group)) = grouped {
+    let source = build_from_node(&from_ctx, query.from_clause, table_scope_mode)?;
+    let (root, derived_source_schema) = (source.node, source.schema);
+    let plan_ctx = PlanCtx {
+        status_codes: &source.status_codes,
+        ..from_ctx
+    };
+    let (root, list, slot_group, distinct, order_by, projected) = if let Some((block, slot_group)) = grouped {
         let grouping = lower_grouping(&plan_ctx, &block, &scope.tables, &mut names)?;
         let root = apply_where_clause(&plan_ctx, root, comma_join_aliases, query.where_expr_opt)?;
-        let root = plan_grouping(&plan_ctx, root, grouping, &block)?;
+        let groups = plan_ctx.status_codes.grouped(&block);
+        let root = plan_grouping(&plan_ctx.over_bound(&groups), root, grouping, &block)?;
+        let projected = groups.projected_groups(&block);
         let carried = block.carried.into_iter().map(|carried| carried.column).collect();
         let order_by = block.order_by.map(|terms| OrderBy::Bound { terms, carried });
         (
@@ -700,6 +708,7 @@ fn parse_query_with_ctes_aligned(
             slot_group,
             block.distinct,
             order_by,
+            projected,
         )
     } else {
         let mut list = SelectList::of_scan(&query.select_clause, &scope.tables);
@@ -718,12 +727,14 @@ fn parse_query_with_ctes_aligned(
             SortScope::Input
         };
         let order_by = query.order_by_expr_opt.map(|order_by| OrderBy::Unbound(order_by, rows));
+        let projected = plan_ctx.status_codes.projected(&list);
         (
             types::Node::Map(items, Box::new(root)),
             list,
             slot_group,
             query.distinct,
             order_by,
+            projected,
         )
     };
 
@@ -742,6 +753,7 @@ fn parse_query_with_ctes_aligned(
             distinct,
             pending_collapse_rules: &[],
             tables: &scope.tables,
+            status_codes: projected.rows,
         },
         &mut names,
     )?;
@@ -760,6 +772,7 @@ fn parse_query_with_ctes_aligned(
     Ok(AlignedPlan {
         node: super::optimizer::optimize_plan(root, pushdowns),
         layout,
+        status_codes: projected.output,
     })
 }
 

@@ -347,6 +347,8 @@ impl OutputLayout {
 pub(super) struct AlignedPlan {
     pub(super) node: types::Node,
     pub(super) layout: OutputLayout,
+    /// The columns that can hold status codes as text, as a query around this one calls them.
+    pub(super) status_codes: HashSet<String>,
 }
 
 /// Context propagated from an enclosing set operation into its child query blocks.
@@ -813,6 +815,7 @@ pub(super) fn combine_setop(
     right: AlignedPlan,
 ) -> ParseResult<AlignedPlan> {
     let decision = plan_setop_alignment(&op, &left.layout, &right.layout)?;
+    let status_codes = combine_status_codes(&left, &right);
     let left_node = match decision.left_transform {
         LeftTransform::None => left.node,
         LeftTransform::TagSlotGroup(gid) => wrap_tag_slot_group(left.node, gid),
@@ -826,7 +829,23 @@ pub(super) fn combine_setop(
     Ok(AlignedPlan {
         node,
         layout: decision.output_layout,
+        status_codes,
     })
+}
+
+/// A column that is a status code in the rows of either side, under the name that the left one has
+/// for it.
+fn combine_status_codes(left: &AlignedPlan, right: &AlignedPlan) -> HashSet<String> {
+    let mut names = left.status_codes.clone();
+    match (left.layout.slots(), right.layout.slots()) {
+        (Some(ours), Some(theirs)) if ours.len() == theirs.len() => {
+            let columns = ours.iter().zip(theirs);
+            let codes = columns.filter(|(_, theirs)| right.status_codes.contains(&theirs.logical_name));
+            names.extend(codes.map(|(ours, _)| ours.logical_name.clone()));
+        }
+        _ => names.extend(right.status_codes.iter().cloned()),
+    }
+    names
 }
 
 #[cfg(test)]
@@ -993,10 +1012,12 @@ mod tests {
         let inferred_left = AlignedPlan {
             node: dummy_leaf(),
             layout: OutputLayout::inferred_slots(id_slots(&["x", "y"])),
+            status_codes: HashSet::new(),
         };
         let static_match = AlignedPlan {
             node: dummy_map(&["p", "q"]),
             layout: OutputLayout::static_slots(id_slots(&["p", "q"]), None),
+            status_codes: HashSet::new(),
         };
         let matched = combine_setop(ast::SetOperator::Union, true, inferred_left, static_match).unwrap();
         assert_eq!(matched.layout.certainty, SchemaCertainty::Inferred);
@@ -1005,10 +1026,12 @@ mod tests {
         let inferred_left = AlignedPlan {
             node: dummy_leaf(),
             layout: OutputLayout::inferred_slots(id_slots(&["x", "y"])),
+            status_codes: HashSet::new(),
         };
         let static_narrow = AlignedPlan {
             node: dummy_map(&["p"]),
             layout: OutputLayout::static_slots(id_slots(&["p"]), None),
+            status_codes: HashSet::new(),
         };
         let mixed = combine_setop(ast::SetOperator::Union, true, inferred_left, static_narrow).unwrap();
         assert_eq!(
@@ -1174,16 +1197,19 @@ mod tests {
             let left = AlignedPlan {
                 node: dummy_leaf(),
                 layout: OutputLayout::dynamic(),
+                status_codes: HashSet::new(),
             };
             let right = AlignedPlan {
                 node: dummy_map(&["a", "b", "c"]),
                 layout: OutputLayout::static_slots(id_slots(&["a", "b", "c"]), None),
+                status_codes: HashSet::new(),
             };
             combine_setop(ast::SetOperator::Union, true, left, right).unwrap()
         };
         let make_two = || AlignedPlan {
             node: dummy_map(&["x", "y"]),
             layout: OutputLayout::static_slots(id_slots(&["x", "y"]), None),
+            status_codes: HashSet::new(),
         };
         for (l, r) in [(make_two(), make_inner()), (make_inner(), make_two())] {
             let err = combine_setop(ast::SetOperator::Union, true, l, r)
@@ -1202,6 +1228,7 @@ mod tests {
         let (node, schema) = finalize_slots(AlignedPlan {
             node: dummy_map(&[&p0, &p1, "b"]),
             layout: OutputLayout::static_slots(slots, gid),
+            status_codes: HashSet::new(),
         });
         assert_eq!(schema, DerivedSchema::Uniform(vec!["a".into(), "b".into()]));
         let types::Node::Map(items, _) = node else {

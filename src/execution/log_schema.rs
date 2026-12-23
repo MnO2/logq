@@ -42,6 +42,14 @@ impl LogSchema {
         self.field_names.iter().map(String::as_str)
     }
 
+    /// The fields that hold an HTTP status as text, because `-` stands where there was no response.
+    pub fn status_codes(&self) -> impl Iterator<Item = &str> {
+        let fields = self.field_names().zip(self.datatypes.iter());
+        fields.filter_map(|(name, datatype)| {
+            (matches!(datatype, DataType::String) && name.ends_with("_status_code")).then_some(name)
+        })
+    }
+
     /// Returns true if this field type requires scalar per-row parsing
     /// (Host, HttpRequest) and cannot be used in pushed-down predicates.
     #[cfg(test)]
@@ -59,6 +67,21 @@ mod tests {
         let schema = LogSchema::from_format("elb");
         assert!(schema.field_count() > 0);
         assert_eq!(schema.field_name(0), "timestamp");
+    }
+
+    #[test]
+    fn status_codes_that_are_text() {
+        let of = |format| {
+            LogSchema::from_format(format)
+                .status_codes()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of("elb"), ["elb_status_code", "backend_status_code"]);
+        assert_eq!(of("alb"), ["elb_status_code", "target_status_code"]);
+        // `http_status` is a number, and `code_and_status` is more than a status.
+        assert!(of("s3").is_empty());
+        assert!(of("squid").is_empty());
     }
 
     #[test]

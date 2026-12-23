@@ -12,6 +12,7 @@
 
 use super::error::{ParseError, ParseResult};
 use super::from::get_alias_for_ref;
+use super::status_code::StatusColumns;
 use super::{CteBinding, PlanCtx};
 use crate::common::types as common;
 use crate::execution;
@@ -33,9 +34,18 @@ pub(super) enum NameScope {
     Bound,
 }
 
-impl PlanCtx<'_> {
+impl<'a> PlanCtx<'a> {
     pub(super) fn over(&self, names: NameScope) -> Self {
         PlanCtx { names, ..*self }
+    }
+
+    /// For `Bound` expressions over rows with these status codes.
+    pub(super) fn over_bound(&self, status_codes: &'a StatusColumns) -> Self {
+        PlanCtx {
+            names: NameScope::Bound,
+            status_codes,
+            ..*self
+        }
     }
 }
 
@@ -123,7 +133,8 @@ fn check_seen_by_join(ctx: &PlanCtx<'_>, path_expr: &PathExpr) -> ParseResult<()
     Ok(())
 }
 
-fn fixed_format_of_source(data_source: &common::DataSource) -> Option<&str> {
+/// The format of a table whose columns are fixed (`elb`, `alb`, `s3`, `squid`).
+pub(super) fn fixed_format_of_source(data_source: &common::DataSource) -> Option<&str> {
     let format = match data_source {
         common::DataSource::File(_, format, _)
         | common::DataSource::Files(_, format, _)

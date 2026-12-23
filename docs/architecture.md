@@ -24,7 +24,7 @@ SQL → syntax/parser.rs → syntax/desugar.rs → logical/parser/
 | `src/app/` | Parse/plan orchestration (`mod.rs`), syntax/planning/runtime diagnostics (`diagnostics.rs`), JSON/CSV result writers (`output.rs`), aligned ASCII table writer (`table_output.rs`), batch-native parallel output (`batch_output.rs`), lifecycle probe (`lifecycle_probe.rs`), queries with single optimizer rules turned off (`optimizer_probe.rs`), queries with one event that fails (`fault_probe.rs`) |
 | `src/common/types.rs` | Runtime `Value`, paths, variables, data sources |
 | `src/syntax/` | AST, nom parser, desugaring |
-| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`) and the set of them that a query runs (`pushdowns.rs`), and physical conversion |
+| `src/logical/` | Logical plan construction (`parser/{mod,binder,error,expr,from,group_by,post_select,select_names,setop,status_code}.rs`), name binding (`binding/{mod,projection,grouping}.rs`), expression equivalence & table scoping (`expr_match.rs`), the input rows of a grouping (`aggregate_input.rs`), verified optimizer passes (`optimizer.rs`) and the set of them that a query runs (`pushdowns.rs`), and physical conversion |
 | `src/execution/types/` | Physical nodes (`node.rs`), pipeline selection (`pipeline_choice.rs`), batch and row stream builders (`batch_paths.rs`, `batch_build.rs`, `row_build.rs`), multi-read `stdin` temp-file spooling (`stdin_spool.rs`), expressions (`expression.rs`), errors (`error.rs`), aggregates and their state (`aggregate.rs`, `accumulator/{mod,extremum,distinct,distinct_num,exact_sum,hll,tdigest}.rs`) |
 | `src/execution/stream/` | Row records and pull operators (`mod.rs`, `scan.rs`, `group_by.rs`, `join.rs`, `setop.rs`) |
 | `src/execution/batch*.rs`, `batch_groupby/`, `batch_hash_join/`, `setop_schema.rs` | Typed batches, scans, predicates, projection, grouping (`mod.rs`, `key_store.rs`, `state.rs`, `merge.rs`, `top_n.rs`, `distinct_counts.rs`, `column_builder.rs`, `spill.rs`, `ungrouped_spill.rs`, `probe.rs`), sorting, limits, hash joins (`table.rs`, `index.rs`, `probe.rs`, `left_build.rs`, `grace_spill.rs`), set operations (`batch_setop.rs`), and shared generic `UniformProbe` row/batch/spill set-op schema alignment with a 2 MiB default spill cap (`setop_schema.rs`) |
@@ -115,6 +115,16 @@ aliased or joined CTEs wrap their subtree in `Node::Alias` (backed by
 Non-correlated subqueries (`IN (SELECT ...)`, `NOT IN (SELECT ...)`, `EXISTS`,
 scalar subqueries) are planned recursively with both the source registry and any
 visible CTE bindings.
+
+The status codes of ELB and ALB logs are text (`LogSchema::status_codes`), and text is never equal to
+a number. `parser/status_code.rs` lowers a comparison of one with a number that the query writes to
+expressions that exist already: `c = 200` to `NULLIF(c, '-') IN (200, '200')`, and `c >= 500` to
+`CAST(NULLIF(c, '-') AS FLOAT) >= 500`. The executor and its comparison rules know nothing of it.
+Each form can fail where the written one could, and is right for numbers in the column too, so
+`StatusColumns` may hold a column that has status codes in some rows only. `PlanCtx::status_codes`
+holds those of the rows that an expression is lowered on: FROM builds it, a grouping and a SELECT
+list pass it on along the columns of `binding/`, and a CTE, a derived table and a set operation hand
+it to the query around them by name.
 
 The logical layer distinguishes value-producing `Expression` from boolean
 `Formula`. Physical conversion in `logical/types.rs` builds execution nodes and
@@ -241,6 +251,7 @@ and `examples/optimizer_rules.rs` turn single passes off for one query and read 
    (`is_error_free_formula`, justified by `eval_and_swap_of_errorFree`,
    `join_push_left_filter_pure`, `join_push_left_filter_left_pure`,
    `join_push_right_filter_pure`, and `join_push_right_filter_left_unsound` in `lean/`).
+   Columns, constants and `NULLIF` of them cannot fail; `NULLIF` compares like `=`.
    When later conjuncts or the join residual may fail, any leading two-valued error-free
    prefix conjunct (`eval_and_short_circuit_of_false`, `eval_and_split_of_twoValued`) is still
    pushed as a semi-filter below `INNER` / `LEFT` joins (`join_push_left_semifilter_fallible`,
