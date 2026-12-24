@@ -147,6 +147,15 @@ fn quotes_in_a_request_or_an_agent_of_a_load_balancer() {
     check("alb", &alb_lines, &sql, &Value::Array(alb_rows));
 }
 
+/// 16 lines of the sample have an agent like `Optional(\"Mozilla/5.0 ...\") (...)`.
+#[test]
+fn agents_with_quotes_in_the_sample_of_a_load_balancer() {
+    let lines = std::fs::read_to_string("data/AWSELB.log").unwrap();
+    let sql = "select count(*) as n, count(distinct ssl_cipher) as ciphers from it
+               where user_agent like '%\"%' and target_group_arn like 'arn:%' and trace_id like 'Root=%'";
+    check("elb", &lines, sql, &json!([{"n": 16, "ciphers": 1}]));
+}
+
 /// The name of an object is written without quotes, so nothing in it delimits it.
 #[test]
 fn a_key_that_looks_like_the_start_of_a_field() {
@@ -199,4 +208,43 @@ fn a_line_that_is_cut_off() {
         "select request_uri, http_status, user_agent, version_id, host_id from it",
         &expected,
     );
+}
+
+/// AWS has added fields to both formats over the years. They are `NULL` in the lines from before.
+#[test]
+fn the_newest_fields_of_a_load_balancer_and_of_s3() {
+    let first = "h2 2026-07-02T22:23:00Z app/lb/1 1.1.1.1:1 10.0.0.1:80 0 0 0 200 200 0 7 \"GET https://e.com/ HTTP/2.0\" \"a \"b\" c\" cipher TLSv1.2 arn \"Root=1\" \"e.com\" \"-\" 0 2026-07-02T22:22:48Z \"forward\" \"-\" \"-\"";
+    let lists = "\"10.0.0.1:80 10.0.0.2:80\" \"200 502\" \"Ambiguous\" \"UndefinedContentLengthSemantics\"";
+    let transforms = "TID_1 \"m.e.com\" \"/x?q=\"a b\"\" \"TransformSuccess\"";
+    let lines = format!(
+        "{first}\n{first} {lists}\n{first} {lists} {transforms}\n{first} {lists} {transforms} 10.0.0.9 0x8 -\n"
+    );
+    let sql = "select user_agent as ua, error_reason as er, target_port_list as tp, target_status_code_list as ts, classification as c,
+                      classification_reason as cr, conn_trace_id as id, transformed_host as th, transformed_uri as tu,
+                      request_transform_status as st, ip_address as ip, target_error_code as te, elb_error_code as ee from it";
+    let mut row = json!({"ua": "a \"b\" c", "er": "-", "tp": null, "ts": null, "c": null, "cr": null, "id": null, "th": null,
+                         "tu": null, "st": null, "ip": null, "te": null, "ee": null});
+    let mut rows = vec![row.clone()];
+    for values in [
+        json!({"tp": "10.0.0.1:80 10.0.0.2:80", "ts": "200 502", "c": "Ambiguous", "cr": "UndefinedContentLengthSemantics"}),
+        json!({"id": "TID_1", "th": "m.e.com", "tu": "/x?q=\"a b\"", "st": "TransformSuccess"}),
+        json!({"ip": "10.0.0.9", "te": "0x8", "ee": "-"}),
+    ] {
+        row.as_object_mut().unwrap().extend(values.as_object().unwrap().clone());
+        rows.push(row.clone());
+    }
+    check("alb", &lines, sql, &Value::Array(rows));
+
+    let line = s3_line("k", "GET / HTTP/1.1", "-", "a \"b\" c");
+    let first = line.trim_end().trim_end_matches(" - -");
+    let lines = format!("{first}\n{first} arn:ap Yes\n{first} - - us-east-1\n");
+    let sql = "select user_agent as ua, tls_version as t, access_point_arn as ap, acl_required as acl, source_region as r from it";
+    let row =
+        |ap: Value, acl: Value, r: Value| json!({"ua": "a \"b\" c", "t": "TLSv1.2", "ap": ap, "acl": acl, "r": r});
+    let expected = json!([
+        row(Value::Null, Value::Null, Value::Null),
+        row(json!("arn:ap"), json!("Yes"), Value::Null),
+        row(json!("-"), json!("-"), json!("us-east-1")),
+    ]);
+    check("s3", &lines, sql, &expected);
 }

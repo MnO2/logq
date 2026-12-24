@@ -2,8 +2,21 @@
 
 ## Unreleased
 
+### Breaking Changes
+
+- **`alb` and `s3` have the fields that AWS added since**:
+  - `alb`: `target_port_list`, `target_status_code_list`, `classification`, `classification_reason`, `conn_trace_id`, `transformed_host`, `transformed_uri`, `request_transform_status`, `ip_address`, `target_error_code` and `elb_error_code`. `s3`: `access_point_arn`, `acl_required` and `source_region`. All are text.
+  - `SELECT *` returns these columns too, behind the ones of before. They are `NULL` in lines that were written before the field existed.
+- **Only what a format writes around a field is removed from it**: `elb`, `alb` and `s3` have `"` around the fields that AWS documents with quotes, and `[` `]` around `time`; `squid` has `[` `]` around a masked `remote_host`. A `'...'` or `[...]` anywhere else, such as in the key of an S3 object, is part of the value now.
+- **Rust API**: `ClassicLoadBalancerLogField`, `ApplicationLoadBalancerLogField`, `S3Field` and `SquidLogField` are gone. `logq::execution::datasource::schema_fields_for_format` lists the fields of a format.
+
 ### Bug Fixes
 
+- **A quote in a user agent, a referer or a request moved the columns behind it**:
+  - AWS does not escape the quotes that a client sends (`"Mozilla/5.0 "Foo" x"`), or writes `\"`. logq took the next one for the end of the field. Every column of `elb`, `alb` and `s3` logs behind it then held a part of the text or the value of another column, without a word. For the request of an S3 log, the query ended with `invalid integer field`, or `--on-error skip` left the line out.
+  - The end of such a field is now the quote with which the rest of the line reads as the format says, with the fewest quotes left inside fields. Lines without such quotes give the same results as before, in the same time. A text that imitates all the fields behind it (`" "` in a referer, right before the agent) cannot be told from them, but no field after both is affected.
+  - 16 of the 668 lines in `data/AWSELB.log` were read wrongly.
+- **The key of an S3 object that starts with `'` or `[` swallowed the rest of its line**: the columns behind it were `NULL`. A key with a `"` inside was cut into two fields.
 - **`elb_status_code = 200` returned no rows, without an error**:
   - The status codes of ELB and ALB logs are text, because `-` stands where there was no response. Text is never equal to a number, so `= 200` and `IN (200, 302)` found nothing, `<> 200` found every row, and `>= 500` and `BETWEEN` ended with `Type Mismatch`. `backend_status_code` and `target_status_code` had the same problem.
   - Beside a number that the query writes, such a column now compares as a number, and `-` is `NULL`. This holds for `=`, `<>`, `<`, `<=`, `>`, `>=`, `[NOT] IN`, `[NOT] BETWEEN` and `CASE ... WHEN`, in every clause, and also behind a CTE, a subquery in `FROM`, a set operation or a join.
@@ -26,6 +39,8 @@
 
 ### Testing, Refactoring & Documentation
 
+- **Each fixed format is one table of fields** (`src/execution/datasource/schema_fields.rs`): name, type and delimiter. There were three lists and an enum for each format, which had to agree.
+- **Quotes in fields are tested with every text of up to five quotes, spaces, letters and dashes** in the request, the referer and the agent of an S3 line, and with pairs of texts in every version of the ELB and ALB lines (`batch_tokenizer.rs`), and on the row reader, one thread and in parallel (`tests/quoted_fields.rs`).
 - **The DuckDB fuzzer joins beside a comma (`scripts/duckdb_diff_fuzz.py`)**: every 16th query mixes commas, `CROSS JOIN` and the other joins, with `ON` and `USING`. No test had a comma before a `RIGHT` or `FULL JOIN`. The other queries of a seed are the same as before.
 - **The Lean model has 374 audited theorems** (`Join.joinSpec_cross_assoc`, `Join.rightJoin_cross_assoc_unsound`, `Join.fullJoin_cross_assoc_unsound`): joining from left to right after a comma is the same for an inner and a left join, errors included, and not for a right or a full one.
 - **A fuzzer fails one file, transfer or charge of a query on both sides of a boundary (`scripts/fault_boundary_fuzz.py`)**:

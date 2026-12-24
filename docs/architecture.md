@@ -272,10 +272,15 @@ and `examples/optimizer_rules.rs` turn single passes off for one query and read 
 operators. Unsupported parents can still consume a batch child through
 `BatchToRowAdapter`.
 
-Fixed-format sources (`elb`, `alb`, `s3`, `squid`) share one SIMD tokenizer
-(`batch_tokenizer::tokenize_line_into`), one `strip_quotes` rule for `DataType::String` fields,
-blank-line skipping, and column pruning across both the row reader and `BatchScanOperator`
-(files and `stdin` alike). Two-phase filter pushdown parses pushed-down `WHERE` fields first
+Fixed-format sources (`elb`, `alb`, `s3`, `squid`) share one table of fields for each format
+(`datasource/schema_fields.rs`: name, type, and whether quotes or brackets stand around the
+field), one SIMD tokenizer (`batch_tokenizer::tokenize_line_into`), blank-line skipping, and
+column pruning across both the row reader and `BatchScanOperator` (files and `stdin` alike).
+The tokenizer returns the fields without their delimiters. AWS does not escape quotes that a
+client sent, so it checks that the line reads as the table says to its end. If the next quote
+does not lead there, `split_around_inner_quotes` compares all ways to close the quoted fields,
+in one pass from the last field to the first, and takes the one with the fewest quotes left
+inside. Two-phase filter pushdown parses pushed-down `WHERE` fields first
 and materializes projected fields only for passing rows, ending the scan with `Reader Error`
 after earlier valid rows on any unparseable read token. Computed projections over fixed formats
 run directly in the batch pipeline. JSONL batching requires a known set of required root fields,

@@ -28,8 +28,8 @@ Streaming queries use ~8–9 MiB peak RSS on one thread, and `--max-memory` keep
 | `csv` | RFC 4180 comma-separated values with header row & dynamic typing |
 | `tsv` | Tab-separated values with header row & dynamic typing |
 | `elb` | AWS Classic Elastic Load Balancer access logs |
-| `alb` | AWS Application Load Balancer access logs |
-| `s3` | AWS S3 access logs (typed `time` timestamp and numeric status/bytes/latency fields) |
+| `alb` | AWS Application Load Balancer access logs (all 36 fields; those that a line from before does not have are `NULL`) |
+| `s3` | AWS S3 access logs (all 27 fields; typed `time` timestamp and numeric status/bytes/latency fields) |
 | `squid` | Squid proxy native format (typed epoch `timestamp` and numeric `elapsed`/`bytes` fields) |
 | `clf` | Common Log Format (Apache / nginx) |
 | `combined` | Combined Log Format with referer and user-agent fields |

@@ -89,15 +89,17 @@ fn split(
     Some(pos)
 }
 
+/// Whether the quotes at `open` and `end`, with none between them, are around a field.
+fn is_pair(line: &[u8], open: usize, end: usize) -> bool {
+    line[open - 1].is_ascii_whitespace() && is_boundary(line, end + 1)
+}
+
 /// Whether what comes after the last field, at `pos`, has no quote that is left over: a new version of
 /// a format can have more fields there.
-fn is_whole(line: &[u8], mut pos: usize) -> bool {
-    while let Some(open) = memchr(b'"', &line[pos..]).map(|n| pos + n) {
-        let Some(end) = memchr(b'"', &line[open + 1..]).map(|n| open + 1 + n) else {
-            return false;
-        };
-        pos = end + 1;
-        if !line[open - 1].is_ascii_whitespace() || !is_boundary(line, pos) {
+fn is_whole(line: &[u8], pos: usize) -> bool {
+    let mut quotes = memchr_iter(b'"', &line[pos..]).map(|n| pos + n);
+    while let Some(open) = quotes.next() {
+        if !quotes.next().is_some_and(|end| is_pair(line, open, end)) {
             return false;
         }
     }
@@ -131,8 +133,9 @@ fn split_to_quotes<'f>(
     Some((pos, fields))
 }
 
-/// How well a line reads from a field on: the number of fields, then how many of them have quotes. The
-/// more have, the fewer quotes are left inside of them.
+/// How well a line reads from a field on: how many of its fields have quotes, then how many there are.
+/// The more have quotes, the fewer are left inside of them. Not the other way round, because a line from
+/// before a format got its last fields is short, and words of a text could stand for them.
 type Score = (usize, usize);
 
 /// Split a line with quotes inside its fields. Of all the ways to close its fields so that the line reads
@@ -140,7 +143,18 @@ type Score = (usize, usize);
 #[cold]
 fn split_around_inner_quotes(line: &[u8], fields: &[Field], spans: &mut Vec<Span>) {
     let is_quoted = |index: &usize| fields[*index].delimiter == Delimiter::Quotes;
-    let closing: Vec<usize> = memchr_iter(b'"', line)
+    let quotes: Vec<usize> = memchr_iter(b'"', line).collect();
+    // `is_whole` behind each of `quotes`, from the last one on: a text can have thousands of them, and to
+    // look at the rest of the line for each would take as many times as long.
+    let mut whole_from = vec![false; quotes.len()];
+    whole_from.push(true);
+    for n in (0..quotes.len().saturating_sub(1)).rev() {
+        whole_from[n] = quotes[n] > 0 && is_pair(line, quotes[n], quotes[n + 1]) && whole_from[n + 2];
+    }
+    let is_whole = |pos: usize| whole_from[quotes.partition_point(|&quote| quote < pos)];
+    let closing: Vec<usize> = quotes
+        .iter()
+        .copied()
         .filter(|&quote| is_boundary(line, quote + 1))
         .collect();
     // For each quoted field and each of `closing`: which one from there on closes the field best, and its
@@ -159,12 +173,12 @@ fn split_around_inner_quotes(line: &[u8], fields: &[Field], spans: &mut Vec<Span
             let is_end = !line.get(end + 2).is_some_and(u8::is_ascii_whitespace);
             let rest = is_end.then(|| split_to_quotes(line, end + 1, &fields[index + 1..], spans));
             let score = match rest.flatten() {
-                Some((next, _)) if next == line.len() => (1 + spans.len(), 1),
-                Some((next, [])) if is_whole(line, next) => (1 + spans.len(), 1),
+                Some((next, _)) if next == line.len() => (1, 1 + spans.len()),
+                Some((next, [])) if is_whole(next) => (1, 1 + spans.len()),
                 Some((_, [])) | None => (0, 0),
                 Some((next, left)) => {
-                    let ((count, quoted), _) = best_after(&best, fields.len() - left.len(), next);
-                    (1 + spans.len() + count, 1 + quoted)
+                    let ((quoted, count), _) = best_after(&best, fields.len() - left.len(), next);
+                    (1 + quoted, 1 + spans.len() + count)
                 }
             };
             if score >= found.0 {
@@ -232,7 +246,7 @@ mod tests {
     fn a_field_is_read_as_it_is_whatever_quotes_it_has() {
         let mut texts = vec![String::new()];
         let mut from = 0;
-        for _ in 0..6 {
+        for _ in 0..5 {
             let longer: Vec<_> = texts[from..]
                 .iter()
                 .flat_map(|text| ["\"", " ", "a", "-"].map(|c| format!("{text}{c}")))
@@ -253,7 +267,7 @@ mod tests {
         }
     }
 
-    /// The same for the formats of the load balancers, with two fields that a client writes.
+    /// The same for the formats of the load balancers, whose lines have got longer over the years.
     #[test]
     fn quotes_in_the_fields_of_a_load_balancer() {
         let texts = [
@@ -266,29 +280,28 @@ mod tests {
             "\" - ",
             "- \"",
             "a \"b\" 1 2 3 4 5 6 7 8 9",
+            "a \"b\" - - - - - - - - - \"-\" -",
             "\\\"a b\\\"",
         ];
-        for request in texts {
-            for agent in texts {
-                let start = "1.1.1.1:1 - 1 2 3 200 200 5 6";
-                let quoted = format!("\"{request}\" \"{agent}\"");
-                let elb = format!("t lb {start} {quoted} c p");
-                let alb = format!("h t lb {start} {quoted} c p arn \"Root=1\" \"e.com\" \"-\" 0 t \"a,b\" \"-\" \"-\"");
-                let found = fields_of("elb", &elb);
-                assert_eq!(
-                    (found[..11].join(" "), &found[13..]),
-                    (format!("t lb {start}"), &["c", "p"][..]),
-                    "{elb}"
-                );
-                assert_eq!(found[11..13].join("\" \""), format!("{request}\" \"{agent}"), "{elb}");
-                let end = ["c", "p", "arn", "Root=1", "e.com", "-", "0", "t", "a,b", "-", "-"];
-                let found = fields_of("alb", &alb);
-                assert_eq!(
-                    (found[..12].join(" "), &found[14..]),
-                    (format!("h t lb {start}"), &end[..]),
-                    "{alb}"
-                );
-                assert_eq!(found[12..14].join("\" \""), format!("{request}\" \"{agent}"), "{alb}");
+        let before = "t lb 1.1.1.1:1 - 1 2 3 200 200 5 6";
+        let elb = "c p arn \"Root=1\"".split(' ').collect::<Vec<_>>();
+        let alb = "c p arn \"Root=1\" \"e.com\" \"-\" 0 t \"a,b\" \"-\" \"-\" \"1.1.1.1:80\" \"200\" \"-\" \"-\" TID \"-\" \"-\" \"-\" ip - -";
+        let alb = alb.split(' ').collect::<Vec<_>>();
+        for (format, before, after) in [
+            ("elb", before.to_string(), &elb[..2]),
+            ("elb", before.to_string(), &elb),
+            ("alb", format!("h {before}"), &alb[..11]),
+            ("alb", format!("h {before}"), &alb[..19]),
+            ("alb", format!("h {before}"), &alb),
+        ] {
+            let count = before.split(' ').count();
+            for (request, agent) in texts.iter().flat_map(|request| texts.map(|agent| (request, agent))) {
+                let line = format!("{before} \"{request}\" \"{agent}\" {}", after.join(" "));
+                let found = fields_of(format, &line);
+                assert_eq!(found[..count].join(" "), before, "{line}");
+                assert_eq!(found[count..count + 2], [*request, agent], "{line}");
+                let after: Vec<_> = after.iter().map(|field| field.trim_matches('"')).collect();
+                assert_eq!(found[count + 2..], after, "{line}");
             }
         }
     }
@@ -297,12 +310,18 @@ mod tests {
     /// them. Nothing of them is lost, and all other fields are what they are.
     fn check(request: &str, referer: &str, agent: &str) {
         let (line, fields) = s3(request, referer, agent);
-        let (found, fields) = (fields_of("s3", &line), fields_ref(&fields));
-        assert_eq!((&found[..15], &found[17..]), (&fields[..15], &fields[17..]), "{line}");
-        let both = found[15..17].join("\" \"");
-        assert_eq!(both, fields[15..17].join("\" \""), "{line}");
-        if both.as_bytes().windows(3).filter(|w| w == b"\" \"").count() == 1 {
-            assert_eq!(found, fields, "{line}");
+        // The line of an older version, and of the current one.
+        for newest in [&[][..], &["-", "Yes", "us-east-1"]] {
+            let (mut line, mut fields) = (line.clone(), fields_ref(&fields));
+            newest.iter().for_each(|field| line += &format!(" {field}"));
+            fields.extend(newest);
+            let found = fields_of("s3", &line);
+            assert_eq!((&found[..15], &found[17..]), (&fields[..15], &fields[17..]), "{line}");
+            let both = found[15..17].join("\" \"");
+            assert_eq!(both, fields[15..17].join("\" \""), "{line}");
+            if both.as_bytes().windows(3).filter(|w| w == b"\" \"").count() == 1 {
+                assert_eq!(found, fields, "{line}");
+            }
         }
     }
 

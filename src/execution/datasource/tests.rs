@@ -243,7 +243,7 @@ fn test_aws_alb_reader() {
         .unwrap();
     let record = reader.read_record().unwrap();
     let fields = &field_names("alb");
-    let data = vec![
+    let mut data = vec![
         Value::String("http".to_string().into()),
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-07-02T22:23:00.186641Z").unwrap()),
         Value::String("app/my-loadbalancer/50dc6c495c0c9188".to_string().into()),
@@ -274,6 +274,8 @@ fn test_aws_alb_reader() {
         Value::String("-".to_string().into()),
         Value::String("-".to_string().into()),
     ];
+    // The line is from before AWS added the last fields.
+    data.resize(fields.len(), Value::Null);
     let expected: Option<Record> = Some(Record::new(fields, data));
 
     assert_eq!(expected, record);
@@ -287,7 +289,7 @@ fn test_aws_s3_reader() {
         .unwrap();
     let record = reader.read_record().unwrap();
     let fields = &field_names("s3");
-    let data = vec![
+    let mut data = vec![
         Value::String(
             "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be"
                 .to_string()
@@ -325,6 +327,8 @@ fn test_aws_s3_reader() {
         Value::String("awsexamplebucket.s3.amazonaws.com".to_string().into()),
         Value::String("TLSV1.1".to_string().into()),
     ];
+    // The line is from before AWS added the last fields.
+    data.resize(fields.len(), Value::Null);
     let expected: Option<Record> = Some(Record::new(fields, data));
 
     assert_eq!(expected, record);

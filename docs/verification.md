@@ -1355,11 +1355,11 @@ deliberate or need a product decision:
   `eval_and_swap_of_errorFree` and `join_push_left_filter_pure`) and leading error-free
   two-valued semi-filter prefixes (`join_push_left_semifilter_fallible`,
   `join_push_right_semifilter_fallible`).
-* **The fixed-format row reader and batch scan share one tokenizer, quote-stripping rule,
-  blank-line policy, and field-validation order.** Both `Reader::read_record` and
-  `BatchScanOperator` skip blank lines, tokenize with `batch_tokenizer::tokenize_line_into`,
-  strip one matching pair of surrounding quotes or brackets from `DataType::String` fields
-  (`"agent"` reads as `agent`), and prune unread schema columns (including `COUNT(*)` which
+* **The fixed-format row reader and batch scan share one tokenizer, blank-line policy, and
+  field-validation order.** Both `Reader::read_record` and `BatchScanOperator` skip blank
+  lines, tokenize with `batch_tokenizer::tokenize_line_into`, which leaves out the quotes and
+  brackets that the format writes around a field (`"agent"` reads as `agent`) and keeps those
+  that a client put into it (`tests/quoted_fields.rs`), and prune unread schema columns (including `COUNT(*)` which
   validates line structure with zero projected columns across files, `stdin`, and shards).
   Standard input for fixed formats (`elb`, `alb`, `s3`, `squid`) auto-decompresses gzip and
   zstd streams, uses the batch/parallel pipeline for unbounded queries and the demand-driven

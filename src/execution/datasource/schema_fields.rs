@@ -40,7 +40,8 @@ pub(crate) enum Delimiter {
     Brackets,
 }
 
-/// One field of a fixed format. A format is the list of its fields, and nothing else is kept of it.
+/// One field of a fixed format. A format is the list of its fields, and nothing else is kept of it. A
+/// new one goes at the end, as in the logs: it is `NULL` in the lines from before.
 #[derive(Debug)]
 pub(crate) struct Field {
     pub(crate) name: &'static str,
@@ -49,25 +50,18 @@ pub(crate) struct Field {
 }
 
 const fn field(name: &'static str, datatype: DataType) -> Field {
-    let delimiter = Delimiter::None;
-    Field {
-        name,
-        datatype,
-        delimiter,
-    }
+    delimited(name, datatype, Delimiter::None)
 }
 
 const fn quoted(name: &'static str, datatype: DataType) -> Field {
-    let delimiter = Delimiter::Quotes;
-    Field {
-        name,
-        datatype,
-        delimiter,
-    }
+    delimited(name, datatype, Delimiter::Quotes)
 }
 
 const fn bracketed(name: &'static str, datatype: DataType) -> Field {
-    let delimiter = Delimiter::Brackets;
+    delimited(name, datatype, Delimiter::Brackets)
+}
+
+const fn delimited(name: &'static str, datatype: DataType, delimiter: Delimiter) -> Field {
     Field {
         name,
         datatype,
@@ -123,6 +117,17 @@ pub(super) static ALB: &[Field] = &[
     quoted("action_executed", DataType::String),
     quoted("redirect_url", DataType::String),
     quoted("error_reason", DataType::String),
+    quoted("target_port_list", DataType::String),
+    quoted("target_status_code_list", DataType::String),
+    quoted("classification", DataType::String),
+    quoted("classification_reason", DataType::String),
+    field("conn_trace_id", DataType::String),
+    quoted("transformed_host", DataType::String),
+    quoted("transformed_uri", DataType::String),
+    quoted("request_transform_status", DataType::String),
+    field("ip_address", DataType::String),
+    field("target_error_code", DataType::String),
+    field("elb_error_code", DataType::String),
 ];
 
 /// <https://docs.aws.amazon.com/AmazonS3/latest/userguide/LogFormat.html>
@@ -151,6 +156,9 @@ pub(super) static S3: &[Field] = &[
     field("authentication_type", DataType::String),
     field("host_header", DataType::String),
     field("tls_version", DataType::String),
+    field("access_point_arn", DataType::String),
+    field("acl_required", DataType::String),
+    field("source_region", DataType::String),
 ];
 
 /// <https://wiki.squid-cache.org/Features/LogFormat>
