@@ -1,60 +1,52 @@
 //! Field names and types of the fixed log formats, and lookups by name or index.
 
-use crate::execution::datasource::{DataType, LogFormat};
+use crate::execution::datasource::{DataType, Field, LogFormat};
 
 /// Schema information for a structured log format.
 /// Provides field names, types, and lookup methods.
 #[derive(Clone)]
 pub(crate) struct LogSchema {
-    field_names: &'static Vec<String>,
-    datatypes: &'static Vec<DataType>,
-    field_count: usize,
+    fields: &'static [Field],
 }
 
 impl LogSchema {
     pub fn from_format(format_str: &str) -> Self {
-        let format = LogFormat::from_str(format_str);
-        let (field_names, datatypes, field_count) = format.field_info();
         Self {
-            field_names,
-            datatypes,
-            field_count,
+            fields: LogFormat::from_str(format_str).fields(),
         }
     }
 
     pub fn field_count(&self) -> usize {
-        self.field_count
+        self.fields.len()
     }
 
     pub fn field_name(&self, idx: usize) -> &str {
-        &self.field_names[idx]
+        self.fields[idx].name
     }
 
     pub fn field_type(&self, idx: usize) -> DataType {
-        self.datatypes[idx].clone()
+        self.fields[idx].datatype.clone()
     }
 
     pub fn field_index(&self, name: &str) -> Option<usize> {
-        self.field_names.iter().position(|n| n == name)
+        self.field_names().position(|n| n == name)
     }
 
     pub fn field_names(&self) -> impl Iterator<Item = &str> {
-        self.field_names.iter().map(String::as_str)
+        self.fields.iter().map(|field| field.name)
     }
 
     /// The fields that hold an HTTP status as text, because `-` stands where there was no response.
     pub fn status_codes(&self) -> impl Iterator<Item = &str> {
-        let fields = self.field_names().zip(self.datatypes.iter());
-        fields.filter_map(|(name, datatype)| {
-            (matches!(datatype, DataType::String) && name.ends_with("_status_code")).then_some(name)
-        })
+        let is_status = |field: &&Field| field.datatype == DataType::String && field.name.ends_with("_status_code");
+        self.fields.iter().filter(is_status).map(|field| field.name)
     }
 
     /// Returns true if this field type requires scalar per-row parsing
     /// (Host, HttpRequest) and cannot be used in pushed-down predicates.
     #[cfg(test)]
     pub fn is_mixed_type(&self, idx: usize) -> bool {
-        matches!(self.datatypes[idx], DataType::Host | DataType::HttpRequest)
+        matches!(self.fields[idx].datatype, DataType::Host | DataType::HttpRequest)
     }
 }
 

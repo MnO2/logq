@@ -1,9 +1,6 @@
 //! Format classification helpers, schema inspection, and the internal `LogFormat` enum.
 
-use super::schema_fields::{
-    AWS_ALB_DATATYPES, AWS_ELB_DATATYPES, AWS_S3_DATATYPES, ApplicationLoadBalancerLogField,
-    ClassicLoadBalancerLogField, DataType, S3Field, SQUID_DATATYPES, SquidLogField,
-};
+use super::schema_fields::{ALB, ELB, Field, S3, SQUID};
 
 /// Returns the timestamp column name if this log format guarantees
 /// chronological ordering within a single file.
@@ -21,21 +18,10 @@ pub fn schema_fields_for_format(
     format_file: Option<&std::path::Path>,
 ) -> Result<Vec<(String, String)>, String> {
     match format {
-        "elb" => Ok(ClassicLoadBalancerLogField::schema()
-            .into_iter()
-            .map(|(f, t)| (f.to_string(), t.to_string()))
-            .collect()),
-        "alb" => Ok(ApplicationLoadBalancerLogField::schema()
-            .into_iter()
-            .map(|(f, t)| (f.to_string(), t.to_string()))
-            .collect()),
-        "s3" => Ok(S3Field::schema()
-            .into_iter()
-            .map(|(f, t)| (f.to_string(), t.to_string()))
-            .collect()),
-        "squid" => Ok(SquidLogField::schema()
-            .into_iter()
-            .map(|(f, t)| (f.to_string(), t.to_string()))
+        "elb" | "alb" | "s3" | "squid" => Ok(LogFormat::from_str(format)
+            .fields()
+            .iter()
+            .map(|field| (field.name.to_string(), field.datatype.to_string()))
             .collect()),
         "clf" | "combined" => crate::execution::regex_format::RegexFormat::shared(format)
             .map(|rf| rf.schema_fields())
@@ -111,20 +97,13 @@ impl LogFormat {
         }
     }
 
-    pub(crate) fn field_info(self) -> (&'static Vec<String>, &'static Vec<DataType>, usize) {
+    /// The fields of a fixed format.
+    pub(crate) fn fields(self) -> &'static [Field] {
         match self {
-            LogFormat::Elb => (
-                ClassicLoadBalancerLogField::field_names(),
-                &*AWS_ELB_DATATYPES,
-                ClassicLoadBalancerLogField::len(),
-            ),
-            LogFormat::Alb => (
-                ApplicationLoadBalancerLogField::field_names(),
-                &*AWS_ALB_DATATYPES,
-                ApplicationLoadBalancerLogField::len(),
-            ),
-            LogFormat::S3 => (S3Field::field_names(), &*AWS_S3_DATATYPES, S3Field::len()),
-            LogFormat::Squid => (SquidLogField::field_names(), &*SQUID_DATATYPES, SquidLogField::len()),
+            LogFormat::Elb => ELB,
+            LogFormat::Alb => ALB,
+            LogFormat::S3 => S3,
+            LogFormat::Squid => SQUID,
             LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex => unreachable!(),
         }
     }

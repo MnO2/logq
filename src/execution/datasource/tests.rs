@@ -7,7 +7,11 @@ use ordered_float::OrderedFloat;
 use serde_json::Value as JsonValue;
 use std::fs::File;
 use std::io::{BufReader, Read};
-use std::str::FromStr;
+
+fn field_names(format: &str) -> Vec<String> {
+    let fields = LogFormat::from_str(format).fields();
+    fields.iter().map(|field| field.name.to_string()).collect()
+}
 
 #[test]
 fn test_jsonl_rejects_non_object_roots_without_panicking() {
@@ -162,7 +166,7 @@ fn test_aws_elb_reader() {
         .with_reader(BufReader::new(content.as_bytes()))
         .unwrap();
     let record = reader.read_record().unwrap();
-    let fields = ClassicLoadBalancerLogField::field_names();
+    let fields = &field_names("elb");
     let data = vec![
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("2015-11-07T18:45:33.559871Z").unwrap()),
         Value::String("elb1".to_string().into()),
@@ -196,7 +200,7 @@ fn test_aws_elb_reader() {
         .with_reader(BufReader::new(content.as_bytes()))
         .unwrap();
     let record = reader.read_record().unwrap();
-    let fields = ClassicLoadBalancerLogField::field_names();
+    let fields = &field_names("elb");
     let data = vec![
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("2015-11-07T18:45:37.691548Z").unwrap()),
         Value::String("elb1".to_string().into()),
@@ -238,7 +242,7 @@ fn test_aws_alb_reader() {
         .with_reader(BufReader::new(content.as_bytes()))
         .unwrap();
     let record = reader.read_record().unwrap();
-    let fields = ApplicationLoadBalancerLogField::field_names();
+    let fields = &field_names("alb");
     let data = vec![
         Value::String("http".to_string().into()),
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-07-02T22:23:00.186641Z").unwrap()),
@@ -282,7 +286,7 @@ fn test_aws_s3_reader() {
         .with_reader(BufReader::new(content.as_bytes()))
         .unwrap();
     let record = reader.read_record().unwrap();
-    let fields = S3Field::field_names();
+    let fields = &field_names("s3");
     let data = vec![
         Value::String(
             "79a59df900b949e55d96a1e698fbacedfd6e09d98eacf8f8d5218e7cd47ef2be"
@@ -333,7 +337,7 @@ fn test_squid_reader() {
         .with_reader(BufReader::new(content.as_bytes()))
         .unwrap();
     let record = reader.read_record().unwrap();
-    let fields = SquidLogField::field_names();
+    let fields = &field_names("squid");
     let data = vec![
         Value::DateTime(chrono::DateTime::parse_from_rfc3339("2018-01-12T05:25:40.494+00:00").unwrap()),
         Value::Int(1),
@@ -371,24 +375,6 @@ fn test_reader_on_malformed_input() {
     let record = reader.read_record();
 
     assert!(record.is_err())
-}
-
-#[test]
-fn test_idempotent_property() {
-    for field_name in ClassicLoadBalancerLogField::field_names().iter() {
-        let field_enum = ClassicLoadBalancerLogField::from_str(field_name).unwrap();
-        let format_field_name = format!("{}", field_enum);
-        assert_eq!(&format_field_name, field_name)
-    }
-}
-
-#[test]
-fn test_alb_field_from_str_matches_schema_names() {
-    for (idx, field_name) in ApplicationLoadBalancerLogField::field_names().iter().enumerate() {
-        let parsed = ApplicationLoadBalancerLogField::from_str(field_name)
-            .unwrap_or_else(|e| panic!("failed to parse ALB field `{field_name}`: {e}"));
-        assert_eq!(parsed as usize, idx, "index mismatch for `{field_name}`");
-    }
 }
 
 #[cfg(unix)]

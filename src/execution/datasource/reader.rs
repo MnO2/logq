@@ -2,7 +2,7 @@
 
 use super::compression::open_path;
 use super::format::{LogFormat, delimited_separator};
-use super::schema_fields::DataType;
+use super::schema_fields::{DataType, Field};
 use super::timestamp::{parse_epoch_timestamp, parse_s3_timestamp, parse_utc_timestamp};
 use crate::common;
 use crate::common::types::Value;
@@ -369,10 +369,8 @@ pub struct Reader<R> {
     format: LogFormat,
     buf: String,
     raw_buf: Vec<u8>,
-    /// Cached field info to avoid per-record match dispatch
-    field_names: Vec<String>,
-    datatypes: Vec<DataType>,
-    field_count: usize,
+    /// The fields of a fixed format, and none for the others.
+    fields: &'static [Field],
     /// When set for a fixed format, only fields with `mask[i] == true` are parsed and
     /// materialized, matching `BatchScanOperator`'s column pruning.
     required_field_mask: Option<Vec<bool>>,
@@ -398,21 +396,15 @@ impl<R: io::Read> Reader<R> {
         source_label: Option<String>,
     ) -> ReaderResult<Reader<R>> {
         let format = LogFormat::from_str(&file_format);
-        let (field_names, datatypes, field_count, required_field_mask) = if !matches!(
-            format,
-            LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex
-        ) {
-            let (field_names, datatypes, field_count) = format.field_info();
-            let mask = builder.required_fields.as_ref().map(|proj| {
-                field_names
-                    .iter()
-                    .map(|name| proj.fields().contains_key(name))
-                    .collect::<Vec<bool>>()
-            });
-            (field_names.clone(), datatypes.clone(), field_count, mask)
-        } else {
-            (Vec::new(), Vec::new(), 0, None)
+        let fields = match format {
+            LogFormat::Jsonl | LogFormat::Csv | LogFormat::Tsv | LogFormat::Regex => &[],
+            LogFormat::Elb | LogFormat::Alb | LogFormat::S3 | LogFormat::Squid => format.fields(),
         };
+        let required = builder.required_fields.as_ref().filter(|_| !fields.is_empty());
+        let required_field_mask = required.map(|required| {
+            let is_required = |field: &Field| required.fields().contains_key(field.name);
+            fields.iter().map(is_required).collect()
+        });
         let regex_format = if let Some(path) = file_format.strip_prefix("regex:") {
             Some(RegexFormat::from_file(Path::new(path))?)
         } else if matches!(format, LogFormat::Regex) {
@@ -429,11 +421,9 @@ impl<R: io::Read> Reader<R> {
             format,
             buf: String::with_capacity(512),
             raw_buf: Vec::new(),
-            field_names,
-            datatypes,
-            field_count,
+            fields,
             required_field_mask,
-            offsets_scratch: Vec::with_capacity(field_count),
+            offsets_scratch: Vec::with_capacity(fields.len()),
             regex_format,
             json: json_reader::RecordDecoder::new(builder.required_fields.as_deref()),
             csv,
@@ -551,16 +541,16 @@ impl<R: io::Read> Reader<R> {
         {
             return true;
         }
-        let mut offsets = Vec::with_capacity(self.field_count);
+        let mut offsets = Vec::with_capacity(self.fields.len());
         batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut offsets);
-        for i in 0..self.field_count {
+        for (i, field) in self.fields.iter().enumerate() {
             if self.required_field_mask.as_ref().is_some_and(|mask| !mask[i]) {
                 continue;
             }
             let Some(&(start, end)) = offsets.get(i) else {
                 continue;
             };
-            if Self::parse_fixed_field(&self.datatypes[i], &trimmed[start..end]).is_err() {
+            if Self::parse_fixed_field(&field.datatype, &trimmed[start..end]).is_err() {
                 return false;
             }
         }
@@ -687,25 +677,22 @@ impl<R: io::Read> RecordRead for Reader<R> {
             }
 
             batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut self.offsets_scratch);
-            let field_names = &self.field_names;
-            let datatypes = &self.datatypes;
-            let field_count = self.field_count;
             let skip = self.error_tracker.is_skip();
-            let mut record_vars = common::types::Variables::with_capacity(field_count);
+            let mut record_vars = common::types::Variables::with_capacity(self.fields.len());
 
-            for i in 0..field_count {
+            for (i, field) in self.fields.iter().enumerate() {
                 if self.required_field_mask.as_ref().is_some_and(|mask| !mask[i]) {
                     continue;
                 }
                 let Some(&(start, end)) = self.offsets_scratch.get(i) else {
-                    record_vars.insert(field_names[i].clone(), Value::Null);
+                    record_vars.insert(field.name.to_string(), Value::Null);
                     continue;
                 };
                 let s = &trimmed[start..end];
-                let parsed = Self::parse_fixed_field(&datatypes[i], s);
+                let parsed = Self::parse_fixed_field(&field.datatype, s);
                 match parsed {
                     Ok(v) => {
-                        record_vars.insert(field_names[i].clone(), v);
+                        record_vars.insert(field.name.to_string(), v);
                     }
                     Err(_) if skip => {
                         self.error_tracker.record_skipped();
