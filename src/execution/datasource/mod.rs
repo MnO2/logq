@@ -22,5 +22,5 @@ pub(crate) use reader::InputOrigin;
 pub(crate) use reader::json_to_data_model;
 pub use reader::{ErrorTracker, OnError, Reader, ReaderBuilder, ReaderError, ReaderResult, RecordRead};
 pub use schema_fields::DataType;
-pub(crate) use schema_fields::Field;
+pub(crate) use schema_fields::{Delimiter, Field};
 pub(crate) use timestamp::{parse_epoch_timestamp, parse_s3_timestamp, parse_utc_timestamp};

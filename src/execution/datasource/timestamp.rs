@@ -96,16 +96,15 @@ fn parse_4digit(b: &[u8], pos: usize) -> Option<i32> {
     }
 }
 
-/// Parse an AWS S3 bracketed access-log timestamp (`[dd/Mon/yyyy:HH:MM:SS ±hhmm]`).
+/// Parse an AWS S3 access-log timestamp (`dd/Mon/yyyy:HH:MM:SS ±hhmm`), without its brackets.
 /// Uses the zero-allocation fast path in `regex_format::parse_access_log_time` and falls
 /// back to `chrono` (rejecting leap seconds) for edge-case representations.
 pub(crate) fn parse_s3_timestamp(raw: &[u8]) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    let inner = raw.strip_prefix(b"[")?.strip_suffix(b"]")?;
-    if let Some(dt) = regex_format::parse_access_log_time(inner) {
+    if let Some(dt) = regex_format::parse_access_log_time(raw) {
         return Some(dt);
     }
     use chrono::Timelike;
-    let s = std::str::from_utf8(inner).ok()?;
+    let s = std::str::from_utf8(raw).ok()?;
     let dt = chrono::DateTime::parse_from_str(s, regex_format::ACCESS_LOG_TIME_FORMAT).ok()?;
     if dt.nanosecond() >= 1_000_000_000 {
         return None;

@@ -149,8 +149,8 @@ fn count_framing_rejects_invalid_utf8_like_the_row_reader() {
 
 #[test]
 fn scan_offsets_remain_correct_across_batches_with_different_widths() {
-    let mut data = "1515734740.000 1 first \"quoted field\" 0 tail\n".repeat(BATCH_SIZE);
-    data.push_str("1515734740.000 1 last\n1515734740.000 1 next [bracket field] 0 trailing");
+    let mut data = "1515734740.000 1 [bracket field] first 0 tail\n".repeat(BATCH_SIZE);
+    data.push_str("1515734740.000 1 last\n1515734740.000 1 [another bracket field] \"next 0 trailing");
     let mut scan = BatchScanOperator::new(
         Box::new(Cursor::new(data.into_bytes())),
         LogSchema::from_format("squid"),
@@ -160,15 +160,19 @@ fn scan_offsets_remain_correct_across_batches_with_different_widths() {
     );
     let first = scan.next_batch().unwrap().unwrap();
     assert_eq!(
-        BatchToRowAdapter::extract_value(&first.columns[1], BATCH_SIZE - 1),
-        Value::String("quoted field".into())
+        BatchToRowAdapter::extract_value(&first.columns[0], BATCH_SIZE - 1),
+        Value::String("bracket field".into())
     );
     let second = scan.next_batch().unwrap().unwrap();
     assert_eq!(second.len, 2);
     assert_eq!(BatchToRowAdapter::extract_value(&second.columns[1], 0), Value::Null);
     assert_eq!(
+        BatchToRowAdapter::extract_value(&second.columns[0], 1),
+        Value::String("another bracket field".into())
+    );
+    assert_eq!(
         BatchToRowAdapter::extract_value(&second.columns[1], 1),
-        Value::String("bracket field".into())
+        Value::String("\"next".into())
     );
     assert_eq!(
         BatchToRowAdapter::extract_value(&second.columns[2], 1),

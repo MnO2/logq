@@ -1,160 +1,335 @@
-//! Tokenizes log lines into field byte ranges (quoted, bracketed and plain fields) with memchr,
-//! for the batch scans of the fixed formats.
+//! Splits a line of a fixed format into the byte ranges of its fields, with memchr.
+//!
+//! The format says which fields stand between quotes (`Delimiter`), so a quote or bracket anywhere else
+//! is a character like others. What a client sent is written between the quotes as it is: "This field may
+//! include unescaped quotes from the user input" (AWS, of the request, the referer and the user agent of
+//! S3). So the next quote is only taken for the closing one if the rest of the line then reads as the
+//! format says. Otherwise a later one is.
 
-/// Tokenize a single line into field byte ranges (start, end).
-/// Test helper delegating to [`tokenize_line_into`] so tests exercise the production tokenizer.
-#[cfg(test)]
-pub(crate) fn tokenize_line(line: &[u8]) -> Vec<(usize, usize)> {
-    let mut fields = Vec::with_capacity(20);
-    tokenize_line_into(line, &mut fields);
-    fields
-}
+use crate::execution::datasource::{Delimiter, Field};
+use memchr::{memchr, memchr_iter, memchr2, memchr3};
 
-/// Tokenize a single line into field byte ranges, reusing an existing Vec
-/// to avoid per-line allocation. Clears `fields` before pushing.
-pub(crate) fn tokenize_line_into(line: &[u8], fields: &mut Vec<(usize, usize)>) {
-    fields.clear();
-    let mut pos = 0;
-    let len = line.len();
+type Span = (usize, usize);
 
-    while pos < len {
-        // Skip whitespace
-        while pos < len && line[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= len {
-            break;
-        }
-
-        match line[pos] {
-            b'"' => {
-                let start = pos;
-                pos += 1;
-                if let Some(offset) = memchr::memchr(b'"', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-            b'\'' => {
-                let start = pos;
-                pos += 1;
-                if let Some(offset) = memchr::memchr(b'\'', &line[pos..]) {
-                    pos += offset + 1;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-            b'[' => {
-                let start = pos;
-                pos += 1;
-                match memchr::memchr(b']', &line[pos..]).map(|offset| pos + offset + 1) {
-                    Some(end) if end == len || line[end].is_ascii_whitespace() => {
-                        pos = end;
-                    }
-                    None => {
-                        pos = len;
-                    }
-                    Some(_) => {
-                        // A `]` followed immediately by non-whitespace (e.g. `[::1]:443`) belongs
-                        // to a single whitespace-delimited token rather than a bracketed timestamp.
-                        if let Some(offset) = memchr::memchr3(b' ', b'\t', b'"', &line[start..]) {
-                            pos = start + offset;
-                        } else {
-                            pos = len;
-                        }
-                    }
-                }
-                fields.push((start, pos));
-            }
-            _ => {
-                let start = pos;
-                if let Some(offset) = memchr::memchr3(b' ', b'\t', b'"', &line[pos..]) {
-                    pos += offset;
-                } else {
-                    pos = len;
-                }
-                fields.push((start, pos));
-            }
-        }
+/// Put the byte range of each of `fields` into `spans`, without its quotes or brackets. There are fewer
+/// spans than fields if the line ends early, and what comes after the last field is not read.
+pub(crate) fn tokenize_line_into(line: &[u8], fields: &[Field], spans: &mut Vec<Span>) {
+    spans.clear();
+    let end = split(line, 0, fields, false, spans);
+    if !end.is_some_and(|end| is_whole(line, end)) {
+        split_around_inner_quotes(line, fields, spans);
     }
 }
 
-/// Tokenize a batch of lines, returning field byte ranges for each line.
-#[cfg(test)]
-pub(crate) fn tokenize_batch_lines(lines: &[Vec<u8>]) -> Vec<Vec<(usize, usize)>> {
-    lines.iter().map(|line| tokenize_line(line)).collect()
+fn skip_spaces(line: &[u8], pos: usize) -> usize {
+    let spaces = line[pos..].iter().take_while(|b| b.is_ascii_whitespace());
+    pos + spaces.count()
+}
+
+/// Whether a field can end before `pos`.
+fn is_boundary(line: &[u8], pos: usize) -> bool {
+    line.get(pos).is_none_or(u8::is_ascii_whitespace)
+}
+
+fn end_of_word(line: &[u8], pos: usize) -> usize {
+    memchr2(b' ', b'\t', &line[pos..]).map_or(line.len(), |n| pos + n)
+}
+
+/// The closing bracket of the field that opens at `pos`, if there is one.
+fn closing_bracket(line: &[u8], pos: usize) -> Option<usize> {
+    let mut brackets = memchr_iter(b']', &line[pos..]).map(|n| pos + n);
+    brackets.find(|&end| is_boundary(line, end + 1))
+}
+
+/// Split `line` from `pos` on into `fields`, where the next quote always closes a quoted field. Returns
+/// where the last one ends, or `None` if the line does not read like that: a quote is left inside or
+/// between fields, or one is not closed. `after_quotes` is whether a quoted field comes before `pos`:
+/// until then, a quote is part of a field without delimiters, such as the key of an S3 object.
+fn split(
+    line: &[u8],
+    mut pos: usize,
+    fields: &[Field],
+    mut after_quotes: bool,
+    spans: &mut Vec<Span>,
+) -> Option<usize> {
+    for field in fields {
+        pos = skip_spaces(line, pos);
+        if pos == line.len() {
+            break;
+        }
+        let start = pos;
+        if field.delimiter == Delimiter::Quotes && line[pos] == b'"' {
+            let end = memchr(b'"', &line[start + 1..]).map(|n| start + 1 + n)?;
+            pos = end + 1;
+            if !is_boundary(line, pos) {
+                return None;
+            }
+            after_quotes = true;
+            spans.push((start + 1, end));
+            continue;
+        }
+        if field.delimiter == Delimiter::Brackets && line[pos] == b'[' {
+            if let Some(end) = closing_bracket(line, pos) {
+                spans.push((start + 1, end));
+                pos = end + 1;
+                continue;
+            }
+        }
+        pos = if after_quotes {
+            let end = memchr3(b' ', b'\t', b'"', &line[pos..]).map_or(line.len(), |n| pos + n);
+            if !is_boundary(line, end) {
+                return None;
+            }
+            end
+        } else {
+            end_of_word(line, pos)
+        };
+        spans.push((start, pos));
+    }
+    Some(pos)
+}
+
+/// Whether what comes after the last field, at `pos`, has no quote that is left over: a new version of
+/// a format can have more fields there.
+fn is_whole(line: &[u8], mut pos: usize) -> bool {
+    while let Some(open) = memchr(b'"', &line[pos..]).map(|n| pos + n) {
+        let Some(end) = memchr(b'"', &line[open + 1..]).map(|n| open + 1 + n) else {
+            return false;
+        };
+        pos = end + 1;
+        if !line[open - 1].is_ascii_whitespace() || !is_boundary(line, pos) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Split `line` from `pos` on, where a quoted field has ended, up to the next field with quotes. Returns
+/// where that one starts and the fields that are left, or `None` if the line is not as the format says.
+fn split_to_quotes<'f>(
+    line: &[u8],
+    mut pos: usize,
+    mut fields: &'f [Field],
+    spans: &mut Vec<Span>,
+) -> Option<(usize, &'f [Field])> {
+    while let Some((field, rest)) = fields.split_first() {
+        pos = skip_spaces(line, pos);
+        if pos == line.len() {
+            break;
+        }
+        if field.delimiter == Delimiter::Quotes {
+            if line[pos] == b'"' {
+                break;
+            }
+            if &line[pos..end_of_word(line, pos)] != b"-" {
+                return None;
+            }
+        }
+        pos = split(line, pos, std::slice::from_ref(field), true, spans)?;
+        fields = rest;
+    }
+    Some((pos, fields))
+}
+
+/// How well a line reads from a field on: the number of fields, then how many of them have quotes. The
+/// more have, the fewer quotes are left inside of them.
+type Score = (usize, usize);
+
+/// Split a line with quotes inside its fields. Of all the ways to close its fields so that the line reads
+/// as the format says, this is the one with the best score, and of those the one with the first quotes.
+#[cold]
+fn split_around_inner_quotes(line: &[u8], fields: &[Field], spans: &mut Vec<Span>) {
+    let is_quoted = |index: &usize| fields[*index].delimiter == Delimiter::Quotes;
+    let closing: Vec<usize> = memchr_iter(b'"', line)
+        .filter(|&quote| is_boundary(line, quote + 1))
+        .collect();
+    // For each quoted field and each of `closing`: which one from there on closes the field best, and its
+    // score. From the last field to the first, because that depends on the ones behind it.
+    let mut best: Vec<Vec<(Score, usize)>> = vec![Vec::new(); fields.len()];
+    let best_after = |best: &[Vec<(Score, usize)>], index: usize, open: usize| {
+        let first = closing.partition_point(|&quote| quote <= open);
+        best[index].get(first).copied().unwrap_or(((0, 0), line.len()))
+    };
+    for index in (0..fields.len()).rev().filter(is_quoted) {
+        let mut found = ((0, 0), line.len());
+        let mut found_from = Vec::with_capacity(closing.len());
+        for &end in closing.iter().rev() {
+            spans.clear();
+            // A format writes one space between two fields.
+            let is_end = !line.get(end + 2).is_some_and(u8::is_ascii_whitespace);
+            let rest = is_end.then(|| split_to_quotes(line, end + 1, &fields[index + 1..], spans));
+            let score = match rest.flatten() {
+                Some((next, _)) if next == line.len() => (1 + spans.len(), 1),
+                Some((next, [])) if is_whole(line, next) => (1 + spans.len(), 1),
+                Some((_, [])) | None => (0, 0),
+                Some((next, left)) => {
+                    let ((count, quoted), _) = best_after(&best, fields.len() - left.len(), next);
+                    (1 + spans.len() + count, 1 + quoted)
+                }
+            };
+            if score >= found.0 {
+                found = (score, end);
+            }
+            found_from.push(found);
+        }
+        found_from.reverse();
+        best[index] = found_from;
+    }
+
+    spans.clear();
+    let mut pos = 0;
+    for (index, field) in fields.iter().enumerate() {
+        pos = skip_spaces(line, pos);
+        if pos == line.len() {
+            return;
+        }
+        if is_quoted(&index) && line[pos] == b'"' {
+            let (_, end) = best_after(&best, index, pos);
+            spans.push((pos + 1, end));
+            pos = line.len().min(end + 1);
+        } else {
+            pos = split(line, pos, std::slice::from_ref(field), false, spans).unwrap_or(line.len());
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::execution::log_schema::LogSchema;
 
-    #[test]
-    fn test_tokenize_line_simple() {
-        let line = b"2024-01-01 hello world";
-        let fields = tokenize_line(line);
-        assert_eq!(fields.len(), 3);
-        assert_eq!(&line[fields[0].0..fields[0].1], b"2024-01-01");
-        assert_eq!(&line[fields[1].0..fields[1].1], b"hello");
-        assert_eq!(&line[fields[2].0..fields[2].1], b"world");
+    fn fields_of<'a>(format: &str, line: &'a str) -> Vec<&'a str> {
+        let mut spans = vec![(7, 7)];
+        tokenize_line_into(line.as_bytes(), LogSchema::from_format(format).fields(), &mut spans);
+        spans.iter().map(|&(start, end)| &line[start..end]).collect()
+    }
+
+    /// An S3 line up to `tls_version`, and what its fields are.
+    fn s3(request: &str, referer: &str, agent: &str) -> (String, Vec<String>) {
+        let line = format!(
+            r#"o b [06/Feb/2026:00:00:38 +0000] ip req id GET k "{request}" 200 - 1 2 3 4 "{referer}" "{agent}" v h SigV4 c a e t"#
+        );
+        let mut fields: Vec<_> = "o b [06/Feb/2026:00:00:38_+0000] ip req id GET k".split(' ').collect();
+        fields[2] = "06/Feb/2026:00:00:38 +0000";
+        fields.extend([request, "200", "-", "1", "2", "3", "4", referer, agent]);
+        fields.extend("v h SigV4 c a e t".split(' '));
+        (line, fields.into_iter().map(str::to_string).collect())
     }
 
     #[test]
-    fn test_tokenize_line_quoted() {
-        let line = b"hello \"quoted string\" world";
-        let fields = tokenize_line(line);
-        assert_eq!(fields.len(), 3);
-        assert_eq!(&line[fields[1].0..fields[1].1], b"\"quoted string\"");
+    fn fields_are_without_their_delimiters() {
+        let (line, fields) = s3("GET / HTTP/1.1", "", "a b  c");
+        assert_eq!(fields_of("s3", &line), fields);
+        let line = "15.4   1 [1.2.3.4] TCP/200\t39 GET 'u \"b - [x] t/h more";
+        let fields = ["15.4", "1", "1.2.3.4", "TCP/200", "39", "GET", "'u", "\"b", "-", "[x]"];
+        assert_eq!(fields_of("squid", line), fields);
+        assert_eq!(fields_of("squid", "15.4 1 [::1]:80")[2], "[::1]:80");
+        assert!(fields_of("elb", "").is_empty());
     }
 
+    /// Every short text of quotes, spaces and other characters, in each field that a client writes.
     #[test]
-    fn test_tokenize_line_bracket() {
-        let line = b"hello [bracketed] world";
-        let fields = tokenize_line(line);
-        assert_eq!(fields.len(), 3);
-        assert_eq!(&line[fields[1].0..fields[1].1], b"[bracketed]");
+    fn a_field_is_read_as_it_is_whatever_quotes_it_has() {
+        let mut texts = vec![String::new()];
+        let mut from = 0;
+        for _ in 0..6 {
+            let longer: Vec<_> = texts[from..]
+                .iter()
+                .flat_map(|text| ["\"", " ", "a", "-"].map(|c| format!("{text}{c}")))
+                .collect();
+            from = texts.len();
+            texts.extend(longer);
+        }
+        for text in &texts {
+            for (request, referer, agent) in [(&**text, "r", "u x"), ("GET /", text, "u x"), ("GET /", "-", text)] {
+                check(request, referer, agent);
+            }
+        }
+        // With quotes in both, it can be a guess where the first ends, but not where the second does.
+        for referer in texts.iter().filter(|text| text.len() < 5) {
+            for agent in texts.iter().filter(|text| text.len() < 5) {
+                check("GET /?\"a b\" x", referer, agent);
+            }
+        }
     }
 
+    /// The same for the formats of the load balancers, with two fields that a client writes.
     #[test]
-    fn test_tokenize_batch() {
-        let lines: Vec<Vec<u8>> = vec![b"a b c".to_vec(), b"d e f".to_vec()];
-        let result = tokenize_batch_lines(&lines);
-        assert_eq!(result.len(), 2);
-        assert_eq!(result[0].len(), 3);
-        assert_eq!(result[1].len(), 3);
+    fn quotes_in_the_fields_of_a_load_balancer() {
+        let texts = [
+            "",
+            "-",
+            "a",
+            "\"",
+            "a \"b\" c",
+            "\"a\"",
+            "\" - ",
+            "- \"",
+            "a \"b\" 1 2 3 4 5 6 7 8 9",
+            "\\\"a b\\\"",
+        ];
+        for request in texts {
+            for agent in texts {
+                let start = "1.1.1.1:1 - 1 2 3 200 200 5 6";
+                let quoted = format!("\"{request}\" \"{agent}\"");
+                let elb = format!("t lb {start} {quoted} c p");
+                let alb = format!("h t lb {start} {quoted} c p arn \"Root=1\" \"e.com\" \"-\" 0 t \"a,b\" \"-\" \"-\"");
+                let found = fields_of("elb", &elb);
+                assert_eq!(
+                    (found[..11].join(" "), &found[13..]),
+                    (format!("t lb {start}"), &["c", "p"][..]),
+                    "{elb}"
+                );
+                assert_eq!(found[11..13].join("\" \""), format!("{request}\" \"{agent}"), "{elb}");
+                let end = ["c", "p", "arn", "Root=1", "e.com", "-", "0", "t", "a,b", "-", "-"];
+                let found = fields_of("alb", &alb);
+                assert_eq!(
+                    (found[..12].join(" "), &found[14..]),
+                    (format!("h t lb {start}"), &end[..]),
+                    "{alb}"
+                );
+                assert_eq!(found[12..14].join("\" \""), format!("{request}\" \"{agent}"), "{alb}");
+            }
+        }
     }
 
-    #[test]
-    fn test_tokenize_empty_line() {
-        let line = b"";
-        let fields = tokenize_line(line);
-        assert_eq!(fields.len(), 0);
+    /// The referer and the agent are next to each other, so `" "` in one of them can be what separates
+    /// them. Nothing of them is lost, and all other fields are what they are.
+    fn check(request: &str, referer: &str, agent: &str) {
+        let (line, fields) = s3(request, referer, agent);
+        let (found, fields) = (fields_of("s3", &line), fields_ref(&fields));
+        assert_eq!((&found[..15], &found[17..]), (&fields[..15], &fields[17..]), "{line}");
+        let both = found[15..17].join("\" \"");
+        assert_eq!(both, fields[15..17].join("\" \""), "{line}");
+        if both.as_bytes().windows(3).filter(|w| w == b"\" \"").count() == 1 {
+            assert_eq!(found, fields, "{line}");
+        }
     }
 
-    #[test]
-    fn test_tokenize_single_quoted() {
-        let line = b"'single quoted'";
-        let fields = tokenize_line(line);
-        assert_eq!(fields.len(), 1);
-        assert_eq!(&line[fields[0].0..fields[0].1], b"'single quoted'");
+    fn fields_ref(fields: &[String]) -> Vec<&str> {
+        fields.iter().map(String::as_str).collect()
     }
 
+    /// A quote that is not closed runs to the end of the line, and the fields after it are missing.
     #[test]
-    fn test_tokenize_line_into_reusable_buffer() {
-        let mut scratch = Vec::new();
+    fn a_line_that_ends_in_a_quoted_field() {
+        let (line, fields) = s3("GET /", "r", "a b");
+        for end in line.find("ip").unwrap()..=line.len() {
+            let found = fields_of("s3", &line[..end]);
+            let whole = found.len().saturating_sub(1);
+            assert_eq!(found[..whole], fields_ref(&fields)[..whole], "{}", &line[..end]);
+        }
+        assert_eq!(fields_of("s3", &line[..line.find(" b\"").unwrap()])[16], "a");
+    }
 
-        // First use
-        let line1 = b"2024-01-01 hello world";
-        tokenize_line_into(line1, &mut scratch);
-        assert_eq!(scratch.len(), 3);
-        assert_eq!(&line1[scratch[0].0..scratch[0].1], b"2024-01-01");
-
-        // Reuse the same scratch for a different line
-        let line2 = b"foo bar";
-        tokenize_line_into(line2, &mut scratch);
-        assert_eq!(scratch.len(), 2);
+    /// Not what a format says, and read as if it had said so.
+    #[test]
+    fn a_word_in_the_place_of_a_quoted_field() {
+        let line = r#"t lb c b 1 2 3 200 200 0 0 "GET / HTTP/1.1" agent cipher proto arn "Root=1""#;
+        let fields = fields_of("elb", line);
+        assert_eq!(
+            fields[11..],
+            ["GET / HTTP/1.1", "agent", "cipher", "proto", "arn", "Root=1"]
+        );
     }
 }

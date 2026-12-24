@@ -9,7 +9,6 @@ use crate::common::types::Value;
 use crate::execution::batch_tokenizer;
 use crate::execution::csv_batch_scan;
 use crate::execution::field_analysis::JsonProjection;
-use crate::execution::field_parser;
 use crate::execution::json_reader;
 use crate::execution::pipeline::source::FileInput;
 use crate::execution::regex_format::{RegexFormat, RegexFormatError};
@@ -498,12 +497,7 @@ impl<R: io::Read> Reader<R> {
                         .ok_or(ReaderError::InvalidDateTime)
                 }
             }
-            DataType::String => {
-                let stripped = field_parser::strip_quotes(s.as_bytes());
-                // `s` is valid UTF-8 and `strip_quotes` removes only 1-byte ASCII quotes/brackets.
-                let unquoted = std::str::from_utf8(stripped).expect("ASCII delimiter strip preserves UTF-8");
-                Ok(Value::String(unquoted.into()))
-            }
+            DataType::String => Ok(Value::String(s.into())),
             DataType::Integral => s.parse::<i64>().map(Value::Int).map_err(Into::into),
             DataType::NullableIntegral => {
                 if s == "-" {
@@ -542,7 +536,7 @@ impl<R: io::Read> Reader<R> {
             return true;
         }
         let mut offsets = Vec::with_capacity(self.fields.len());
-        batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut offsets);
+        batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), self.fields, &mut offsets);
         for (i, field) in self.fields.iter().enumerate() {
             if self.required_field_mask.as_ref().is_some_and(|mask| !mask[i]) {
                 continue;
@@ -658,7 +652,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
         }
 
         // Fixed formats (`elb`, `alb`, `s3`, `squid`): skip blank lines and share the exact
-        // batch tokenizer and string quote-stripping rules.
+        // batch tokenizer.
         'next_fixed_line: loop {
             if !self.next_utf8_line()? {
                 return Ok(None);
@@ -676,7 +670,7 @@ impl<R: io::Read> RecordRead for Reader<R> {
                 return Ok(Some(Record::new_with_variables(common::types::Variables::new())));
             }
 
-            batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), &mut self.offsets_scratch);
+            batch_tokenizer::tokenize_line_into(trimmed.as_bytes(), self.fields, &mut self.offsets_scratch);
             let skip = self.error_tracker.is_skip();
             let mut record_vars = common::types::Variables::with_capacity(self.fields.len());
 

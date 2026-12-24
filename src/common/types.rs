@@ -391,12 +391,11 @@ pub(crate) fn parse_http_request(s: &str) -> ParseHttpRequestResult<HttpRequest>
 /// Read a fixed-format `request` field, treating ELB/ALB sentinel values `"-"` and `"- - -"`
 /// (emitted for TCP/SSL listeners) as SQL `NULL`. Anything else that is no request line is kept.
 pub(crate) fn parse_nullable_http_request(s: &str) -> Option<HttpRequest> {
-    let inner = s.trim_matches('"');
-    let trimmed = inner.trim();
+    let trimmed = s.trim();
     if trimmed == "-" || trimmed == "- - -" {
         return None;
     }
-    Some(parse_http_request(inner).unwrap_or_else(|_| HttpRequest::unread(inner.to_string())))
+    Some(parse_http_request(s).unwrap_or_else(|_| HttpRequest::unread(s.to_string())))
 }
 
 pub(crate) type ParseTimeIntervalResult<T> = result::Result<T, ParseTimeIntervalError>;

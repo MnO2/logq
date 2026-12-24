@@ -459,18 +459,18 @@ fn test_parse_utc_timestamp_rejects_trailing_and_non_digit_garbage() {
 #[test]
 fn test_parse_s3_and_epoch_timestamps() {
     assert_eq!(
-        parse_s3_timestamp(b"[06/Feb/2019:00:00:38 +0000]"),
+        parse_s3_timestamp(b"06/Feb/2019:00:00:38 +0000"),
         Some(chrono::DateTime::parse_from_rfc3339("2019-02-06T00:00:38+00:00").unwrap())
     );
     assert_eq!(
-        parse_s3_timestamp(b"[06/Feb/2019:13:55:36 -0700]"),
+        parse_s3_timestamp(b"06/Feb/2019:13:55:36 -0700"),
         Some(chrono::DateTime::parse_from_rfc3339("2019-02-06T13:55:36-07:00").unwrap())
     );
     for bad in [
-        b"06/Feb/2019:00:00:38 +0000".as_slice(),
-        b"[06/Feb/2019:23:59:60 +0000]",
-        b"[32/Feb/2019:00:00:00 +0000]",
-        b"[]",
+        b"[06/Feb/2019:00:00:38 +0000]".as_slice(),
+        b"06/Feb/2019:23:59:60 +0000",
+        b"32/Feb/2019:00:00:00 +0000",
+        b"",
         b"-",
     ] {
         assert!(parse_s3_timestamp(bad).is_none(), "should reject {bad:?}");

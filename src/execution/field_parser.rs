@@ -139,7 +139,7 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
             for row in 0..len {
                 if selection.is_active(row, len) && field_idx < fields[row].as_ref().len() {
                     let (start, end) = fields[row].as_ref()[field_idx];
-                    let bytes = strip_quotes(&lines[row].as_ref()[start..end]);
+                    let bytes = &lines[row].as_ref()[start..end];
                     data_builder.extend_from_slice(bytes);
                 } else {
                     null_bm.unset(row);
@@ -314,8 +314,6 @@ fn parse_field_column_inner<L: AsRef<[u8]>, F: AsRef<[(usize, usize)]>>(
             }
         }
         DataType::HttpRequest => {
-            // The row reader trims every leading and trailing quote
-            // (`str::trim_matches`), not one symmetric pair.
             let mut data = Vec::with_capacity(len);
             let mut null_bm = Bitmap::all_set(len);
             let missing_bm = Bitmap::all_set(len);
@@ -458,18 +456,6 @@ pub(crate) fn try_dict_encode(col: TypedColumn) -> TypedColumn {
     }
 }
 
-/// Strip one symmetric pair of surrounding quotes or brackets from a byte slice.
-pub(crate) fn strip_quotes(raw: &[u8]) -> &[u8] {
-    if raw.len() >= 2 {
-        match (raw[0], raw[raw.len() - 1]) {
-            (b'"', b'"') | (b'\'', b'\'') | (b'[', b']') => &raw[1..raw.len() - 1],
-            _ => raw,
-        }
-    } else {
-        raw
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,16 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_quotes() {
-        assert_eq!(strip_quotes(b"\"hello\""), b"hello");
-        assert_eq!(strip_quotes(b"'hello'"), b"hello");
-        assert_eq!(strip_quotes(b"[hello]"), b"hello");
-        assert_eq!(strip_quotes(b"hello"), b"hello");
-        assert_eq!(strip_quotes(b"x"), b"x");
-        assert_eq!(strip_quotes(b""), b"");
-    }
-
-    #[test]
     fn test_parse_string_field_with_slices() {
         let lines: Vec<&[u8]> = vec![b"hello world foo" as &[u8], b"bar baz qux" as &[u8]];
         let fields = vec![vec![(0, 5), (6, 11), (12, 15)], vec![(0, 3), (4, 7), (8, 11)]];
@@ -711,7 +687,7 @@ mod tests {
         assert_eq!(BatchToRowAdapter::extract_value(&parsed.column, 1), Value::Null);
         assert_eq!(BatchToRowAdapter::extract_value(&parsed.column, 2), Value::Null);
 
-        let s3_lines: Vec<Vec<u8>> = vec![b"[06/Feb/2019:00:00:38 +0000]".to_vec(), b"-".to_vec(), b"bad".to_vec()];
+        let s3_lines: Vec<Vec<u8>> = vec![b"06/Feb/2019:00:00:38 +0000".to_vec(), b"-".to_vec(), b"bad".to_vec()];
         let s3_fields: Vec<Vec<(usize, usize)>> = s3_lines.iter().map(|l| vec![(0, l.len())]).collect();
         let parsed_s3 = parse_field_column(&s3_lines, &s3_fields, 0, &DataType::AccessLogDateTime);
         assert_eq!(parsed_s3.first_bad_row, Some(2));

@@ -16,6 +16,10 @@ impl LogSchema {
         }
     }
 
+    pub fn fields(&self) -> &'static [Field] {
+        self.fields
+    }
+
     pub fn field_count(&self) -> usize {
         self.fields.len()
     }

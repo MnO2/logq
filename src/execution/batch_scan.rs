@@ -270,7 +270,8 @@ impl BatchScanOperator {
         self.field_offsets.clear();
         self.field_spans.clear();
         for &(start, end) in &self.arena.spans {
-            tokenize_line_into(&self.arena.data[start..end], &mut self.offsets_scratch);
+            let line = &self.arena.data[start..end];
+            tokenize_line_into(line, self.schema.fields(), &mut self.offsets_scratch);
             let first = self.field_offsets.len();
             self.field_offsets.extend_from_slice(&self.offsets_scratch);
             self.field_spans.push((first, self.field_offsets.len()));
